@@ -353,7 +353,7 @@ inspect_decl         = "$" "inspect" qualified_name "{" { "generate" "{" { membe
 
 ```ebnf
 generic_params       = "<" generic_param { "," generic_param } ">" ;
-generic_param        = [ type ] IDENTIFIER [ "=" type ] ;              (* "i32 N": a constant parameter *)
+generic_param        = [ type ] IDENTIFIER ;                           (* "i32 N": a constant parameter *)
 generic_args         = "<" generic_arg { "," generic_arg } ">" ;
 generic_arg          = type | constant_arg ;
 constant_arg         = INTEGER_LITERAL | "-" INTEGER_LITERAL | CHAR_LITERAL | "true" | "false" | "(" expression ")" ;
@@ -362,7 +362,11 @@ constraint           = IDENTIFIER ":" type { "," type } ;
 ```
 
 Generic structs, unions, interfaces, functions and methods are monomorphized on demand; type arguments are inferred from
-the arguments or the expected type when omitted. `impl Box<T> { ... }` names its own parameters.
+the arguments or the expected type when omitted: from `T`, `T*`, `Box<T>`, `T?` (given a `T` or a `T?`) and `T[N]`
+(the element and the length). `null` infers nothing. A parameter name appears once (`E3003`), and a call gives at most
+one explicit argument per parameter (`E3004`). `impl Box<T> { ... }` names its own parameters: distinct names, not types
+(`E3006`; there is no impl for one set of arguments). A `where` bound names an interface (`E3007`). A member cannot be
+`void` (`E3048`) or hold its own type by value (`E4003`), in a generic instance too.
 
 The body of a generic is also checked where it is declared, instantiated or not. A member missing from a type that does
 not depend on the parameters is an error there (`E3017`, `E3027`). On a parameter with `where` bounds, a member that
@@ -412,12 +416,18 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
   with `{}` (zeros) or an array literal of exactly N elements, `.length` is not needed (N is known), and its elements must
   be trivially copyable (`E3081` for `string[4]`). It is copied as a whole, so one type holds at most 4096 values in
   inline arrays (`E3081`); larger buffers belong in `arr<T>` or `List<T>`.
-- Overflow suffix: `w` wrapped (default, C-style), `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating.
+- Overflow suffix: `w` wrapped, `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating. Without one an
+  overflow is checked: it throws `Overflow` where the function lists it in `throws` and panics otherwise.
   On a cast the suffix picks the conversion: `(i16w)x` truncates like C, `(i16s)x` clamps to the range of `i16`, and a plain
   `(i16)x` panics when the value does not fit (R10005).
   `n` marks a non-zero type (`i32n` cannot hold 0), combinable in either order (`i32nw`).
+  A suffixed type argument is part of a generic instance: `Box<i32s>` and `Box<i32>` are different types (`E3054`
+  between them), and the members of `Box<i32s>` saturate. The mode is that of declarations written as the parameter
+  itself (`T value`); an element read through `[]` or `*` takes none.
 - `fn(A, B) -> R` is a closure type (no `->` means `void`, at most 8 parameters): a `{ code, environment }` value that
   moves, never copies, and frees its environment when disposed. A function name converts to it without allocating.
+- A union with payloads (`optional<T>`, `result<T, E>`) and an inline array convert implicitly only to their own type
+  (`E3054`); `T?` also takes a `T`, and a literal there is typed as `T`.
 - `isize` / `usize` are always 32 bits; `nint` has the target pointer width. `char` is a 32-bit Unicode scalar value.
   `str` is a trivial view `{ data, length }`, `string` an owned heap text.
 
@@ -487,7 +497,10 @@ primary              = INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | INTERP
                      | IDENTIFIER | "this" | "(" expression ")" | array_literal | brace_initializer | new_expression
                      | type_expression | switch_expression | intrinsic_call | local_decl_expr | lambda ;
 
-array_literal        = "[" [ expression { "," expression } ] "]" ;
+array_literal        = "[" [ expression { "," expression } ] "]" ;   (* every element converts to the element type;
+                                                                         without one from context, numbers take the
+                                                                         widest of the same kind and signedness, and
+                                                                         unrelated types make an "arr<object>" *)
 brace_initializer    = [ type ] "{" [ init_element { "," init_element } ] "}" ;
 init_element         = [ "." IDENTIFIER "=" ] expression ;
 new_expression       = "new" type [ "(" [ arg_list ] ")" | brace_initializer ] ;

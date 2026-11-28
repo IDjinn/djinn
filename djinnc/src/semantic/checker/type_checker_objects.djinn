@@ -101,7 +101,21 @@ impl TypeChecker {
         return view;
     }
 
-    u32 task_of(u32 result, u32 error, Node* at) {
+    // The mode of the value an async function resolves to: of 'T' in a written 'task<T, E>', else of the written type.
+    unsafe u32 result_mode(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (declaration == null || declaration.type() == null) {
+            return 0;
+        }
+        mut TypeRef* written = declaration.type();
+        if (written.name_atom == Ast.intern_base_name("task", 4) && written.args != null) {
+            PointerList* given = written.args;
+            written = (TypeRef*)given.get(0);
+        }
+        return (u32)this.declared_mode_of(written, info).getValue();
+    }
+
+    u32 task_of(u32 result, u32 mode, u32 error, Node* at) {
         SymbolTable* symbols = this.symbols;
         u32 atom = Ast.intern_base_name("task", 4);
         StructInfo* template = symbols.find_core_struct(atom);
@@ -112,9 +126,11 @@ impl TypeChecker {
         IdList* args = IdList.create();
         args.push(result);
         args.push(error);
+        IdList* modes = IdList.create();
+        modes.push(mode);
         symbols.blame = at;
         SemanticAnalyzer* analyzer = symbols.analyzer;
-        return analyzer.instantiate(template, args);
+        return analyzer.instantiate(template, args, modes);
     }
 
     // A public function that works with tasks without awaiting them ('.sync' or an unawaited async call) must say
@@ -321,7 +337,8 @@ impl TypeChecker {
             }
             return expected;
         }
-        mut u32 element = this.array_element(expected);
+        u32 wanted = this.value_inside_nullable_context(expected);
+        mut u32 element = this.array_element(wanted);
         if (element == 0 && node.count() == 0) {
             this.error_code(node, DiagnosticErrors.LITERAL_NEEDS_CONTEXT, "an empty array literal needs an array type from its context");
             return Types.i32_type();
@@ -329,16 +346,36 @@ impl TypeChecker {
         mut bool inferred = element == 0;
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
             u32 actual = this.check_expression(node.child(i), element);
-            if (element == 0) {
+            if (!inferred) {
+                this.require_value_type(node.child(i), actual, element);
+            } else if (element == 0) {
                 element = actual;
             } else if (inferred && actual != element && !this.same_number_kind(actual, element)) {
                 element = this.core_type("object");
                 inferred = false;
-            } else if (actual != element && this.holds_refinement(element)) {
-                // Elements are not converted otherwise, which would let any number into a refinement.
-                this.require_value_type(node.child(i), actual, element);
+            } else if (actual != element) {
+                if (!this.holds_refinement(element) && Types.widens(element, actual)) {
+                    element = actual;
+                } else {
+                    this.require_value_type(node.child(i), actual, element);
+                }
             }
         }
+        if (element != 0 && Types.is_void(element)) {
+            this.error_code(node, DiagnosticErrors.INVALID_VARIABLE, "an array cannot hold 'void' elements");
+            return expected != 0 ? expected : Types.i32_type();
+        }
+        // The expected array also says how its elements compute, which their type does not.
+        if (element != 0 && element == this.array_element(wanted)) {
+            return wanted;
+        }
+        mut u32 inherited = 0;
+        for (mut i32 i = 0; i < node.count() && Types.is_integer(element) && inherited == 0; i = i + 1) {
+            Node* item = node.child(i);
+            inherited = (u32)item.mode().getValue();
+        }
+        IdList* modes = IdList.create();
+        modes.push(inherited);
         u32 atom = Ast.intern_base_name("arr", 3);
         StructInfo* template = symbols.find_core_struct(atom);
         if (template == null || !template.is_template) {
@@ -349,7 +386,7 @@ impl TypeChecker {
         args.push(element);
         symbols.blame = node;
         SemanticAnalyzer* analyzer = symbols.analyzer;
-        return analyzer.instantiate(template, args);
+        return analyzer.instantiate(template, args, modes);
     }
 
     unsafe u32 check_struct_init(Node* node, u32 declared) {
