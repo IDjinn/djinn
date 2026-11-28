@@ -2,9 +2,26 @@
 
 ## [Unreleased]
 
+## [0.7.20] - 2026-11-28
+
+0.7.19 was not published (its release build failed on the language server): this release also carries its changes and those of 0.7.17 and 0.7.18, listed in their own sections of the changelog, breaking ones included.
+
 ### Added
 - Refinement types (#21): `struct Positive : u32 where value > 0;` declares a type with the representation of an integer or float base and a predicate over `value`. `(Positive)x` returns a `result<Positive, ContractViolation>` (new core error type), `(Positive!)x` the value, trapping with R10013; both follow the contracts mode of the declaring file. A constant converts implicitly and is checked while compiling (`E3087`, `W6011` under `observe`/`ignore`); a refinement converts to its base and its operators yield the base. The compiler refuses zeroed storage a predicate rejects (`E3092`), in-place mutation (`E3093`), foreign functions that would produce one (`E3094`) and array, pointer or union conversions that would forge one. The web target has the `!` form and constants only. See `GRAMMAR.md`, "Refinement types".
 - `try` also takes a `result<T, E>` value: `try r ?: fallback`, or `try r` inside a function that declares `throws`.
+- Type arguments are inferred from inline arrays (`T[N]`, the element and the length) and from `T?` parameters.
+
+### Changed
+- Breaking: values the compiler accepted and then read as something else are errors. A union with payloads (`optional<T>`, `result<T, E>`) or an inline array converts implicitly only to its own type (`E3054`), and array literal elements must convert to the element type. A number literal whose array type is inferred widens to the widest element of its kind (`[1, big]` is an `arr<i64>`); other signedness mixes need a cast.
+- Breaking: `impl` of a generic type names distinct parameters, not types (`impl Box<i32>` applied to every instance, `E3006`); a type parameter is declared once (`E3003`); extra explicit type arguments are `E3004`; an unknown interface in a `where` bound is `E3007` even if the generic is never used.
+- Breaking: an overflow suffix on a type argument is part of the instance. `Box<i32s>`, `Box<i32w>` and `Box<i32>` are different types (also `arr<u32w>`, `optional<i32s>`, `task<i32s>` and every other generic type), so assigning one to another is an error (`E3054`).
+
+### Fixed
+- `i64? x = 5;` and `optional<f64> y = 2.5;` produced an empty value; the literal now takes the payload type.
+- An `extern` block after an `import` made the imported types unknown.
+- The compiler crashed on a `void` field or union payload, including one from a type argument (`Box<void>`), on a `void` array, and on a struct that holds itself by value; they are `E3048` and `E4003`.
+- `null` no longer decides a type argument of a generic call.
+- A generic struct ignored the overflow mode of its argument: `Acc<i32s>` trapped (R10008) instead of saturating. Its fields, methods and impls now follow it, as generic functions do, and the mode is inferred through `Box<T>` and `T?` parameters.
 
 ## [0.7.19] - 2026-11-28
 

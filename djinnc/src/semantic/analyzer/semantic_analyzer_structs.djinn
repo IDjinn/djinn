@@ -146,8 +146,99 @@ impl SemanticAnalyzer {
             }
             this.scope = info.namespace_id;
             this.resolve_members(info);
+            this.require_finite_layout(info, (Node*)0);
         }
         this.scope = 0;
+    }
+
+    // A member that is void, or that holds its own type by value, has no layout. 'site' is what instantiated a
+    // generic. The member becomes an i32 so the rest of the check does not follow it.
+    unsafe void require_finite_layout(StructInfo* info, Node* site) {
+        if (info.is_enum) {
+            Node* declaration = info.node;
+            for (mut i32 m = 0; m < declaration.count(); m = m + 1) {
+                Node* variant = declaration.child(m);
+                if (variant.kind() != NodeKind::FIELD_DECL || variant.first() == null) {
+                    continue;
+                }
+                for (mut i32 p = 0; p < variant.payload_count(); p = p + 1) {
+                    Node* payload = variant.child(p);
+                    if (!this.accepts_member(info, payload.value_type(), payload, site)) {
+                        payload.set_value_type(Types.i32_type());
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        PointerList* fields = info.fields;
+        for (mut i32 f = 0; fields != null && f < fields.length; f = f + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(f);
+            if (field.type != 0 && !this.accepts_member(info, field.type, field.node != null ? field.node : info.node, site)) {
+                field.type = Types.i32_type();
+            }
+        }
+    }
+
+    unsafe bool accepts_member(StructInfo* owner, u32 type, Node* member, Node* site) {
+        mut u32 element = type;
+        while (Types.is_array(element)) {
+            element = Types.element(element);
+        }
+        if (element != 0 && Types.is_void(element)) {
+            Node* at = site != null ? site : member;
+            this.error_code(at, DiagnosticErrors.INVALID_VARIABLE, TypeChecker.named_message("'", owner.name, "' would hold a value of type void"));
+            return false;
+        }
+        if (this.holds_by_value(type, owner, PointerList.create())) {
+            // Reported once: the member is replaced, so no other one of this type reaches it again.
+            this.error_code(owner.node, DiagnosticErrors.INFINITE_SIZE_TYPE, "recursive type has infinite size; hold it through a pointer");
+            return false;
+        }
+        return true;
+    }
+
+    unsafe bool holds_by_value(u32 type, StructInfo* target, PointerList* seen) {
+        mut u32 element = type;
+        while (Types.is_array(element)) {
+            element = Types.element(element);
+        }
+        if (element == 0 || !Types.is_struct(element)) {
+            return false;
+        }
+        SymbolTable* symbols = this.symbols;
+        StructInfo* info = symbols.struct_at(Types.struct_index(element));
+        if (info == target) {
+            return true;
+        }
+        if (info == null || info.is_template || seen.contains((ptr)info)) {
+            return false;
+        }
+        seen.push((ptr)info);
+        if (info.is_enum) {
+            Node* declaration = info.node;
+            for (mut i32 m = 0; m < declaration.count(); m = m + 1) {
+                Node* variant = declaration.child(m);
+                if (variant.kind() != NodeKind::FIELD_DECL || variant.first() == null) {
+                    continue;
+                }
+                for (mut i32 p = 0; p < variant.payload_count(); p = p + 1) {
+                    Node* payload = variant.child(p);
+                    if (this.holds_by_value(payload.value_type(), target, seen)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        PointerList* fields = info.fields;
+        for (mut i32 f = 0; fields != null && f < fields.length; f = f + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(f);
+            if (this.holds_by_value(field.type, target, seen)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void resolve_members(StructInfo* info) {
@@ -182,7 +273,9 @@ impl SemanticAnalyzer {
         }
     }
 
-    public unsafe u32 instantiate(StructInfo* template, IdList* args) {
+    // 'modes' holds the overflow mode of each argument, or null: instances that differ in one are different types,
+    // so each one computes the way its own argument asks.
+    public unsafe u32 instantiate(StructInfo* template, IdList* args, IdList* modes) {
         SymbolTable* symbols = this.symbols;
         GenericParams* params = template.generics;
         Node* blame = symbols.blame;
@@ -194,11 +287,19 @@ impl SemanticAnalyzer {
             return Types.i32_type();
         }
 
+        IdList* argument_modes = IdList.create();
+        for (mut i32 a = 0; a < args.length; a = a + 1) {
+            argument_modes.push(modes != null && a < modes.length ? modes.get(a) : 0);
+        }
         ByteBuffer* key_text = ByteBuffer.create();
         key_text.append_int((i64)template.index);
         for (mut i32 a = 0; a < args.length; a = a + 1) {
             key_text.append_char(':');
             key_text.append_int((i64)args.get(a));
+            if (argument_modes.get(a) != 0) {
+                key_text.append_char('m');
+                key_text.append_int((i64)argument_modes.get(a));
+            }
         }
         AtomTable* atoms = Ast.atoms();
         u32 key = atoms.intern_copy(key_text.cstr(), (u32)strlen(key_text.cstr()));
@@ -220,6 +321,7 @@ impl SemanticAnalyzer {
                 name.append(", ");
             }
             symbols.describe_type(args.get(a), name);
+            name.append(OverflowModes.suffix_of(argument_modes.get(a)));
         }
         name.append_char('>');
         u32 name_atom = atoms.intern_copy(name.cstr(), (u32)strlen(name.cstr()));
@@ -242,6 +344,7 @@ impl SemanticAnalyzer {
         IdList* names = params.names;
         for (mut i32 a = 0; a < args.length; a = a + 1) {
             bindings.put(names.get(a), args.get(a));
+            bindings.put(SymbolTable.mode_key(names.get(a)), argument_modes.get(a));
         }
         symbols.add_instance(info);
         PointerList* registered = symbols.structs;
@@ -255,6 +358,7 @@ impl SemanticAnalyzer {
         symbols.template_depth = info.depth;
         this.finish_struct(info, info.node);
         this.resolve_members(info);
+        this.require_finite_layout(info, blame);
         Node* declaration = info.node;
         for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
             Node* member = declaration.child(i);
@@ -266,7 +370,7 @@ impl SemanticAnalyzer {
         if (impls != null) {
             for (mut i32 m = 0; m < impls.length; m = m + 1) {
                 Node* impl_node = (Node*)impls.get(m);
-                U32Map* impl_map = this.impl_bindings(impl_node, args);
+                U32Map* impl_map = this.impl_bindings(impl_node, info);
                 if (impl_map == null) {
                     continue;
                 }
@@ -405,7 +509,7 @@ impl SemanticAnalyzer {
             U32Map* saved = symbols.bindings;
             for (mut i32 m = 0; m < impls.length; m = m + 1) {
                 Node* impl_node = (Node*)impls.get(m);
-                symbols.bindings = this.impl_bindings(impl_node, info.type_args);
+                symbols.bindings = this.impl_bindings(impl_node, info);
                 for (mut i32 k = 0; k < impl_node.count(); k = k + 1) {
                     Node* contract = impl_node.child(k);
                     if (contract.kind() == NodeKind::PARAMETER) {
@@ -441,6 +545,10 @@ impl SemanticAnalyzer {
             u32 argument = args.get((i32)owners.get(b));
             TypeRef* bound = (TypeRef*)bounds.get(b);
             if (symbols.ambiguous_interface(bound.full_atom, bound.name_atom, this.scope, declared)) {
+                continue;
+            }
+            // An unknown interface is reported once, where the generic declares it.
+            if (symbols.find_interface(bound.full_atom, bound.name_atom, this.scope) == null) {
                 continue;
             }
             mut StructInfo* argument_info = (StructInfo*)0;
