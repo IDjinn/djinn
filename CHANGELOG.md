@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+- Struct methods tell LLVM that `this` points to a whole object (`nonnull noundef dereferenceable align`), which lets it move field reads out of loops and conditions. Breaking for `unsafe` code that calls a method through a null or too short pointer: it is undefined behavior, even when the method reads no field.
+- An unknown `[Abi(...)]` name on an `extern` declaration is an error (`E3067`), as it already was on a definition.
+
 ### Fixed
+- `extern "C"` functions that take or return a struct by value did not follow the C calling convention (crash or wrong values on most struct sizes). They are now lowered as a C compiler does it on x86-64 (Windows and System V), AArch64 and WebAssembly. Narrow integers and `bool` are extended as the target requires.
+- `[Abi(Stdcall)]`, `[Abi(Fastcall)]`, `[Abi(SysV)]` and `[Abi(Win64)]` did not set the calling convention.
 - VS Code extension: profiling a library project with perf (the std, for example) reported "the Linux build failed (djinnc exit code 0)". It now says that a library has no entry point to profile, without building it.
 
 ## [0.7.20] - 2026-11-28

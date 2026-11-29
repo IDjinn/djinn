@@ -1,0 +1,362 @@
+namespace djinnc;
+
+// Classifies the values of one C function the way clang does for plain C structs, in declaration order: on x86-64
+// System V and for fastcall, how a value is passed depends on the registers the earlier ones took.
+struct CAbi {
+    ptr context;
+    ptr layout;
+    i32 flavor;
+    bool lowers_aggregates;
+    i32 free_integer;
+    i32 free_vector;
+
+    public static unsafe CAbi* create(ptr context, ptr layout, i32 flavor, i32 call_conv, bool lowers_aggregates) {
+        CAbi* abi = (CAbi*)Memory.zalloc(sizeof(CAbi));
+        abi.context = context;
+        abi.layout = layout;
+        abi.flavor = flavor;
+        abi.lowers_aggregates = lowers_aggregates;
+        if (flavor == CAbiFlavor.SYSV64) {
+            abi.free_integer = 6;
+            abi.free_vector = 8;
+        } else if (flavor == CAbiFlavor.X86 && call_conv == 65) {
+            abi.free_integer = 2;
+        }
+        return abi;
+    }
+
+    static bool is_aggregate(ptr type) {
+        i32 kind = LLVMGetTypeKind(type);
+        return kind == LlvmConst.TYPE_STRUCT || kind == LlvmConst.TYPE_ARRAY;
+    }
+
+    public unsafe CAbiValue* result(ptr type, bool is_signed, u32 declared_align) {
+        if (!CAbi.is_aggregate(type)) {
+            return this.scalar(type, is_signed);
+        }
+        CAbiValue* value = this.aggregate(type, declared_align, true);
+        if (value.pass == CAbiPass.MEMORY && this.flavor == CAbiFlavor.SYSV64) {
+            this.free_integer = this.free_integer - 1;
+        }
+        return value;
+    }
+
+    public unsafe CAbiValue* parameter(ptr type, bool is_signed, u32 declared_align) {
+        if (CAbi.is_aggregate(type)) {
+            return this.aggregate(type, declared_align, false);
+        }
+        CAbiValue* value = this.scalar(type, is_signed);
+        this.take_registers(value);
+        return value;
+    }
+
+    // Narrow integers: who extends them to a full register differs between targets.
+    unsafe CAbiValue* scalar(ptr type, bool is_signed) {
+        CAbiValue* value = CAbiValue.create(CAbiPass.DIRECT, type);
+        if (LLVMGetTypeKind(type) != LlvmConst.TYPE_INTEGER) {
+            return value;
+        }
+        u32 width = LLVMGetIntTypeWidth(type);
+        if (width == 32 && this.flavor == CAbiFlavor.RISCV64) {
+            value.pass = CAbiPass.SIGN_EXTEND;
+            return value;
+        }
+        bool caller_extends = this.flavor != CAbiFlavor.AAPCS64 && this.flavor != CAbiFlavor.WINDOWS_ARM64
+            && this.flavor != CAbiFlavor.OTHER && (this.flavor != CAbiFlavor.WIN64 || width == 1);
+        if (width < 32 && caller_extends) {
+            value.pass = (width != 1 && is_signed) ? CAbiPass.SIGN_EXTEND : CAbiPass.ZERO_EXTEND;
+        }
+        return value;
+    }
+
+    unsafe void take_registers(CAbiValue* value) {
+        i32 kind = LLVMGetTypeKind(value.original);
+        if (this.flavor == CAbiFlavor.X86) {
+            bool fits = kind == LlvmConst.TYPE_POINTER || (kind == LlvmConst.TYPE_INTEGER && LLVMGetIntTypeWidth(value.original) <= 32);
+            if (fits && this.free_integer > 0) {
+                value.in_register = true;
+                this.free_integer = this.free_integer - 1;
+            }
+            return;
+        }
+        if (this.flavor != CAbiFlavor.SYSV64) {
+            return;
+        }
+        if (kind == LlvmConst.TYPE_INTEGER) {
+            i32 needed = ((i32)LLVMGetIntTypeWidth(value.original) + 63) / 64;
+            if (needed <= this.free_integer) {
+                this.free_integer = this.free_integer - needed;
+            }
+        } else if (kind == LlvmConst.TYPE_POINTER) {
+            if (this.free_integer > 0) {
+                this.free_integer = this.free_integer - 1;
+            }
+        } else if (this.free_vector > 0) {
+            this.free_vector = this.free_vector - 1;
+        }
+    }
+
+    unsafe CAbiValue* aggregate(ptr type, u32 declared_align, bool is_result) {
+        CAbiValue* value = CAbiValue.create(CAbiPass.DIRECT, type);
+        if (!this.lowers_aggregates || this.flavor >= CAbiFlavor.X86) {
+            return value;
+        }
+        u64 size = LLVMABISizeOfType(this.layout, type);
+        value.align = LLVMABIAlignmentOfType(this.layout, type);
+        if (declared_align > value.align) {
+            value.align = declared_align;
+        }
+        if (size == 0) {
+            value.pass = CAbiPass.IGNORE;
+        } else if (this.flavor == CAbiFlavor.WIN64) {
+            this.win64(value, size);
+        } else if (this.flavor == CAbiFlavor.SYSV64) {
+            this.sysv(value, size, is_result);
+        } else if (this.flavor == CAbiFlavor.WASM32) {
+            this.wasm(value, size, is_result);
+        } else {
+            this.arm64(value, size, is_result);
+        }
+        return value;
+    }
+
+    ptr integer(u64 bytes) {
+        return LLVMIntTypeInContext(this.context, (u32)bytes * 8);
+    }
+
+    // A struct of 1, 2, 4 or 8 bytes travels in an integer register; any other through a pointer to a copy.
+    void win64(CAbiValue* value, u64 size) {
+        if (size == 1 || size == 2 || size == 4 || size == 8) {
+            value.pass = CAbiPass.COERCE;
+            value.first = this.integer(size);
+        } else {
+            value.pass = CAbiPass.MEMORY;
+        }
+    }
+
+    void sysv_memory(CAbiValue* value, bool is_result) {
+        if (is_result) {
+            value.pass = CAbiPass.MEMORY;
+            return;
+        }
+        value.pass = CAbiPass.BYVAL;
+        if (value.align < 8) {
+            value.align = 8;
+        }
+    }
+
+    // Up to two eightbytes, each in a general register when it holds any integer or pointer and in a vector register
+    // otherwise. The whole struct goes to the stack when the registers it needs are not all free.
+    unsafe void sysv(CAbiValue* value, u64 size, bool is_result) {
+        PointerList* leaves = PointerList.create();
+        if (size > 16 || !this.collect(value.original, 0, leaves)) {
+            this.sysv_memory(value, is_result);
+            return;
+        }
+        for (mut i32 i = 0; i < leaves.length; i = i + 1) {
+            CAbiLeaf* leaf = (CAbiLeaf*)leaves.get(i);
+            bool vector = LLVMGetTypeKind(leaf.type) == LlvmConst.TYPE_VECTOR;
+            if (vector && leaves.length == 1 && size == 16 && leaf.size == 16) {
+                if (!is_result) {
+                    if (this.free_vector == 0) {
+                        this.sysv_memory(value, is_result);
+                        return;
+                    }
+                    this.free_vector = this.free_vector - 1;
+                }
+                value.pass = CAbiPass.COERCE;
+                value.first = leaf.type;
+                return;
+            }
+            u64 required = (u64)LLVMABIAlignmentOfType(this.layout, leaf.type);
+            if (leaf.offset % required != 0 || (vector && leaf.size > 8)) {
+                this.sysv_memory(value, is_result);
+                return;
+            }
+        }
+        ptr low = this.eightbyte(leaves, 0, size);
+        mut ptr high = (ptr)0;
+        if (size > 8) {
+            high = this.eightbyte(leaves, 8, size);
+        }
+        if (!is_result) {
+            i32 integers = (CAbi.in_general_register(low) ? 1 : 0) + (high != null && CAbi.in_general_register(high) ? 1 : 0);
+            i32 vectors = (high != null ? 2 : 1) - integers;
+            if (integers > this.free_integer || vectors > this.free_vector) {
+                this.sysv_memory(value, is_result);
+                return;
+            }
+            this.free_integer = this.free_integer - integers;
+            this.free_vector = this.free_vector - vectors;
+        }
+        value.first = low;
+        value.pass = CAbiPass.COERCE;
+        if (high != null) {
+            value.second = high;
+            value.pass = CAbiPass.SPLIT;
+        }
+    }
+
+    static bool in_general_register(ptr type) {
+        i32 kind = LLVMGetTypeKind(type);
+        return kind == LlvmConst.TYPE_INTEGER || kind == LlvmConst.TYPE_POINTER;
+    }
+
+    unsafe ptr eightbyte(PointerList* leaves, u64 start, u64 size) {
+        mut bool general = false;
+        mut bool floating = false;
+        mut bool wide = false;
+        mut bool single_precision = false;
+        mut u64 used = 0;
+        mut i32 count = 0;
+        mut CAbiLeaf* found = (CAbiLeaf*)0;
+        for (mut i32 i = 0; i < leaves.length; i = i + 1) {
+            CAbiLeaf* leaf = (CAbiLeaf*)leaves.get(i);
+            if (leaf.offset + leaf.size <= start || leaf.offset >= start + 8) {
+                continue;
+            }
+            count = count + 1;
+            found = leaf;
+            i32 kind = LLVMGetTypeKind(leaf.type);
+            if (CAbi.in_general_register(leaf.type)) {
+                general = true;
+            } else {
+                floating = true;
+                wide = wide || kind == LlvmConst.TYPE_DOUBLE;
+                single_precision = single_precision || kind == LlvmConst.TYPE_FLOAT;
+            }
+            u64 end = leaf.offset + leaf.size - start;
+            if (end > used) {
+                used = end > 8 ? 8 : end;
+            }
+        }
+        if (general || !floating) {
+            if (count == 1 && LLVMGetTypeKind(found.type) == LlvmConst.TYPE_POINTER && found.offset == start && found.size == 8) {
+                return found.type;
+            }
+            u64 remaining = size - start;
+            return this.integer(remaining > 8 ? 8 : remaining);
+        }
+        if (wide) {
+            return LLVMDoubleTypeInContext(this.context);
+        }
+        if (count == 1) {
+            return found.type;
+        }
+        if (single_precision) {
+            return LLVMVectorType(LLVMFloatTypeInContext(this.context), 2);
+        }
+        return LLVMVectorType(found.type, used > 4 ? 4 : 2);
+    }
+
+    // A struct wrapping a single scalar is that scalar; every other struct goes through memory.
+    unsafe void wasm(CAbiValue* value, u64 size, bool is_result) {
+        ptr single = this.single_element(value.original);
+        if (single != null && LLVMABISizeOfType(this.layout, single) == size) {
+            value.pass = CAbiPass.COERCE;
+            value.first = single;
+        } else {
+            value.pass = is_result ? CAbiPass.MEMORY : CAbiPass.BYVAL;
+        }
+    }
+
+    unsafe ptr single_element(ptr type) {
+        i32 kind = LLVMGetTypeKind(type);
+        if (kind == LlvmConst.TYPE_ARRAY) {
+            return LLVMGetArrayLength2(type) == 1 ? this.single_element(LLVMGetElementType(type)) : (ptr)0;
+        }
+        if (kind != LlvmConst.TYPE_STRUCT) {
+            return type;
+        }
+        mut ptr only = (ptr)0;
+        u32 count = LLVMCountStructElementTypes(type);
+        for (mut u32 i = 0; i < count; i = i + 1) {
+            ptr member = LLVMStructGetTypeAtIndex(type, i);
+            if (LLVMABISizeOfType(this.layout, member) == 0) {
+                continue;
+            }
+            if (only != null) {
+                return (ptr)0;
+            }
+            only = member;
+        }
+        return only == null ? (ptr)0 : this.single_element(only);
+    }
+
+    // AAPCS64: up to four equal floating point or vector members take vector registers, other structs of at most 16
+    // bytes take general registers, larger ones are passed through a pointer.
+    unsafe void arm64(CAbiValue* value, u64 size, bool is_result) {
+        PointerList* leaves = PointerList.create();
+        if (size <= 64 && this.collect(value.original, 0, leaves) && CAbi.homogeneous(leaves, size)) {
+            CAbiLeaf* member = (CAbiLeaf*)leaves.get(0);
+            value.pass = CAbiPass.COERCE;
+            value.first = LLVMArrayType2(member.type, (u64)leaves.length);
+            if (!is_result && this.flavor == CAbiFlavor.AAPCS64) {
+                value.stack_align = 8;
+            }
+            return;
+        }
+        if (size > 16) {
+            value.pass = CAbiPass.MEMORY;
+            return;
+        }
+        value.pass = CAbiPass.COERCE;
+        if (value.align >= 16) {
+            value.first = this.integer(16);
+        } else if (size <= 8) {
+            value.first = this.integer(is_result ? size : 8);
+        } else {
+            value.first = LLVMArrayType2(this.integer(8), 2);
+        }
+    }
+
+    static unsafe bool homogeneous(PointerList* leaves, u64 size) {
+        if (leaves.length < 1 || leaves.length > 4) {
+            return false;
+        }
+        CAbiLeaf* head = (CAbiLeaf*)leaves.get(0);
+        i32 kind = LLVMGetTypeKind(head.type);
+        bool vector = kind == LlvmConst.TYPE_VECTOR && (head.size == 8 || head.size == 16);
+        bool floating = kind == LlvmConst.TYPE_HALF || kind == LlvmConst.TYPE_BFLOAT || kind == LlvmConst.TYPE_FLOAT || kind == LlvmConst.TYPE_DOUBLE;
+        if (!vector && !floating) {
+            return false;
+        }
+        for (mut i32 i = 1; i < leaves.length; i = i + 1) {
+            CAbiLeaf* leaf = (CAbiLeaf*)leaves.get(i);
+            if (leaf.type != head.type) {
+                return false;
+            }
+        }
+        return size == head.size * (u64)leaves.length;
+    }
+
+    // The scalars and vectors of an aggregate; false when there are more than any register classification takes.
+    unsafe bool collect(ptr type, u64 offset, PointerList* leaves) {
+        if (leaves.length > 16) {
+            return false;
+        }
+        i32 kind = LLVMGetTypeKind(type);
+        if (kind == LlvmConst.TYPE_STRUCT) {
+            u32 count = LLVMCountStructElementTypes(type);
+            for (mut u32 i = 0; i < count; i = i + 1) {
+                if (!this.collect(LLVMStructGetTypeAtIndex(type, i), offset + LLVMOffsetOfElement(this.layout, type, i), leaves)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (kind == LlvmConst.TYPE_ARRAY) {
+            ptr element = LLVMGetElementType(type);
+            u64 step = LLVMABISizeOfType(this.layout, element);
+            u64 length = LLVMGetArrayLength2(type);
+            for (mut u64 i = 0; i < length; i = i + 1) {
+                if (!this.collect(element, offset + i * step, leaves)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        leaves.push((ptr)CAbiLeaf.create(type, offset, LLVMABISizeOfType(this.layout, type)));
+        return true;
+    }
+}
