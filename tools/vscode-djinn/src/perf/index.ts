@@ -107,6 +107,9 @@ export function prepare(target: string, mode: PerfMode, overrides: PerfOverrides
   if (toolchain.isInsideExtension(plan.root)) {
     throw new Error(`"${plan.root}" is inside the extension's own toolchain folder. Open your project, or set "target" in launch.json.`);
   }
+  if (plan.isLibrary) {
+    throw new Error(`"${plan.name}" is a library (.djlib): it has no entry point to profile. Profile a program that uses it: open one of its files, or set "target" in launch.json to its folder.`);
+  }
   const paths: ScriptPaths = {
     compiler: toolchain.linuxCompiler(),
     runtimeLib: toolchain.linuxRuntimeLib(),

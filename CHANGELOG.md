@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- VS Code extension: profiling a library project with perf (the std, for example) reported "the Linux build failed (djinnc exit code 0)". It now says that a library has no entry point to profile, without building it.
+
 ## [0.7.20] - 2026-11-28
 
 0.7.19 was not published (its release build failed on the language server): this release also carries its changes and those of 0.7.17 and 0.7.18, listed in their own sections of the changelog, breaking ones included.
