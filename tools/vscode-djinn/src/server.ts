@@ -89,15 +89,20 @@ export class ServerClient {
     await this.start();
   }
 
-  async info(): Promise<ServerInfo | undefined> {
+  /** A request of the server's own protocol; undefined when the server is not running or fails. */
+  async request<T>(method: string, params?: unknown): Promise<T | undefined> {
     if (!this.client) {
       return undefined;
     }
     try {
-      return await this.client.sendRequest<ServerInfo>("djinn/info");
+      return params === undefined ? await this.client.sendRequest<T>(method) : await this.client.sendRequest<T>(method, params);
     } catch {
       return undefined;
     }
+  }
+
+  info(): Promise<ServerInfo | undefined> {
+    return this.request<ServerInfo>("djinn/info");
   }
 
   /** Reacts to a settings change: a new server path restarts, anything else is pushed to the running server. */

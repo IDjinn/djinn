@@ -1,0 +1,334 @@
+namespace djinnc;
+
+// Checks `///` comments written with XML tags (as C# does): `doc-xml` (malformed XML), `doc-unknown-tag`,
+// `doc-param` and `doc-typeparam` (a name the declaration does not have, or described twice), `doc-missing-param`
+// (some parameters described and others not) and `doc-cref` (a `cref` that names nothing).
+struct DocumentationRule {
+    public static unsafe void check(DiagContext* context) {
+        Unit* u = context.unit;
+        if (u.syms == null) {
+            return;
+        }
+        mut i32 previous = 0 - 1;
+        for (mut i32 i = 0; i < u.syms.length && !context.expired(); i = i + 1) {
+            DocBlock* block = DocSource.of((Sym*)u.syms.get(i));
+            if (block == null || !block.xml || block.first_tok == previous) {
+                continue;
+            }
+            previous = block.first_tok;
+            for (mut i32 e = 0; e < block.errors.length; e = e + 1) {
+                DocumentationRule.report(context, block, (DocError*)block.errors.get(e));
+            }
+            DocumentationRule.names(context, block, "param", "paramref", "doc-param", "parameter");
+            DocumentationRule.names(context, block, "typeparam", "typeparamref", "doc-typeparam", "type parameter");
+            DocumentationRule.elements(context, block);
+        }
+    }
+
+    static unsafe LintItem* report(DiagContext* context, DocBlock* block, DocError* error) {
+        Unit* u = context.unit;
+        mut i32 raw = u.token_at_offset(error.from);
+        if (raw < 0) {
+            raw = block.first_tok;
+        }
+        LintItem* item = context.report_tokens(raw, raw, error.id, error.message, error.severity);
+        if (item != null) {
+            item.span(error.from, error.to);
+            if (error.fix_title != null) {
+                item.fix(error.fix_title, error.fix_from, error.fix_to, error.fix_text);
+            }
+        }
+        return item;
+    }
+
+    static unsafe ptr<i8> text(ptr<i8> a, ptr<i8> b, ptr<i8> c) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append(a);
+        out.append(b);
+        out.append(c);
+        return out.cstr();
+    }
+
+    // The closest candidate within a plausible typo of `name`, or null.
+    static unsafe ptr<i8> closest(PointerList* candidates, ptr<i8> name) {
+        mut ptr<i8> best = null;
+        mut i32 best_distance = 3;
+        for (mut i32 i = 0; i < candidates.length; i = i + 1) {
+            ptr<i8> candidate = (ptr<i8>)candidates.get(i);
+            i32 distance = Suggest.distance(candidate, name);
+            if (distance < best_distance && distance < (i32)strlen(name)) {
+                best = candidate;
+                best_distance = distance;
+            }
+        }
+        return best;
+    }
+
+    // Removes an element, with its whole lines when nothing else is written on them.
+    static unsafe void removal(DocError* error, DocBlock* block, DocNode* node, ptr<i8> title) {
+        Unit* u = block.unit;
+        mut i32 from = block.source_start(node.from);
+        mut i32 to = block.source_end(node.to);
+        i32 first_line = u.line_of(from);
+        i32 last_line = u.line_of(to - 1);
+        mut i32 before = u.line_starts[first_line];
+        while (before < from && (u.text[before] == 32 || u.text[before] == 9 || u.text[before] == 47)) {
+            before = before + 1;
+        }
+        mut i32 after = to;
+        while (after < u.length && (u.text[after] == 32 || u.text[after] == 9 || u.text[after] == 13)) {
+            after = after + 1;
+        }
+        if (before == from && (after >= u.length || u.text[after] == 10)) {
+            from = u.line_starts[first_line];
+            to = u.line_starts[last_line + 1];
+            if (to > u.length) {
+                to = u.length;
+            }
+        }
+        error.fix(title, from, to, "");
+    }
+
+    static unsafe void names(DiagContext* context, DocBlock* block, ptr<i8> tag, ptr<i8> reference, ptr<i8> id, ptr<i8> what) {
+        Sym* owner = block.owner;
+        bool types = Strings.same(tag, "typeparam");
+        if (!DocDecl.checks_params(owner)) {
+            return;
+        }
+        mut PointerList* declared = PointerList.create();
+        if (types) {
+            declared = DocDecl.type_params(owner);
+        } else {
+            PointerList* params = DocDecl.params(owner);
+            for (mut i32 i = 0; i < params.length; i = i + 1) {
+                Sym* param = (Sym*)params.get(i);
+                declared.push((ptr)param.name);
+            }
+        }
+        mut PointerList* visible = declared;
+        if (types) {
+            visible = DocDecl.visible_type_params(owner);
+        }
+        PointerList* all = PointerList.create();
+        block.root.elements(all);
+        PointerList* described = PointerList.create();
+        PointerList* missing = PointerList.create();
+        for (mut i32 i = 0; i < all.length; i = i + 1) {
+            DocNode* node = (DocNode*)all.get(i);
+            ptr<i8> name = node.value("name");
+            if (node.named(tag) && name != null) {
+                described.push((ptr)name);
+            }
+        }
+        for (mut i32 i = 0; i < declared.length; i = i + 1) {
+            ptr<i8> name = (ptr<i8>)declared.get(i);
+            if (!described.contains_string(name)) {
+                missing.push((ptr)name);
+            }
+        }
+        PointerList* seen = PointerList.create();
+        mut DocNode* last = (DocNode*)0;
+        mut bool inherits = false;
+        for (mut i32 i = 0; i < all.length; i = i + 1) {
+            DocNode* node = (DocNode*)all.get(i);
+            if (node.named("inheritdoc")) {
+                inherits = true;
+            }
+            bool definition = node.named(tag);
+            if (!definition && !node.named(reference)) {
+                continue;
+            }
+            DocAttr* attribute = node.attribute("name");
+            i32 tag_from = block.source_start(node.from);
+            i32 tag_to = block.source_end(node.open_end);
+            if (attribute == null) {
+                DocError* error = block.error(id, DocumentationRule.text("this tag needs name=\"...\" with the name of a ", what, ""), DiagSeverity.WARNING, tag_from, tag_to);
+                DocumentationRule.report(context, block, error);
+                continue;
+            }
+            mut PointerList* allowed = declared;
+            if (!definition) {
+                allowed = visible;
+            }
+            i32 from = block.source_start(attribute.value_from);
+            i32 to = block.source_end(attribute.value_to);
+            if (!allowed.contains_string(attribute.value)) {
+                DocError* error = block.error(id, DocumentationRule.text(DocumentationRule.text("'", owner.name, "' has no "), what, DocumentationRule.text(" named '", attribute.value, "'")), DiagSeverity.WARNING, from, to);
+                mut ptr<i8> candidates_name = DocumentationRule.closest(allowed, attribute.value);
+                if (candidates_name == null && definition && missing.length == 1) {
+                    candidates_name = (ptr<i8>)missing.get(0);
+                }
+                if (candidates_name != null && attribute.value_to > attribute.value_from) {
+                    error.fix(DocumentationRule.text("Rename to '", candidates_name, "'"), from, to, candidates_name);
+                } else if (definition) {
+                    DocumentationRule.removal(error, block, node, "Remove the tag");
+                }
+                DocumentationRule.report(context, block, error);
+                continue;
+            }
+            if (!definition) {
+                continue;
+            }
+            last = node;
+            if (seen.contains_string(attribute.value)) {
+                DocError* error = block.error(id, DocumentationRule.text("'", attribute.value, "' is described twice"), DiagSeverity.WARNING, from, to);
+                DocumentationRule.removal(error, block, node, "Remove the second description");
+                DocumentationRule.report(context, block, error);
+            }
+            seen.push((ptr)attribute.value);
+        }
+        if (!types && last != null && !inherits) {
+            DocumentationRule.missing_params(context, block, missing, last);
+        }
+    }
+
+    static unsafe void missing_params(DiagContext* context, DocBlock* block, PointerList* missing, DocNode* last) {
+        Unit* u = context.unit;
+        Sym* owner = block.owner;
+        // after the line of the last description
+        i32 end = block.source_end(last.to);
+        mut i32 line_end = u.line_starts[u.line_of(end - 1) + 1] - 1;
+        if (line_end > u.length) {
+            line_end = u.length;
+        }
+        if (line_end > 0 && u.text[line_end - 1] == 13) {
+            line_end = line_end - 1;
+        }
+        i32 start = DocSource.declaration_start(owner);
+        i32 indent_from = u.line_starts[u.line_of(u.tstart[start])];
+        for (mut i32 i = 0; i < missing.length; i = i + 1) {
+            ptr<i8> name = (ptr<i8>)missing.get(i);
+            Sym* param = DocDecl.param(owner, name);
+            if (param == null) {
+                continue;
+            }
+            LintItem* item = context.report_tokens(param.name_tok, param.name_tok, "doc-missing-param", DocumentationRule.text("parameter '", name, "' has no <param> in the documentation comment"), DiagSeverity.WARNING);
+            if (item == null || DocAssist.is_line_comment(u, block.last_tok) == false) {
+                continue;
+            }
+            ByteBuffer* line = ByteBuffer.create();
+            line.append("\n");
+            line.append_slice(u.text + indent_from, u.tstart[start] - indent_from);
+            line.append("/// <param name=\"");
+            line.append(name);
+            line.append("\"></param>");
+            item.fix(DocumentationRule.text("Add <param name=\"", name, "\">"), line_end, line_end, line.cstr());
+        }
+    }
+
+    // Unknown tags and `cref`s that name nothing.
+    static unsafe void elements(DiagContext* context, DocBlock* block) {
+        PointerList* all = PointerList.create();
+        block.root.elements(all);
+        bool indexed = DocumentationRule.libraries_indexed();
+        for (mut i32 i = 0; i < all.length && !context.expired(); i = i + 1) {
+            DocNode* node = (DocNode*)all.get(i);
+            if (!DocTags.known(node.name)) {
+                i32 from = block.source_start(node.name_from);
+                i32 to = block.source_end(node.name_to);
+                DocError* error = block.error("doc-unknown-tag", DocumentationRule.text("<", node.name, "> is not a documentation tag"), DiagSeverity.INFORMATION, from, to);
+                ptr<i8> close = DocumentationRule.closest(DocTags.all(), node.name);
+                if (close != null) {
+                    // the opening and the closing name change together, so the fix covers the whole element
+                    i32 whole_from = block.source_start(node.from);
+                    i32 whole_to = block.source_end(node.to);
+                    ptr<i8> renamed = DocumentationRule.renamed(block.unit, node.name, close, whole_from, whole_to);
+                    error.fix(DocumentationRule.text("Rename to <", close, ">"), whole_from, whole_to, renamed);
+                }
+                DocumentationRule.report(context, block, error);
+            }
+            DocAttr* cref = node.attribute("cref");
+            if (cref == null) {
+                continue;
+            }
+            Cref* resolved = Cref.resolve(block.unit, block.owner, cref.value);
+            if (resolved.status != CrefStatus.UNKNOWN_NAME && resolved.status != CrefStatus.UNKNOWN_MEMBER) {
+                continue;
+            }
+            // without the standard library indexed (the command line), an unknown name may well be one of it
+            bool member = resolved.status == CrefStatus.UNKNOWN_MEMBER;
+            if (!member && !indexed) {
+                continue;
+            }
+            i32 from = block.source_start(cref.value_from);
+            i32 to = block.source_end(cref.value_to);
+            // an unknown first name may come from a library whose sources are not in the workspace
+            mut i32 severity = DiagSeverity.INFORMATION;
+            if (member) {
+                severity = DiagSeverity.WARNING;
+            }
+            DocError* error = block.error("doc-cref", DocumentationRule.text("cannot resolve cref '", cref.value, "'"), severity, from, to);
+            DocumentationRule.suggest_cref(error, block, cref, resolved);
+            DocumentationRule.report(context, block, error);
+        }
+    }
+
+    static unsafe void suggest_cref(DocError* error, DocBlock* block, DocAttr* cref, Cref* resolved) {
+        if (resolved.parts.length == 0) {
+            return;
+        }
+        CrefPart* part = (CrefPart*)resolved.parts.get(resolved.failed);
+        PointerList* candidates = PointerList.create();
+        Workspace* ws = Workspace.get();
+        mut Sym* container = (Sym*)0;
+        if (resolved.failed > 0) {
+            CrefPart* previous = (CrefPart*)resolved.parts.get(resolved.failed - 1);
+            container = previous.target;
+            if (container == null) {
+                return;
+            }
+        }
+        for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
+            Unit* unit = (Unit*)ws.units.get(i);
+            if (unit.syms == null) {
+                continue;
+            }
+            for (mut i32 s = 0; s < unit.syms.length; s = s + 1) {
+                Sym* sym = (Sym*)unit.syms.get(s);
+                mut bool fits = sym.is_global() && sym.kind != SK.NAMESPACE;
+                if (container != null) {
+                    fits = Resolve.belongs_to(sym, container.name);
+                }
+                if (fits) {
+                    candidates.push((ptr)sym.name);
+                }
+            }
+        }
+        ptr<i8> close = DocumentationRule.closest(candidates, part.name);
+        if (close != null) {
+            i32 from = block.source_start(cref.value_from + part.from);
+            i32 to = block.source_end(cref.value_from + part.to);
+            error.fix(DocumentationRule.text("Change to '", close, "'"), from, to, close);
+        }
+    }
+
+    // The source of an element with `old` replaced by `new` after every '<' and '</'.
+    static unsafe ptr<i8> renamed(Unit* u, ptr<i8> old_name, ptr<i8> new_name, i32 from, i32 to) {
+        ByteBuffer* out = ByteBuffer.create();
+        i32 size = strlen(old_name);
+        mut i32 i = from;
+        while (i < to) {
+            bool opening = i > 0 && u.text[i - 1] == 60;
+            bool closing = i > 1 && u.text[i - 1] == 47 && u.text[i - 2] == 60;
+            if ((opening || closing) && Strings.starts_with(u.text, i, to, old_name)) {
+                out.append(new_name);
+                i = i + size;
+            } else {
+                out.append_byte((i32)u.text[i]);
+                i = i + 1;
+            }
+        }
+        return out.cstr();
+    }
+
+    static unsafe bool libraries_indexed() {
+        Workspace* ws = Workspace.get();
+        for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
+            Unit* unit = (Unit*)ws.units.get(i);
+            if (unit.library) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

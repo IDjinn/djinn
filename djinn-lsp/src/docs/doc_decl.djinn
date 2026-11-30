@@ -1,0 +1,236 @@
+namespace djinnc;
+
+// What a declaration has that its documentation can talk about.
+struct DocDecl {
+    // The '(' of the header of a record struct, as a code token, or -1.
+    static unsafe i32 record_open(Sym* sym) {
+        if (sym.kind != SK.STRUCT) {
+            return 0 - 1;
+        }
+        Unit* u = sym.unit;
+        i32 c = DocDecl.after_type_params(u, u.code_of[sym.name_tok] + 1);
+        if (u.is_punct(c, 40) && u.match[c] > c) {
+            return c;
+        }
+        return 0 - 1;
+    }
+
+    static unsafe i32 after_type_params(Unit* u, i32 c) {
+        if (!u.is_punct(c, 60)) {
+            return c;
+        }
+        mut i32 depth = 0;
+        mut i32 at = c;
+        while (at < u.code_count) {
+            if (u.is_punct(at, 60)) {
+                depth = depth + 1;
+            } else if (u.is_punct(at, 62)) {
+                depth = depth - 1;
+                if (depth == 0) {
+                    return at + 1;
+                }
+            } else if (u.is_punct(at, 123) || u.is_punct(at, 59)) {
+                return c;
+            }
+            at = at + 1;
+        }
+        return c;
+    }
+
+    // The parameters of a function, or the fields in the header of a record struct.
+    public static unsafe PointerList* params(Sym* sym) {
+        PointerList* out = PointerList.create();
+        Unit* u = sym.unit;
+        i32 open = DocDecl.record_open(sym);
+        if (open < 0 && !sym.is_callable()) {
+            return out;
+        }
+        for (mut i32 i = 0; i < u.syms.length; i = i + 1) {
+            Sym* child = (Sym*)u.syms.get(i);
+            if (child.parent != sym) {
+                continue;
+            }
+            if (open >= 0) {
+                i32 c = u.code_of[child.name_tok];
+                if (child.kind == SK.FIELD && c > open && c < u.match[open]) {
+                    out.push((ptr)child);
+                }
+            } else if ((child.flags & SF.PARAM) != 0) {
+                out.push((ptr)child);
+            }
+        }
+        return out;
+    }
+
+    // Whether `<param>` can be checked: macros and enum variants take things the scanner does not list.
+    public static unsafe bool checks_params(Sym* sym) {
+        return (sym.flags & SF.MACRO) == 0 && sym.kind != SK.ENUM_MEMBER;
+    }
+
+    public static unsafe Sym* param(Sym* owner, ptr<i8> name) {
+        PointerList* list = DocDecl.params(owner);
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            Sym* param = (Sym*)list.get(i);
+            if (Strings.same(param.name, name)) {
+                return param;
+            }
+        }
+        return (Sym*)0;
+    }
+
+    // The names between `<` and `>` after the name of a type or function.
+    public static unsafe PointerList* type_params(Sym* sym) {
+        PointerList* out = PointerList.create();
+        if (!sym.is_type() && !sym.is_callable()) {
+            return out;
+        }
+        Unit* u = sym.unit;
+        mut i32 c = u.code_of[sym.name_end_tok] + 1;
+        i32 end = DocDecl.after_type_params(u, c);
+        if (end == c) {
+            return out;
+        }
+        mut i32 depth = 0;
+        mut ptr<i8> name = null;
+        mut bool named = false;
+        while (c < end) {
+            if (u.is_punct(c, 60)) {
+                depth = depth + 1;
+            } else if (u.is_punct(c, 62)) {
+                depth = depth - 1;
+                if (depth == 0 && name != null) {
+                    out.push((ptr)name);
+                }
+            } else if (depth == 1) {
+                if (u.is_punct(c, 44)) {
+                    if (name != null) {
+                        out.push((ptr)name);
+                    }
+                    name = null;
+                    named = false;
+                } else if (u.is_punct(c, 58) || u.is_punct(c, 61)) {
+                    named = true;
+                } else if (!named && u.is_name(c)) {
+                    name = u.word_at(c);
+                }
+            }
+            c = c + 1;
+        }
+        return out;
+    }
+
+    // The type parameters `<typeparamref>` may name: those of the declaration and of the type around it.
+    public static unsafe PointerList* visible_type_params(Sym* sym) {
+        PointerList* out = DocDecl.type_params(sym);
+        mut Sym* parent = sym.parent;
+        while (parent != null) {
+            mut Sym* declared = parent;
+            if (parent.kind == SK.IMPL) {
+                declared = Resolve.type_named(parent.unit, parent.name);
+            }
+            if (declared != null) {
+                PointerList* outer = DocDecl.type_params(declared);
+                for (mut i32 i = 0; i < outer.length; i = i + 1) {
+                    out.push(outer.get(i));
+                }
+            }
+            parent = parent.parent;
+        }
+        return out;
+    }
+
+    public static unsafe bool returns_value(Sym* sym) {
+        if ((sym.kind != SK.FUNCTION && sym.kind != SK.METHOD && sym.kind != SK.OPERATOR) || (sym.flags & SF.MACRO) != 0) {
+            return false;
+        }
+        if (sym.detail != null && Paths.contains(sym.detail, "task<void>")) {
+            return false;
+        }
+        if (sym.type_name == null || !Strings.same(sym.type_name, "void")) {
+            return true;
+        }
+        Unit* u = sym.unit;
+        return u.is_punct(u.code_of[sym.name_tok] - 1, 42);
+    }
+
+    // The interfaces a type implements (`impl A, B for T`) or extends (`interface I : A`).
+    public static unsafe PointerList* interfaces(Unit* from, ptr<i8> type_name) {
+        PointerList* out = PointerList.create();
+        PointerList* list = Workspace.find(type_name);
+        if (list == null) {
+            return out;
+        }
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            Sym* sym = (Sym*)list.get(i);
+            if (sym.kind != SK.IMPL && !sym.is_type()) {
+                continue;
+            }
+            Unit* u = sym.unit;
+            mut i32 c = u.code_of[sym.first_tok];
+            mut i32 end = u.code_count;
+            if (sym.body_open >= 0) {
+                end = u.code_of[sym.body_open];
+            } else {
+                end = u.code_of[sym.last_tok] + 1;
+            }
+            if (sym.is_type()) {
+                c = DocDecl.after_type_params(u, u.code_of[sym.name_tok] + 1);
+                while (c < end && !u.is_punct(c, 58)) {
+                    c = c + 1;
+                }
+            } else {
+                mut bool has_for = false;
+                for (mut i32 k = c; k < end; k = k + 1) {
+                    if (u.is_word(k, "for")) {
+                        has_for = true;
+                    }
+                }
+                if (!has_for) {
+                    continue;
+                }
+            }
+            c = c + 1;
+            while (c < end && !u.is_word(c, "for") && !u.is_word(c, "where")) {
+                if (u.is_punct(c, 60)) {
+                    c = DocDecl.after_type_params(u, c);
+                    continue;
+                }
+                if (u.is_name(c)) {
+                    Sym* found = Resolve.type_named(u, u.word_at(c));
+                    if (found != null && found.kind == SK.INTERFACE && !out.contains((ptr)found)) {
+                        out.push((ptr)found);
+                    }
+                }
+                c = c + 1;
+            }
+        }
+        return out;
+    }
+
+    // The declaration this one implements: the member of the same name of an interface of its type, or the first
+    // interface of a type.
+    public static unsafe Sym* base_declaration(Sym* sym) {
+        if (sym.is_type()) {
+            PointerList* own = DocDecl.interfaces(sym.unit, sym.name);
+            for (mut i32 i = 0; i < own.length; i = i + 1) {
+                Sym* candidate = (Sym*)own.get(i);
+                if (candidate != sym) {
+                    return candidate;
+                }
+            }
+            return (Sym*)0;
+        }
+        if (!sym.is_member() || sym.kind == SK.CONSTRUCTOR) {
+            return (Sym*)0;
+        }
+        PointerList* list = DocDecl.interfaces(sym.unit, sym.parent.name);
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            Sym* contract = (Sym*)list.get(i);
+            Sym* member = Resolve.member(contract.name, sym.name);
+            if (member != null && member != sym && member.parent == contract) {
+                return member;
+            }
+        }
+        return (Sym*)0;
+    }
+}
