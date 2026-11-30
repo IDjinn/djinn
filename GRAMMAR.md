@@ -71,6 +71,8 @@ extern_method        = [ "public" ] [ "static" ] type IDENTIFIER [ generic_param
 
 `extern "C"` and `extern "JS"` can also declare structs, the interop bindings of a platform. The struct has no fields, constructors, properties or bodies: a value of it is an opaque handle, and it cannot be instantiated (`E3068`). The methods are provided by the platform: in `extern "JS"` each one needs a `[Js("template")]` (`$this`, `$0`..`$9`, `$*`) and exists only with `--target web`; in `extern "C"` each one needs `[Symbol("c_name")]` and links against that C symbol. Calling a binding on the wrong target is `E3069`; a method without its `[Js]` or `[Symbol]` is `E3070`. `abstract` is not needed (nor allowed) inside the block. Any other string (`extern "mod"`) is still a WebAssembly module and declares functions only.
 
+A call to an `extern "C"` function follows the C calling convention of the target: structs are passed and returned as a C compiler would do it, and integers narrower than 32 bits (and `bool`) are extended as the target requires. `[Abi(...)]` on the declaration selects another convention (`Stdcall`, `Fastcall`, `SysV`, `Win64`). Structs are lowered this way on x86-64 (Windows and System V), AArch64 and WebAssembly, not on i386, 32-bit ARM or RISC-V, and not for the fixed parameters of a variadic function. A Djinn function that C calls (`[Abi]`, `[Export]`) takes scalars and pointers, not structs by value.
+
 With `--strict-externs`, an extern is visible only in the file that declares it (without it, every extern is visible everywhere; externs of the core library are always visible). `public extern` makes it visible to every file that sees its namespace (core, `std` and shared libc declarations use it). `internal extern` makes it visible to every file of the same namespace only.
 
 ### Attributes
@@ -410,6 +412,9 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
 
 - `T*` is a safe pointer, `ptr` / `ptr<T>` are raw pointers (dereference, indexing, arithmetic and int-to-pointer casts need
   `unsafe`), `T?` is `optional<T>` (`T*?` uses the pointer niche), `T[]` is `arr<T>`, `i8[n]` is a stack array (any primitive or struct type: `Point[n]` gives a `Point*`).
+- A method of a struct must be called on a whole, aligned object: the optimizer assumes `this` is never null and all of it
+  can be read, so calling a method through a null or too short pointer made in `unsafe` code is undefined behavior, even
+  when the method reads no field. `async` methods carry no such assumption.
 - `T[N]` in a declaration (field, local, parameter, template argument) is an inline array: N elements held in the value
   itself, copied with it, sized by a positive constant (`E3081` otherwise). Indexing is bounds checked: at compile time
   for a constant index (`E3057`), at run time otherwise (R10010); writing an element needs a `mut` holder. It is built

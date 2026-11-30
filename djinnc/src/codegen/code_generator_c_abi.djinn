@@ -1,0 +1,361 @@
+namespace djinnc;
+
+// C interop. A foreign function whose C signature differs from its Djinn one (structs by value) is declared with the C
+// signature and called through an internal wrapper that has the Djinn one, so every caller stays the same.
+impl CodeGenerator {
+    // A function foreign code defines: declared in extern "C", or bound to a symbol with [Symbol("name")].
+    unsafe bool is_c_function(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (declaration == null || !info.is_extern) {
+            return false;
+        }
+        StructInfo* owner = info.owner;
+        if (owner != null && owner.node != null && Attributes.has(owner.node, "intrinsic")) {
+            return false;
+        }
+        return declaration.kind() == NodeKind::EXTERN_FUNCTION || (info.is_abstract && Attributes.has(declaration, "Symbol"));
+    }
+
+    // The calling convention an [Abi(...)] attribute asks for; 0 is the target's C convention.
+    static unsafe i32 requested_convention(Node* declaration) {
+        PointerList* uses = Attributes.of(declaration);
+        for (mut i32 i = 0; i < uses.length; i = i + 1) {
+            AttributeUse* use = (AttributeUse*)uses.get(i);
+            if (Strings.same(use.name, "Abi")) {
+                i32 convention = Attributes.abi_convention(use.text_arg);
+                if (convention > 0) {
+                    return convention;
+                }
+            }
+        }
+        return 0;
+    }
+
+    void apply_calling_convention(FunctionInfo* info, AttributeUse* use) {
+        i32 convention = Attributes.abi_convention(use.text_arg);
+        if (convention > 0) {
+            info.call_conv = convention;
+            LLVMSetFunctionCallConv(info.function, (u32)convention);
+            this.has_call_conventions = true;
+        }
+    }
+
+    bool c_signed(u32 type) {
+        u32 base = Types.base_of(type);
+        return Types.is_integer(base) && Types.is_signed(base);
+    }
+
+    unsafe u32 c_declared_alignment(u32 type) {
+        if (!Types.is_struct(type)) {
+            return 0;
+        }
+        StructInfo* info = this.struct_of(type);
+        return info == null ? 0 : info.align;
+    }
+
+    // Null for a function foreign code neither defines nor calls.
+    unsafe CAbiSignature* c_signature(FunctionInfo* info, ptr<i8> symbol) {
+        bool foreign = this.is_c_function(info) && !Strings.starts_with(symbol, 0, (i32)strlen(symbol), "llvm.");
+        bool exposed = !info.is_extern && info.node != null && (Attributes.has(info.node, "Abi") || Attributes.has(info.node, "Export"));
+        if (!foreign && !exposed) {
+            return (CAbiSignature*)0;
+        }
+        CAbiSignature* signature = (CAbiSignature*)Memory.zalloc(sizeof(CAbiSignature));
+        signature.call_conv = CodeGenerator.requested_convention(info.node);
+        signature.flavor = CAbiFlavor.of(signature.call_conv);
+        // A variadic function cannot be forwarded through a wrapper; a Djinn definition and a declaration with 'throws'
+        // (a Djinn result record) keep their own signature.
+        bool lowers_aggregates = foreign && !info.is_variadic && !info.has_throws;
+        CAbi* abi = CAbi.create(this.context, this.layout_data, signature.flavor, signature.call_conv, lowers_aggregates);
+
+        ptr return_type = LLVMGetReturnType(info.function_type);
+        if (LLVMGetTypeKind(return_type) == LlvmConst.TYPE_VOID) {
+            signature.result = CAbiValue.create(CAbiPass.DIRECT, return_type);
+        } else {
+            bool wrapped = info.is_async || info.has_throws;
+            u32 returned = info.return_type;
+            signature.result = abi.result(return_type, !wrapped && this.c_signed(returned), wrapped ? 0 : this.c_declared_alignment(returned));
+        }
+
+        signature.params = PointerList.create();
+        IdList* param_types = info.param_types;
+        for (mut i32 i = 0; i < param_types.length; i = i + 1) {
+            u32 type = param_types.get(i);
+            PointerList* values = signature.params;
+            values.push((ptr)abi.parameter(this.llvm_type(type), this.c_signed(type), this.c_declared_alignment(type)));
+        }
+        signature.function_type = this.c_function_type(signature, info.is_variadic);
+        return signature;
+    }
+
+    unsafe ptr c_function_type(CAbiSignature* signature, bool variadic) {
+        PointerList* values = signature.params;
+        ptr<ptr> params = CodeGenerator.array_of(values.length * 2 + 1);
+        ptr pointer = LLVMPointerTypeInContext(this.context, 0);
+        mut i32 count = 0;
+        CAbiValue* result = signature.result;
+        mut ptr return_type = result.first;
+        if (result.pass == CAbiPass.MEMORY) {
+            params[count] = pointer;
+            count = count + 1;
+            return_type = LLVMVoidTypeInContext(this.context);
+        } else if (result.pass == CAbiPass.IGNORE) {
+            return_type = LLVMVoidTypeInContext(this.context);
+        } else if (result.pass == CAbiPass.SPLIT) {
+            ptr<ptr> halves = CodeGenerator.array_of(2);
+            halves[0] = result.first;
+            halves[1] = result.second;
+            return_type = LLVMStructTypeInContext(this.context, halves, 2, 0);
+        }
+        for (mut i32 i = 0; i < values.length; i = i + 1) {
+            CAbiValue* value = (CAbiValue*)values.get(i);
+            if (value.pass == CAbiPass.IGNORE) {
+                continue;
+            }
+            value.lowered_index = count;
+            params[count] = value.through_pointer() ? pointer : value.first;
+            count = count + 1;
+            if (value.pass == CAbiPass.SPLIT) {
+                params[count] = value.second;
+                count = count + 1;
+            }
+        }
+        return LLVMFunctionType(return_type, params, (u32)count, variadic ? 1 : 0);
+    }
+
+    // A value passed to C through a pointer is memory the function reads or writes, whatever [Pure] or [Const] say.
+    unsafe bool passes_through_memory(FunctionInfo* info) {
+        CAbiSignature* signature = (CAbiSignature*)info.c_signature;
+        return signature != null && signature.uses_memory();
+    }
+
+    // The LLVM parameter holding Djinn parameter 'slot', or -1 when the C signature has none of its own for it.
+    unsafe i32 c_parameter_index(FunctionInfo* info, i32 slot) {
+        CAbiSignature* signature = (CAbiSignature*)info.c_signature;
+        if (signature == null || slot < 0) {
+            return slot;
+        }
+        PointerList* values = signature.params;
+        if (slot >= values.length) {
+            return slot;
+        }
+        CAbiValue* value = (CAbiValue*)values.get(slot);
+        return value.rewrites() ? -1 : value.lowered_index;
+    }
+
+    unsafe void add_c_attribute(ptr target, u32 index, ptr<i8> name, u64 value, ptr type, bool call_site) {
+        u32 kind = LLVMGetEnumAttributeKindForName(name, (u64)strlen(name));
+        mut ptr attribute = (ptr)0;
+        if (type != null) {
+            attribute = LLVMCreateTypeAttribute(this.context, kind, type);
+        } else {
+            attribute = LLVMCreateEnumAttribute(this.context, kind, value);
+        }
+        if (call_site) {
+            LLVMAddCallSiteAttribute(target, index, attribute);
+        } else {
+            LLVMAddAttributeAtIndex(target, index, attribute);
+        }
+    }
+
+    // The attributes the backend needs to place each value, on the declaration or on a call.
+    unsafe void apply_c_attributes(ptr target, CAbiSignature* signature, bool call_site) {
+        CAbiValue* result = signature.result;
+        if (result.pass == CAbiPass.SIGN_EXTEND) {
+            this.add_c_attribute(target, AttributeIndex.RETURN, "signext", 0, (ptr)0, call_site);
+        } else if (result.pass == CAbiPass.ZERO_EXTEND) {
+            this.add_c_attribute(target, AttributeIndex.RETURN, "zeroext", 0, (ptr)0, call_site);
+        } else if (result.pass == CAbiPass.MEMORY) {
+            this.add_c_attribute(target, 1, "sret", 0, result.original, call_site);
+            this.add_c_attribute(target, 1, "align", (u64)result.align, (ptr)0, call_site);
+        }
+        PointerList* values = signature.params;
+        for (mut i32 i = 0; i < values.length; i = i + 1) {
+            CAbiValue* value = (CAbiValue*)values.get(i);
+            u32 index = (u32)(value.lowered_index + 1);
+            if (value.pass == CAbiPass.SIGN_EXTEND) {
+                this.add_c_attribute(target, index, "signext", 0, (ptr)0, call_site);
+            } else if (value.pass == CAbiPass.ZERO_EXTEND) {
+                this.add_c_attribute(target, index, "zeroext", 0, (ptr)0, call_site);
+            } else if (value.pass == CAbiPass.BYVAL) {
+                this.add_c_attribute(target, index, "byval", 0, value.original, call_site);
+                this.add_c_attribute(target, index, "align", (u64)value.align, (ptr)0, call_site);
+            }
+            if (value.stack_align > 0) {
+                this.add_c_attribute(target, index, "alignstack", (u64)value.stack_align, (ptr)0, call_site);
+            }
+            if (value.in_register) {
+                this.add_c_attribute(target, index, "inreg", 0, (ptr)0, call_site);
+            }
+        }
+    }
+
+    unsafe void declare_c_wrapper(FunctionInfo* info, ptr<i8> symbol, CAbiSignature* signature) {
+        mut ptr foreign = LLVMGetNamedFunction(this.module, symbol);
+        bool declared = foreign != null;
+        if (!declared) {
+            foreign = LLVMAddFunction(this.module, symbol, signature.function_type);
+        }
+        info.function = foreign;
+        info.c_function = foreign;
+        if (!declared) {
+            this.apply_attributes(info);
+            this.apply_c_attributes(foreign, signature, false);
+        }
+        this.apply_allocation(info);
+
+        ByteBuffer* name = ByteBuffer.create();
+        name.append(symbol);
+        name.append(".cabi");
+        mut ptr wrapper = LLVMGetNamedFunction(this.module, name.cstr());
+        if (wrapper == null || LLVMGlobalGetValueType(wrapper) != info.function_type) {
+            wrapper = LLVMAddFunction(this.module, name.cstr(), info.function_type);
+            LLVMSetLinkage(wrapper, LlvmConst.LINKAGE_INTERNAL);
+            this.add_function_attribute(wrapper, "nounwind");
+            this.add_function_attribute(wrapper, "alwaysinline");
+            if (this.c_wrappers == null) {
+                this.c_wrappers = PointerList.create();
+            }
+            PointerList* wrappers = this.c_wrappers;
+            wrappers.push((ptr)info);
+        }
+        info.function = wrapper;
+    }
+
+    // Writes the wrappers something calls and removes the others, so an unused declaration links nothing in.
+    unsafe void define_c_wrappers() {
+        if (this.c_wrappers == null) {
+            return;
+        }
+        PointerList* wrappers = this.c_wrappers;
+        PointerList* unused = PointerList.create();
+        for (mut i32 i = 0; i < wrappers.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)wrappers.get(i);
+            if (LLVMGetFirstUse(info.function) == null) {
+                unused.push((ptr)info.function);
+            } else {
+                this.define_c_wrapper(info);
+            }
+        }
+        SymbolTable* symbols = this.symbols;
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            if (info.c_function != null && unused.contains((ptr)info.function)) {
+                info.function = info.c_function;
+            }
+        }
+        for (mut i32 i = 0; i < unused.length; i = i + 1) {
+            LLVMDeleteFunction(unused.get(i));
+        }
+    }
+
+    // A stack copy of a value passed to C, large and aligned enough for both of its shapes.
+    ptr c_scratch(ptr builder, CAbiValue* value) {
+        u64 size = LLVMABISizeOfType(this.layout_data, value.original);
+        mut u64 words = (size + 7) / 8;
+        if (words < 2) {
+            words = 2;
+        }
+        ptr slot = LLVMBuildAlloca(builder, LLVMArrayType2(LLVMIntTypeInContext(this.context, 64), words), "c.value");
+        LLVMSetAlignment(slot, value.align > 16 ? value.align : 16);
+        return slot;
+    }
+
+    unsafe ptr c_second_half(ptr builder, ptr slot) {
+        ptr<ptr> offset = CodeGenerator.array_of(1);
+        offset[0] = LLVMConstInt(LLVMIntTypeInContext(this.context, 32), 8, 0);
+        return LLVMBuildGEP2(builder, LLVMIntTypeInContext(this.context, 8), slot, offset, 1, "c.high");
+    }
+
+    unsafe void define_c_wrapper(FunctionInfo* info) {
+        CAbiSignature* signature = (CAbiSignature*)info.c_signature;
+        ptr wrapper = info.function;
+        PointerList* values = signature.params;
+        ptr builder = LLVMCreateBuilderInContext(this.context);
+        LLVMPositionBuilderAtEnd(builder, LLVMAppendBasicBlockInContext(this.context, wrapper, "entry"));
+
+        ptr<ptr> args = CodeGenerator.array_of(values.length * 2 + 1);
+        mut u32 given = 0;
+        CAbiValue* result = signature.result;
+        mut ptr result_slot = (ptr)0;
+        if (result.pass == CAbiPass.MEMORY) {
+            result_slot = LLVMBuildAlloca(builder, result.original, "c.result");
+            LLVMSetAlignment(result_slot, result.align);
+            args[given] = result_slot;
+            given = given + 1;
+        }
+        for (mut i32 i = 0; i < values.length; i = i + 1) {
+            CAbiValue* value = (CAbiValue*)values.get(i);
+            ptr incoming = LLVMGetParam(wrapper, (u32)i);
+            if (value.pass == CAbiPass.IGNORE) {
+                continue;
+            }
+            if (value.through_pointer()) {
+                ptr copy = LLVMBuildAlloca(builder, value.original, "c.copy");
+                LLVMSetAlignment(copy, value.align);
+                LLVMBuildStore(builder, incoming, copy);
+                args[given] = copy;
+            } else if (value.rewrites()) {
+                ptr slot = this.c_scratch(builder, value);
+                LLVMBuildStore(builder, incoming, slot);
+                args[given] = LLVMBuildLoad2(builder, value.first, slot, "c.low");
+                if (value.pass == CAbiPass.SPLIT) {
+                    given = given + 1;
+                    args[given] = LLVMBuildLoad2(builder, value.second, this.c_second_half(builder, slot), "c.high.value");
+                }
+            } else {
+                args[given] = incoming;
+            }
+            given = given + 1;
+        }
+
+        bool returns_nothing = LLVMGetTypeKind(LLVMGetReturnType(signature.function_type)) == LlvmConst.TYPE_VOID;
+        ptr call = LLVMBuildCall2(builder, signature.function_type, info.c_function, args, given, returns_nothing ? "" : "c.call");
+        this.apply_c_attributes(call, signature, true);
+
+        if (LLVMGetTypeKind(result.original) == LlvmConst.TYPE_VOID) {
+            LLVMBuildRetVoid(builder);
+        } else if (result.pass == CAbiPass.MEMORY) {
+            LLVMBuildRet(builder, LLVMBuildLoad2(builder, result.original, result_slot, "c.returned"));
+        } else if (result.pass == CAbiPass.IGNORE) {
+            LLVMBuildRet(builder, LLVMConstNull(result.original));
+        } else if (result.rewrites()) {
+            ptr slot = this.c_scratch(builder, result);
+            if (result.pass == CAbiPass.SPLIT) {
+                LLVMBuildStore(builder, LLVMBuildExtractValue(builder, call, 0, "c.low"), slot);
+                LLVMBuildStore(builder, LLVMBuildExtractValue(builder, call, 1, "c.high.value"), this.c_second_half(builder, slot));
+            } else {
+                LLVMBuildStore(builder, call, slot);
+            }
+            LLVMBuildRet(builder, LLVMBuildLoad2(builder, result.original, slot, "c.returned"));
+        } else {
+            LLVMBuildRet(builder, call);
+        }
+        LLVMDisposeBuilder(builder);
+    }
+
+    // LLVM requires a call to name the convention of the function it calls, whichever path generated it.
+    unsafe void apply_call_conventions() {
+        if (!this.has_call_conventions) {
+            return;
+        }
+        for (mut ptr function = LLVMGetFirstFunction(this.module); function != null; function = LLVMGetNextFunction(function)) {
+            for (mut ptr block = LLVMGetFirstBasicBlock(function); block != null; block = LLVMGetNextBasicBlock(block)) {
+                for (mut ptr instruction = LLVMGetFirstInstruction(block); instruction != null; instruction = LLVMGetNextInstruction(instruction)) {
+                    if (LLVMIsACallInst(instruction) == null) {
+                        continue;
+                    }
+                    ptr callee = LLVMGetCalledValue(instruction);
+                    if (LLVMIsAFunction(callee) == null) {
+                        continue;
+                    }
+                    u32 convention = LLVMGetFunctionCallConv(callee);
+                    if (convention != 0) {
+                        LLVMSetInstructionCallConv(instruction, convention);
+                    }
+                }
+            }
+        }
+    }
+}

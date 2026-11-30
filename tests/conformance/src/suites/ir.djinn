@@ -603,3 +603,150 @@ task<i32> main() {
         Verify.source(source).runs(Expected.exit(42));
     }
 }
+
+struct ReceiverIrTests {
+    const str RECEIVERS = """
+struct Counter {
+    mut i64 total;
+    mut i64 step;
+
+    [NoInline] void advance() { this.total = this.total + this.step; }
+    [NoInline] async task<i64> later() { return this.total; }
+}
+enum Color { Red, Green }
+impl Color {
+    [NoInline] i32 code() { return (i32)this; }
+}
+struct Nothing {
+    [NoInline] i32 one() { return 1; }
+}
+[NoInline] i64 peek(Counter* counter) { return counter.total; }
+
+async task<i32> main() {
+    mut Counter counter = Counter();
+    counter.advance();
+    i64 later = await counter.later();
+    Color color = Color::Green;
+    Nothing nothing = Nothing();
+    return color.code() + nothing.one() + (i32)(peek(&counter) + later);
+}
+""";
+
+    [Test]
+    void StructMethodsKnowTheirReceiver() {
+        Verify.source(ReceiverIrTests.RECEIVERS).with_std()
+            .emits_ir(Expected.ir_contains("ptr noundef nonnull align 8 dereferenceable(16)").in_function("Counter.advance"));
+    }
+
+    [Test]
+    void CoroutineReceiversCarryNoPromise() {
+        Verify.source(ReceiverIrTests.RECEIVERS).with_std()
+            .emits_ir(Expected.ir_contains("(ptr %0)").and_ir_lacks("dereferenceable(16)").in_function("Counter.later"));
+    }
+
+    [Test]
+    void ValueAndEmptyReceiversCarryNoPromise() {
+        Verify.source(ReceiverIrTests.RECEIVERS).with_std()
+            .emits_ir(Expected.ir_contains("(i32 %0)").and_ir_lacks("noundef").in_function("Color.code"));
+        Verify.source(ReceiverIrTests.RECEIVERS).with_std()
+            .emits_ir(Expected.ir_contains("(ptr %0)").and_ir_lacks("dereferenceable").in_function("Nothing.one"));
+    }
+
+    [Test]
+    void PointerParametersCarryNoPromise() {
+        Verify.source(ReceiverIrTests.RECEIVERS).with_std()
+            .emits_ir(Expected.ir_contains("define i64 @peek(ptr %0)").and_ir_lacks("dereferenceable").in_function("peek"));
+    }
+}
+
+struct CAbiIrTests {
+    const str FOREIGN = """
+struct Pair { i32 a; i32 b; }
+struct Floats { f32 a; f32 b; f32 c; f32 d; }
+struct Big { i64 a; i64 b; i64 c; i64 d; }
+
+extern "C" {
+    Pair swap(Pair value);
+    Floats scale(Floats value);
+    Big grow(Big value);
+    bool narrow(bool flag, i8 x, u16 y);
+    void unused(Big value);
+}
+
+i32 main() {
+    unsafe {
+        swap(Pair());
+        scale(Floats());
+        grow(Big());
+        narrow(true, (i8)1, (u16)2);
+    }
+    return 0;
+}
+""";
+
+    [Test]
+    void Windows64() {
+        Verify.source(CAbiIrTests.FOREIGN).with_flag("--target").with_flag("x86_64-pc-windows-msvc")
+            .emits_ir(Expected.ir_contains("declare i64 @swap(i64)")
+                .and_ir_contains("declare void @scale(ptr sret(%Floats) align 4, ptr)")
+                .and_ir_contains("declare void @grow(ptr sret(%Big) align 8, ptr)")
+                .and_ir_contains("declare zeroext i1 @narrow(i1 zeroext, i8, i16)")
+                .and_ir_lacks("unused.cabi"));
+    }
+
+    [Test]
+    void SystemV() {
+        Verify.source(CAbiIrTests.FOREIGN).with_flag("--target").with_flag("x86_64-unknown-linux-gnu")
+            .emits_ir(Expected.ir_contains("declare i64 @swap(i64)")
+                .and_ir_contains("declare { <2 x float>, <2 x float> } @scale(<2 x float>, <2 x float>)")
+                .and_ir_contains("declare void @grow(ptr sret(%Big) align 8, ptr byval(%Big) align 8)")
+                .and_ir_contains("call void @grow(ptr sret(%Big) align 8 %c.result, ptr byval(%Big) align 8 %c.copy)")
+                .and_ir_contains("declare zeroext i1 @narrow(i1 zeroext, i8 signext, i16 zeroext)"));
+    }
+
+    [Test]
+    void Arm64() {
+        Verify.source(CAbiIrTests.FOREIGN).with_flag("--target").with_flag("aarch64-unknown-linux-gnu")
+            .emits_ir(Expected.ir_contains("declare i64 @swap(i64)")
+                .and_ir_contains("declare [4 x float] @scale([4 x float] alignstack(8))")
+                .and_ir_contains("declare void @grow(ptr sret(%Big) align 8, ptr)")
+                .and_ir_contains("declare i1 @narrow(i1, i8, i16)"));
+    }
+
+    [Test]
+    void WebAssembly() {
+        Verify.source(CAbiIrTests.FOREIGN).with_flag("--target").with_flag("wasm32-unknown-unknown")
+            .emits_ir(Expected.ir_contains("declare void @swap(ptr sret(%Pair) align 4, ptr byval(%Pair) align 4)")
+                .and_ir_contains("declare zeroext i1 @narrow(i1 zeroext, i8 signext, i16 zeroext)"));
+    }
+
+    [Test]
+    void NamedConventionsReachDefinitionsAndCalls() {
+        str source = """
+[Abi(Stdcall)]
+i32 standard(i32 x) { return x; }
+[Abi(Fastcall)]
+i32 fast(i32 x) { return x; }
+[Abi(SysV)]
+i32 system_v(i32 x) { return x; }
+[Abi(Win64)]
+i32 windows(i32 x) { return x; }
+extern "C" {
+    [Abi(SysV)] i32 foreign(i32 x);
+}
+i32 main() {
+    unsafe {
+        return standard(1) + fast(2) + system_v(3) + windows(4) + foreign(5);
+    }
+}
+""";
+        Verify.source(source).with_flag("--target").with_flag("x86_64-pc-windows-msvc")
+            .emits_ir(Expected.ir_contains("define x86_stdcallcc i32 @standard")
+                .and_ir_contains("define x86_fastcallcc i32 @fast")
+                .and_ir_contains("define x86_64_sysvcc i32 @system_v")
+                .and_ir_contains("define win64cc i32 @windows")
+                .and_ir_contains("declare x86_64_sysvcc i32 @foreign")
+                .and_ir_contains("call x86_stdcallcc i32 @standard")
+                .and_ir_contains("call x86_64_sysvcc i32 @foreign"));
+    }
+}
