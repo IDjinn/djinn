@@ -71,6 +71,8 @@ extern_method        = [ "public" ] [ "static" ] type IDENTIFIER [ generic_param
 
 `extern "C"` and `extern "JS"` can also declare structs, the interop bindings of a platform. The struct has no fields, constructors, properties or bodies: a value of it is an opaque handle, and it cannot be instantiated (`E3068`). The methods are provided by the platform: in `extern "JS"` each one needs a `[Js("template")]` (`$this`, `$0`..`$9`, `$*`) and exists only with `--target web`; in `extern "C"` each one needs `[Symbol("c_name")]` and links against that C symbol. Calling a binding on the wrong target is `E3069`; a method without its `[Js]` or `[Symbol]` is `E3070`. `abstract` is not needed (nor allowed) inside the block. Any other string (`extern "mod"`) is still a WebAssembly module and declares functions only.
 
+A call to an `extern "C"` function follows the C calling convention of the target: structs are passed and returned as a C compiler would do it, and integers narrower than 32 bits (and `bool`) are extended as the target requires. `[Abi(...)]` on the declaration selects another convention (`Stdcall`, `Fastcall`, `SysV`, `Win64`). Structs are lowered this way on x86-64 (Windows and System V), AArch64 and WebAssembly, not on i386, 32-bit ARM or RISC-V, and not for the fixed parameters of a variadic function. A Djinn function that C calls (`[Abi]`, `[Export]`) takes scalars and pointers, not structs by value.
+
 With `--strict-externs`, an extern is visible only in the file that declares it (without it, every extern is visible everywhere; externs of the core library are always visible). `public extern` makes it visible to every file that sees its namespace (core, `std` and shared libc declarations use it). `internal extern` makes it visible to every file of the same namespace only.
 
 ### Attributes
@@ -120,6 +122,7 @@ operator_signature   = type "operator" operator_symbol "(" [ param_list ] ")" ";
 
 ```ebnf
 struct               = [ attributes ] [ "constexpr" | "abstract" ] "struct" [ "mut" ] IDENTIFIER [ generic_params ] [ primary_ctor ] [ where_clause ] [ struct_base ] ( ";" | struct_body ) ;
+refinement           = [ attributes ] "struct" IDENTIFIER ":" type "where" expression ";" ;   (* see Refinement types *)
 primary_ctor         = "(" [ param_list ] ")" ;   (* record form: each parameter becomes a field plus a constructor that assigns it *)
 struct_base          = ":" [ "interface" ] type { "," type } ;
 struct_body          = "{" { member } "}" ;
@@ -163,7 +166,7 @@ methods, constructors and operators can be overloaded by parameter types.
 ```ebnf
 throws_clause        = "throws" [ "(" type { "," type } ")" ] ;
 throw_statement      = "throw" expression ";" ;
-try_expression       = "try" expression [ "?:" expression ] ;
+try_expression       = "try" expression [ "?:" expression ] ;   (* a call to a throwing function, or a std::types "result" *)
 ```
 
 (* Errors are values, not exceptions: a throwing function returns a `{ tag, payload }` record by value.
@@ -171,6 +174,8 @@ try_expression       = "try" expression [ "?:" expression ] ;
 - `throws(T...)` lists what a function may raise; bare `throws` converts every error to the core `Error`.
 - `throw value;` sets the error state and returns.
 - `try expr ?: fallback` yields the fallback on failure; a bare `try expr` propagates (inside a `throws` caller).
+- The operand of `try` may also be a `result<T, E>` value of `std::types`: `Ok` yields the value, `Error` takes the
+  fallback or is thrown (`E` must then be an error type the caller declares). Anything else is an error.
 - `switch call() { Result v -> ..., ErrorType e -> ..., Error e -> ... }` matches the outcome of a throwing call.
 - Runtime panics (bounds, null, overflow in `t` mode, ...) are `R<code>` errors from `runtime_errors.djinn`, reported with
   a source snippet and shadow-stack in debug builds and with message and `file:line` in release builds. *)
@@ -200,6 +205,57 @@ i32 clamp(i32 value, i32 lo, i32 hi)
     return value < lo ? lo : (value > hi ? hi : value);
 }
 ```
+
+### Refinement types
+
+```djinn
+import std::types;
+
+struct Positive : u32 where value > 0;
+
+Positive checked(u32 raw) throws(ContractViolation) {
+    return try (Positive)raw;
+}
+
+i32 main() {
+    Positive one = 1;                           // a constant, checked while compiling
+    Positive other = try (Positive)0u ?: one;   // result<Positive, ContractViolation>
+    Positive trusted = (Positive!)other;        // the value; traps with R10013 if the predicate fails
+    return (i32)(one + other + trusted);
+}
+```
+
+`struct Name : base where predicate;` declares a type of its own with the representation of `base`, an integer or a float
+(not `bool`, `char`, an enum, `bf16` or another refinement, `E3086`). The predicate is a `bool` expression over `value`,
+of type `base`; it is compiled as a function of that file. The declaration has no body and no type parameters: a struct
+with members states its conditions with `invariant`.
+
+A refinement converts to its base (and to what the base widens to) implicitly, and its operators yield the base:
+`Positive + Positive` is a `u32`. Methods of the base are available on it. The other direction needs a construction:
+
+| Form | `check` (default) | `observe` | `ignore` |
+|---|---|---|---|
+| `(Name)x`, a `result<Name, ContractViolation>` | `Error` when it fails | reports, `Ok` | `Ok`, nothing evaluated |
+| `(Name!)x`, a `Name` | traps with `R10013` | reports, goes on | nothing evaluated |
+| a constant: `Name n = 5;`, `(Name!)5` | error `E3087` | warning `W6011` | warning `W6011` |
+
+- The mode is that of the file that declares the type, so a library keeps the mode it was built with. The predicate is
+  never turned into an optimizer assumption, and under `observe` or `ignore` nothing guarantees it holds.
+- Only a constant converts without a cast; any other value is `E3088`. The operand of a construction must widen to the
+  base (`E3091`): narrow it explicitly first. `!` is only valid on a cast to a refinement (`E3090`).
+- `(Name)x` needs `std::types` visible where the type is declared (`E3089`). The web target has no `result` yet, so there
+  only `(Name!)x` and constants are available.
+- A refined value is not changed in place: `++`, `--` and atomic arithmetic are `E3093`, and a compound assignment is
+  `E3088` because its operation yields the base. Assign a checked value.
+- Storage that starts at zero (a local or field without a value, `{}`, `new Name()`) is `E3092` when the predicate
+  rejects zero.
+- A foreign function cannot return a refinement or write one through a pointer (`E3094`). Reading memory as or from a
+  refinement through a pointer cast needs `unsafe`. Arrays do not convert into or from arrays, slices or pointers of a
+  refinement: convert element by element. Raw memory typed by a generic parameter is not checked inside the instance.
+- A union that holds a refinement is built from one of its payloads or variants, and no union converts implicitly into
+  anything that holds one (`E3054`).
+- A constant template parameter and a SIMD lane cannot be a refinement. As a type argument, `Positive` is an instance of
+  its own, and `T a + b` returned as `T` is `E3088`.
 
 ### Effects and regions (atomic / cooperative)
 
@@ -299,14 +355,20 @@ inspect_decl         = "$" "inspect" qualified_name "{" { "generate" "{" { membe
 
 ```ebnf
 generic_params       = "<" generic_param { "," generic_param } ">" ;
-generic_param        = IDENTIFIER [ "=" type ] ;
-generic_args         = "<" type { "," type } ">" ;
+generic_param        = [ type ] IDENTIFIER ;                           (* "i32 N": a constant parameter *)
+generic_args         = "<" generic_arg { "," generic_arg } ">" ;
+generic_arg          = type | constant_arg ;
+constant_arg         = INTEGER_LITERAL | "-" INTEGER_LITERAL | CHAR_LITERAL | "true" | "false" | "(" expression ")" ;
 where_clause         = "where" constraint { ";" "where" constraint } ;
 constraint           = IDENTIFIER ":" type { "," type } ;
 ```
 
 Generic structs, unions, interfaces, functions and methods are monomorphized on demand; type arguments are inferred from
-the arguments or the expected type when omitted. `impl Box<T> { ... }` names its own parameters.
+the arguments or the expected type when omitted: from `T`, `T*`, `Box<T>`, `T?` (given a `T` or a `T?`) and `T[N]`
+(the element and the length). `null` infers nothing. A parameter name appears once (`E3003`), and a call gives at most
+one explicit argument per parameter (`E3004`). `impl Box<T> { ... }` names its own parameters: distinct names, not types
+(`E3006`; there is no impl for one set of arguments). A `where` bound names an interface (`E3007`). A member cannot be
+`void` (`E3048`) or hold its own type by value (`E4003`), in a generic instance too.
 
 The body of a generic is also checked where it is declared, instantiated or not. A member missing from a type that does
 not depend on the parameters is an error there (`E3017`, `E3027`). On a parameter with `where` bounds, a member that
@@ -314,10 +376,27 @@ neither the bounds nor any type implementing all of them has is `E3074`. A type 
 interface or has a member of every name the interface requires. A parameter without bounds accepts any member until the
 instance is checked.
 
+A parameter is a template parameter as in C++: an untyped one (`struct S<T, N>`) takes a type or a constant, a typed one
+(`struct S<T, i32 N>`) only a constant of that type (integer, bool, char or enum; `E3080` for a type, `E3078` when the value
+does not fit). A constant argument is a literal, a parenthesized constant expression (`S<i32, (N * 2)>`,
+`S<i32, (cells(N))>` with a `constexpr` function), a `constexpr` global or a struct constant / enum variant
+(`S<Color::Red>`). In a call to a generic function `a < b` may be a comparison, so a plain constant name goes after a
+type argument (`count<i32, LANES>()`) or in parentheses (`shade<(LANES)>()`). Inside the instance the parameter is that
+constant: it folds like a literal, sizes inline arrays and can be passed on (`S<T, (N + 1)>`); using it as a type is
+`E3079`. Integer constants of untyped parameters are compared by value, so `S<4>` is one instance however the 4 was
+written. `Name<args>.member(...)` calls a static member of an instance.
+
+`type_trait(T, integer)` and `same_type(A, B)` are bool constants answered while checking (traits: integer, signed,
+unsigned, float, number, bool, char, pointer, struct, enum, array, copyable; `E3083` for another name); `std::types`
+wraps them as `is_integer<T>()`, `is_same<A, B>()` and so on. With `if constexpr` only the taken branch is checked, so
+generic code can have one branch per kind of type. A template that instantiates itself without end stops at 256
+levels (`E3084`).
+
 ### Types
 
 ```ebnf
-type                 = [ "mut" ] base_type { "*" | "?" | "[" [ expression ] "]" } ;
+type                 = [ "mut" ] base_type { "*" | "?" | "[" [ array_size ] "]" } ;
+array_size           = constant_arg | qualified_name ;    (* T[N]: an inline array; T[] is arr<T> *)
 base_type            = primitive_type | anonymous_struct | qualified_name [ generic_args ] | "void" | "auto" | "var" | "ptr" [ "<" type ">" ] | fn_type ;
 anonymous_struct     = "{" type IDENTIFIER { "," type IDENTIFIER } [ "," ] "}" ;  (* a struct declared in place; equal field lists are the same type *)
 fn_type              = "fn" "(" [ type { "," type } ] ")" [ "->" type ] ;    (* "fn" is a type only before "(" *)
@@ -333,12 +412,27 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
 
 - `T*` is a safe pointer, `ptr` / `ptr<T>` are raw pointers (dereference, indexing, arithmetic and int-to-pointer casts need
   `unsafe`), `T?` is `optional<T>` (`T*?` uses the pointer niche), `T[]` is `arr<T>`, `i8[n]` is a stack array (any primitive or struct type: `Point[n]` gives a `Point*`).
-- Overflow suffix: `w` wrapped (default, C-style), `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating.
+- A method of a struct must be called on a whole, aligned object: the optimizer assumes `this` is never null and all of it
+  can be read, so calling a method through a null or too short pointer made in `unsafe` code is undefined behavior, even
+  when the method reads no field. `async` methods carry no such assumption.
+- `T[N]` in a declaration (field, local, parameter, template argument) is an inline array: N elements held in the value
+  itself, copied with it, sized by a positive constant (`E3081` otherwise). Indexing is bounds checked: at compile time
+  for a constant index (`E3057`), at run time otherwise (R10010); writing an element needs a `mut` holder. It is built
+  with `{}` (zeros) or an array literal of exactly N elements, `.length` is not needed (N is known), and its elements must
+  be trivially copyable (`E3081` for `string[4]`). It is copied as a whole, so one type holds at most 4096 values in
+  inline arrays (`E3081`); larger buffers belong in `arr<T>` or `List<T>`.
+- Overflow suffix: `w` wrapped, `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating. Without one an
+  overflow is checked: it throws `Overflow` where the function lists it in `throws` and panics otherwise.
   On a cast the suffix picks the conversion: `(i16w)x` truncates like C, `(i16s)x` clamps to the range of `i16`, and a plain
   `(i16)x` panics when the value does not fit (R10005).
   `n` marks a non-zero type (`i32n` cannot hold 0), combinable in either order (`i32nw`).
+  A suffixed type argument is part of a generic instance: `Box<i32s>` and `Box<i32>` are different types (`E3054`
+  between them), and the members of `Box<i32s>` saturate. The mode is that of declarations written as the parameter
+  itself (`T value`); an element read through `[]` or `*` takes none.
 - `fn(A, B) -> R` is a closure type (no `->` means `void`, at most 8 parameters): a `{ code, environment }` value that
   moves, never copies, and frees its environment when disposed. A function name converts to it without allocating.
+- A union with payloads (`optional<T>`, `result<T, E>`) and an inline array convert implicitly only to their own type
+  (`E3054`); `T?` also takes a `T`, and a literal there is typed as `T`.
 - `isize` / `usize` are always 32 bits; `nint` has the target pointer width. `char` is a 32-bit Unicode scalar value.
   `str` is a trivial view `{ data, length }`, `string` an owned heap text.
 
@@ -398,22 +492,26 @@ shift                = term { ( "<<" | ">>" ) term } ;
 term                 = factor { ( "+" | "-" ) factor } ;
 factor               = unary { ( "*" | "/" | "%" ) unary } ;
 unary                = ( "!" | "-" | "~" | "*" | "&" | "++" | "--" ) unary | cast | await_expr | try_expression | postfix ;
-cast                 = "(" type ")" unary ;
+cast                 = "(" type [ "!" ] ")" unary ;                  (* "!": the checked value of a refinement type *)
 await_expr           = "await" unary ;
 blocking_wait        = postfix "." "sync" ;   (* not followed by "(" or "<"; same node as await_expr, blocking *)
-postfix              = primary { "." IDENTIFIER [ generic_args ] | "?." IDENTIFIER | "!." IDENTIFIER | "[" expression "]"
+postfix              = primary { "." IDENTIFIER [ generic_args ] | "?." IDENTIFIER | "!." IDENTIFIER | "[" expression "]"   (* primary may be Name<args> before "." *)
                      | "(" [ arg_list ] ")" | "++" | "--" | value_switch } ;
 
 primary              = INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | INTERP_STRING | CHAR_LITERAL | "true" | "false" | "null"
                      | IDENTIFIER | "this" | "(" expression ")" | array_literal | brace_initializer | new_expression
                      | type_expression | switch_expression | intrinsic_call | local_decl_expr | lambda ;
 
-array_literal        = "[" [ expression { "," expression } ] "]" ;
+array_literal        = "[" [ expression { "," expression } ] "]" ;   (* every element converts to the element type;
+                                                                         without one from context, numbers take the
+                                                                         widest of the same kind and signedness, and
+                                                                         unrelated types make an "arr<object>" *)
 brace_initializer    = [ type ] "{" [ init_element { "," init_element } ] "}" ;
 init_element         = [ "." IDENTIFIER "=" ] expression ;
 new_expression       = "new" type [ "(" [ arg_list ] ")" | brace_initializer ] ;
 type_expression      = IDENTIFIER [ generic_args ] "::" IDENTIFIER [ "(" [ arg_list ] ")" ] ;
-intrinsic_call       = ( "sizeof" | "alignof" | "typeof" | "likely" | "unlikely" | "expect" | "prefetch" | "bounds_check" ) "(" arg_list ")" ;
+intrinsic_call       = ( "sizeof" | "alignof" | "typeof" | "likely" | "unlikely" | "expect" | "prefetch" | "bounds_check" ) "(" arg_list ")"
+                     | "type_trait" "(" type "," IDENTIFIER ")" | "same_type" "(" type "," type ")" ;
 arg_list             = argument { "," argument } ;
 lambda               = "(" [ lambda_param { "," lambda_param } ] ")" "=>" ( expression | block ) ;
 lambda_param         = [ "mut" ] [ type ] IDENTIFIER ;
@@ -433,7 +531,10 @@ argument             = [ IDENTIFIER ":" ] expression ;
   supported yet. A value of a `fn` type is called like a function: `f(x)`, `this.on_click(id)`.
 - `expr is T` / `expr is T name` tests a boxed `object` and optionally binds the unboxed value; `expr is Enum::Variant a b`
   tests a union value and binds the payload.
-- `sync` is a contextual modifier (a method may still be called `sync`); `await` is an error inside a `sync` function. `task.sync` blocks the calling thread until the task completes (C# `GetAwaiter().GetResult()`) and warns (E6005) inside async functions. `await task` suspends in async functions and runs the event loop in the others; `spawn task;` schedules a task.
+- A function is async when its return type is written `task<T>` and its body awaits (or it is `main`), or when it says `async`. An async function must return `task<T>` (`task<void>` for no value, `E3075`); inside it `return` takes a `T`, and the error type of the task comes from `throws(E)` (`E3077`). A `task<T>` function with no `await` and no `async` returns a task it got from elsewhere. A generic function counts as awaiting only when its written return type is `task`.
+- `await task` is allowed only in async functions: it suspends the caller. Elsewhere it is `E3076`, and inside a `sync` function `E3061` (constructors, properties and operators cannot await).
+- `sync` is a contextual modifier (a method may still be called `sync`). `task.sync` blocks the calling thread until the task completes (C# `GetAwaiter().GetResult()`) and warns (E6005) inside async functions. `spawn task;` schedules a task.
+- A `public` function that blocks on or holds async work must declare `sync` or return `task<T>` (`E3063`).
 
 #### Switch expression
 

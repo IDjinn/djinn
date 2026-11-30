@@ -14,6 +14,9 @@ struct Completion {
         if (sym.kind == SK.FIELD) {
             return 5;
         }
+        if (sym.kind == SK.PROPERTY) {
+            return 10;
+        }
         if (sym.kind == SK.VARIABLE) {
             return 6;
         }
@@ -51,7 +54,57 @@ struct Completion {
             out.append(",\"detail\":");
             out.append_json_string(sym.detail);
         }
+        // what `completionItem/resolve` needs to find the declaration again
+        out.append(",\"data\":{\"uri\":");
+        out.append_json_string(sym.unit.uri);
+        out.append(",\"token\":");
+        out.append_int((i64)sym.name_tok);
+        out.append("}}");
+    }
+
+    // `completionItem/resolve`: the item again, with the documentation of its declaration.
+    public static unsafe ByteBuffer* resolve(JsonValue* params) {
+        ptr<i8> label = params.field_string("label");
+        if (label == null) {
+            return (ByteBuffer*)0;
+        }
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("{\"label\":");
+        out.append_json_string(label);
+        out.append(",\"kind\":");
+        out.append_int(params.field_int("kind", 1));
+        ptr<i8> detail = params.field_string("detail");
+        if (detail != null) {
+            out.append(",\"detail\":");
+            out.append_json_string(detail);
+        }
+        JsonValue* data = params.get("data");
+        if (data != null && data.field_string("uri") != null) {
+            ptr<i8> uri = data.field_string("uri");
+            i32 token = (i32)data.field_int("token", 0 - 1);
+            Unit* unit = Workspace.find_uri(uri);
+            if (unit != null && unit.syms != null) {
+                for (mut i32 i = 0; i < unit.syms.length; i = i + 1) {
+                    Sym* sym = (Sym*)unit.syms.get(i);
+                    if (sym.name_tok != token || !Strings.same(sym.name, label)) {
+                        continue;
+                    }
+                    ptr<i8> documentation = DocMarkdown.of(sym);
+                    if (documentation != null) {
+                        out.append(",\"documentation\":");
+                        Lsp.markdown(out, documentation);
+                    }
+                    break;
+                }
+            }
+            out.append(",\"data\":{\"uri\":");
+            out.append_json_string(uri);
+            out.append(",\"token\":");
+            out.append_int((i64)token);
+            out.append("}");
+        }
         out.append("}");
+        return out;
     }
 
     static unsafe void word(ByteBuffer* out, ptr<i8> text, i32 kind, bool* any) {
@@ -169,7 +222,7 @@ struct Completion {
     }
 
     static unsafe void keywords(ByteBuffer* out, bool* any, PointerList* names) {
-        ptr<i8> list = "struct union enum interface impl namespace import mut unsafe async await spawn const constexpr static extern abstract operator where this return if else for while do switch case default break continue new null true false try throw throws require ensure invariant atomic cooperative after_commit uow writes requires strategy access ordering isolation yield auto void public private macro";
+        ptr<i8> list = "struct union enum interface impl namespace import mut unsafe async sync await spawn const constexpr static extern abstract operator where this return if else for while do switch case default break continue new null true false try throw throws require ensure invariant atomic cooperative after_commit uow writes requires strategy access ordering isolation yield auto void public private macro";
         i32 length = strlen(list);
         mut i32 start = 0;
         for (mut i32 i = 0; i <= length; i = i + 1) {
@@ -201,12 +254,30 @@ struct Completion {
         }
     }
 
-    public static unsafe ByteBuffer* complete(Unit* u, i32 line, i32 character) {
+    // `trigger` is the character that opened the completion, or null.
+    public static unsafe ByteBuffer* complete(Unit* u, i32 line, i32 character, ptr<i8> trigger) {
         i32 offset = u.offset_of_position(line, character);
         ByteBuffer* out = ByteBuffer.create();
         out.append("{\"isIncomplete\":false,\"items\":[");
         mut bool any = false;
         PointerList* names = PointerList.create();
+        // a line comment includes the position right after its last character
+        i32 previous = u.token_at_offset(offset - 1);
+        if (previous >= 0 && (u.tkind[previous] == Tk.COMMENT || u.tkind[previous] == Tk.DOC)) {
+            bool line_comment = DocAssist.is_line_comment(u, previous);
+            if (line_comment || offset < u.tend[previous]) {
+                if (u.tkind[previous] == Tk.DOC) {
+                    return DocAssist.complete(u, previous, offset);
+                }
+                out.append("]}");
+                return out;
+            }
+        }
+        // these characters only open completions inside documentation comments
+        if (trigger != null && (Strings.same(trigger, "<") || Strings.same(trigger, "/") || Strings.same(trigger, "\""))) {
+            out.append("]}");
+            return out;
+        }
         i32 inside = u.token_at_offset(offset);
         if (inside >= 0 && offset > u.tstart[inside] && offset < u.tend[inside]) {
             i32 kind = u.tkind[inside];

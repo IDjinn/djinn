@@ -42,9 +42,14 @@ impl TypeChecker {
         if (then_type == else_type) {
             return then_type;
         }
+        if (Types.is_refined(expected)) {
+            this.require_value_type(then_branch, then_type, expected);
+            this.require_value_type(else_branch, else_type, expected);
+            return expected;
+        }
         bool numbers = (Types.is_integer(then_type) || Types.is_float(then_type)) && (Types.is_integer(else_type) || Types.is_float(else_type));
         if (numbers && (Types.widens(then_type, else_type) || Types.widens(else_type, then_type))) {
-            return Types.common(then_type, else_type);
+            return Types.common(Types.base_of(then_type), Types.base_of(else_type));
         }
         if (Types.is_nullable_pointer(then_type) && Types.is_safe_pointer(else_type)) {
             return then_type;
@@ -58,25 +63,16 @@ impl TypeChecker {
 
     u32 task_result(u32 type) {
         SymbolTable* symbols = this.symbols;
-        if (type == 0 || !Types.is_struct(type) || symbols.enum_of_type(type) != null) {
+        IdList* args = symbols.task_args(type);
+        if (args == null) {
             return 0;
         }
-        StructInfo* info = symbols.struct_at(Types.struct_index(type));
-        if (info.origin == null || info.type_args == null) {
-            return 0;
-        }
-        StructInfo* origin = info.origin;
-        if (origin.name_atom != Ast.intern_base_name("task", 4)) {
-            return 0;
-        }
-        IdList* args = info.type_args;
         return args.get(0) + 1;
     }
 
     u32 task_error(u32 type) {
         SymbolTable* symbols = this.symbols;
-        StructInfo* info = symbols.struct_at(Types.struct_index(type));
-        IdList* args = info.type_args;
+        IdList* args = symbols.task_args(type);
         return args.get(1);
     }
 
@@ -105,7 +101,21 @@ impl TypeChecker {
         return view;
     }
 
-    u32 task_of(u32 result, u32 error, Node* at) {
+    // The mode of the value an async function resolves to: of 'T' in a written 'task<T, E>', else of the written type.
+    unsafe u32 result_mode(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (declaration == null || declaration.type() == null) {
+            return 0;
+        }
+        mut TypeRef* written = declaration.type();
+        if (written.name_atom == Ast.intern_base_name("task", 4) && written.args != null) {
+            PointerList* given = written.args;
+            written = (TypeRef*)given.get(0);
+        }
+        return (u32)this.declared_mode_of(written, info).getValue();
+    }
+
+    u32 task_of(u32 result, u32 mode, u32 error, Node* at) {
         SymbolTable* symbols = this.symbols;
         u32 atom = Ast.intern_base_name("task", 4);
         StructInfo* template = symbols.find_core_struct(atom);
@@ -116,19 +126,21 @@ impl TypeChecker {
         IdList* args = IdList.create();
         args.push(result);
         args.push(error);
+        IdList* modes = IdList.create();
+        modes.push(mode);
         symbols.blame = at;
         SemanticAnalyzer* analyzer = symbols.analyzer;
-        return analyzer.instantiate(template, args);
+        return analyzer.instantiate(template, args, modes);
     }
 
     // A public function that works with tasks without awaiting them ('.sync' or an unawaited async call) must say
-    // whether it is 'async' or 'sync': that choice is part of its contract for the callers of a library.
+    // so in its signature, with 'sync' or a 'task<T>' result: that is part of its contract for the callers of a library.
     unsafe void check_public_contract(Node* node, FunctionInfo* owner) {
-        if (!owner.is_public || owner.is_async || owner.is_sync || owner.public_async_warned) {
+        if (!owner.is_public || owner.is_async || owner.is_sync || owner.public_async_warned || this.task_result(owner.return_type) != 0) {
             return;
         }
         owner.public_async_warned = true;
-        this.error_code(node, DiagnosticErrors.PUBLIC_NEEDS_ASYNC_OR_SYNC, "a public function that blocks on or holds async work must declare 'async' or 'sync'");
+        this.error_code(node, DiagnosticErrors.PUBLIC_NEEDS_ASYNC_OR_SYNC, "a public function that blocks on or holds async work must declare 'sync' or return 'task<T>'");
     }
 
     u32 check_await(Node* node) {
@@ -138,6 +150,8 @@ impl TypeChecker {
         }
         if (waiter != null && !node.flag() && waiter.is_sync) {
             this.error_code(node, DiagnosticErrors.AWAIT_IN_SYNC_FUNCTION, "'await' is not allowed in a 'sync' function; use '.sync' to block on the task");
+        } else if (waiter != null && !node.flag() && !waiter.is_async) {
+            this.error_code(node, DiagnosticErrors.AWAIT_NEEDS_TASK_RETURN, "'await' needs a function that returns 'task<T>'; change the return type or use '.sync' to block on the task");
         }
         if (waiter != null && node.flag()) {
             this.check_public_contract(node, waiter);
@@ -305,7 +319,26 @@ impl TypeChecker {
 
     u32 check_array_literal(Node* node, u32 expected) {
         SymbolTable* symbols = this.symbols;
-        mut u32 element = this.array_element(expected);
+        if (expected != 0 && Types.is_array(expected)) {
+            if ((i64)node.count() != Types.value_of(expected)) {
+                ByteBuffer* message = ByteBuffer.create();
+                message.append("the literal has ");
+                message.append_int((i64)node.count());
+                message.append(" elements, but '");
+                symbols.describe_type(expected, message);
+                message.append("' holds ");
+                message.append_int(Types.value_of(expected));
+                this.error_code(node, DiagnosticErrors.INVALID_ARRAY_SIZE, message.cstr());
+            }
+            u32 held = Types.element(expected);
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                Node* item = node.child(i);
+                this.require_value_type(item, this.check_expression(item, held), held);
+            }
+            return expected;
+        }
+        u32 wanted = this.value_inside_nullable_context(expected);
+        mut u32 element = this.array_element(wanted);
         if (element == 0 && node.count() == 0) {
             this.error_code(node, DiagnosticErrors.LITERAL_NEEDS_CONTEXT, "an empty array literal needs an array type from its context");
             return Types.i32_type();
@@ -313,13 +346,36 @@ impl TypeChecker {
         mut bool inferred = element == 0;
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
             u32 actual = this.check_expression(node.child(i), element);
-            if (element == 0) {
+            if (!inferred) {
+                this.require_value_type(node.child(i), actual, element);
+            } else if (element == 0) {
                 element = actual;
             } else if (inferred && actual != element && !this.same_number_kind(actual, element)) {
                 element = this.core_type("object");
                 inferred = false;
+            } else if (actual != element) {
+                if (!this.holds_refinement(element) && Types.widens(element, actual)) {
+                    element = actual;
+                } else {
+                    this.require_value_type(node.child(i), actual, element);
+                }
             }
         }
+        if (element != 0 && Types.is_void(element)) {
+            this.error_code(node, DiagnosticErrors.INVALID_VARIABLE, "an array cannot hold 'void' elements");
+            return expected != 0 ? expected : Types.i32_type();
+        }
+        // The expected array also says how its elements compute, which their type does not.
+        if (element != 0 && element == this.array_element(wanted)) {
+            return wanted;
+        }
+        mut u32 inherited = 0;
+        for (mut i32 i = 0; i < node.count() && Types.is_integer(element) && inherited == 0; i = i + 1) {
+            Node* item = node.child(i);
+            inherited = (u32)item.mode().getValue();
+        }
+        IdList* modes = IdList.create();
+        modes.push(inherited);
         u32 atom = Ast.intern_base_name("arr", 3);
         StructInfo* template = symbols.find_core_struct(atom);
         if (template == null || !template.is_template) {
@@ -330,7 +386,7 @@ impl TypeChecker {
         args.push(element);
         symbols.blame = node;
         SemanticAnalyzer* analyzer = symbols.analyzer;
-        return analyzer.instantiate(template, args);
+        return analyzer.instantiate(template, args, modes);
     }
 
     unsafe u32 check_struct_init(Node* node, u32 declared) {
@@ -338,6 +394,10 @@ impl TypeChecker {
         mut u32 expected = declared;
         if (node.type() != null) {
             expected = this.resolve_type(node.type(), node);
+        }
+        if (expected != 0 && Types.is_array(expected) && node.count() == 0) {
+            this.require_zero(node, expected);
+            return expected;
         }
         if (expected == 0 || !Types.is_struct(expected) || symbols.enum_of_type(expected) != null) {
             this.error_code(node, DiagnosticErrors.LITERAL_NEEDS_CONTEXT, "a struct initializer needs a struct type from its context");
@@ -385,7 +445,11 @@ impl TypeChecker {
             this.error_code(node.first(), DiagnosticErrors.INVALID_SWITCH, "switch expression needs an enum value");
             return Types.i32_type();
         }
+        return this.check_variant_arms(node, expected, owner);
+    }
 
+    unsafe u32 check_variant_arms(Node* node, u32 expected, StructInfo* owner) {
+        SymbolTable* symbols = this.symbols;
         PointerList* constants = owner.constants;
         mut i32 covered = 0;
         mut bool wildcard = false;
@@ -406,6 +470,7 @@ impl TypeChecker {
                 if (result == 0) {
                     result = wildcard_type;
                 }
+                this.require_refined_arm(arm.first(), wildcard_type, result);
                 continue;
             }
             Node* variant = symbols.find_constant(owner, arm.name());
@@ -442,6 +507,7 @@ impl TypeChecker {
             if (result == 0) {
                 result = arm_type;
             }
+            this.require_refined_arm(arm.first(), arm_type, result);
             scopes.reset_to(mark);
         }
         if (covered < constants.length && !wildcard) {

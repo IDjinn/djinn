@@ -44,6 +44,12 @@ impl CodeGenerator {
                     symbol = named;
                 }
             }
+            CAbiSignature* signature = this.c_signature(info, symbol);
+            info.c_signature = (ptr)signature;
+            if (signature != null && signature.rewrites()) {
+                this.declare_c_wrapper(info, symbol, signature);
+                continue;
+            }
             mut ptr existing = (ptr)0;
             if (info.is_extern) {
                 existing = LLVMGetNamedFunction(this.module, symbol);
@@ -55,11 +61,32 @@ impl CodeGenerator {
                 info.function = LLVMAddFunction(this.module, symbol, info.function_type);
                 this.apply_attributes(info);
                 this.apply_allocation(info);
+                if (signature != null) {
+                    this.apply_c_attributes(info.function, signature, false);
+                }
                 if (!info.is_extern) {
+                    this.apply_receiver_attributes(info);
                     this.share_definition(info);
                 }
             }
         }
+    }
+
+    // A struct method receives a pointer to a whole object. A coroutine is left out: it may outlive that object.
+    unsafe void apply_receiver_attributes(FunctionInfo* info) {
+        StructInfo* owner = info.owner;
+        if (!info.is_instance || info.is_async || owner == null || owner.is_enum || owner.is_primitive) {
+            return;
+        }
+        ptr receiver = this.llvm_type(owner.type_id);
+        u64 size = LLVMABISizeOfType(this.layout_data, receiver);
+        if (size == 0) {
+            return;
+        }
+        this.add_attribute(info.function, 1, "nonnull", 0);
+        this.add_attribute(info.function, 1, "noundef", 0);
+        this.add_attribute(info.function, 1, "dereferenceable", size);
+        this.add_attribute(info.function, 1, "align", (u64)LLVMABIAlignmentOfType(this.layout_data, receiver));
     }
 
     // A method of an extern "JS" struct is only a [Js] template (the JavaScript emitter inlines it), never a symbol.
@@ -191,7 +218,9 @@ impl CodeGenerator {
             }
         }
 
-        this.gen_statement(declaration.first());
+        if (!this.generate_simd_body(info)) {
+            this.gen_statement(declaration.first());
+        }
 
         if (info.is_async) {
             if (!this.is_terminated()) {
@@ -588,7 +617,8 @@ impl CodeGenerator {
             }
         }
         if (role != 0) {
-            this.mark_allocation(info.function, role, family, zeroed, this.parameter_index(info, "AllocSize"), this.parameter_index(info, "AllocPtr"), this.parameter_index(info, "AllocAlign"));
+            this.mark_allocation(info.function, role, family, zeroed, this.c_parameter_index(info, this.parameter_index(info, "AllocSize")),
+                this.c_parameter_index(info, this.parameter_index(info, "AllocPtr")), this.c_parameter_index(info, this.parameter_index(info, "AllocAlign")));
         }
     }
 
@@ -623,13 +653,14 @@ impl CodeGenerator {
             if (parameter.kind() != NodeKind::PARAMETER) {
                 continue;
             }
-            if ((i32)slot < params.length) {
+            i32 lowered = this.c_parameter_index(info, (i32)slot);
+            if ((i32)slot < params.length && lowered >= 0) {
                 PointerList* uses = Attributes.of(parameter);
                 for (mut i32 u = 0; u < uses.length; u = u + 1) {
                     AttributeUse* use = (AttributeUse*)uses.get(u);
                     ptr<i8> mapped = Attributes.parameter_llvm_name(use.name);
                     if (mapped != null) {
-                        this.add_attribute(info.function, slot + 1, mapped, (u64)use.int_arg);
+                        this.add_attribute(info.function, (u32)lowered + 1, mapped, (u64)use.int_arg);
                     }
                 }
             }
@@ -669,15 +700,22 @@ impl CodeGenerator {
             if (Strings.same(use.name, "Import") || Strings.same(use.name, "Export")) {
                 this.apply_web_linkage(info, use);
             }
+            if (Strings.same(use.name, "Abi")) {
+                this.apply_calling_convention(info, use);
+            }
             if (mapped != null) {
                 this.add_function_attribute(info.function, mapped);
                 if (Strings.same(use.name, "Inline")) {
                     this.add_function_attribute(info.function, "inlinehint");
                 }
             } else if (Strings.equals(use.name, (i32)strlen(use.name), "Const")) {
-                this.add_attribute(info.function, AttributeIndex.FUNCTION, "memory", 0);
+                if (!this.passes_through_memory(info)) {
+                    this.add_attribute(info.function, AttributeIndex.FUNCTION, "memory", 0);
+                }
             } else if (Strings.equals(use.name, (i32)strlen(use.name), "Pure")) {
-                this.add_attribute(info.function, AttributeIndex.FUNCTION, "memory", 1365);
+                if (!this.passes_through_memory(info)) {
+                    this.add_attribute(info.function, AttributeIndex.FUNCTION, "memory", 1365);
+                }
             } else if (use.text_arg != null && Strings.equals(use.name, (i32)strlen(use.name), "Llvm")) {
                 this.add_function_attribute(info.function, use.text_arg);
             } else if (Strings.same(use.name, "NonNull")) {
@@ -688,12 +726,10 @@ impl CodeGenerator {
                 }
             } else if (Strings.same(use.name, "Align")) {
                 this.align_function(info, use);
-            } else if (Strings.same(use.name, "Abi")) {
-                i32 convention = Attributes.abi_convention(use.text_arg);
-                if (convention > 0) {
-                    info.call_conv = convention;
-                    LLVMSetFunctionCallConv(info.function, (u32)convention);
-                }
+            } else if (Strings.same(use.name, "Target") && use.text_arg != null) {
+                this.apply_target_features(info, use);
+            } else if (Strings.same(use.name, "Simd")) {
+                this.add_function_attribute(info.function, "alwaysinline");
             }
         }
         if (info.node != null) {

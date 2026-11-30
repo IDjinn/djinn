@@ -11,7 +11,7 @@ impl SemanticAnalyzer {
                 this.scope = saved;
             } else if (declaration.kind() == NodeKind::IMPL_DECL) {
                 StructInfo* owner = this.impl_target(declaration);
-                if (owner != null && owner.is_template) {
+                if (owner != null && owner.is_template && this.accepts_impl_parameters(declaration, owner)) {
                     if (owner.impls == null) {
                         owner.impls = PointerList.create();
                     }
@@ -22,17 +22,51 @@ impl SemanticAnalyzer {
         }
     }
 
-    unsafe U32Map* impl_bindings(Node* declaration, IdList* args) {
+    // The arguments of 'impl Box<T>' declare the names its methods use, so anything but distinct names would be
+    // read as a parameter of that name and apply to every instance.
+    unsafe bool accepts_impl_parameters(Node* declaration, StructInfo* owner) {
+        TypeRef* target = declaration.type();
+        PointerList* names = target.args;
+        GenericParams* params = owner.generics;
+        if (names == null || names.length != params.count()) {
+            this.error_code(declaration, DiagnosticErrors.INVALID_IMPL, "impl must name every type parameter of the generic type");
+            return false;
+        }
+        SymbolTable* symbols = this.symbols;
+        for (mut i32 a = 0; a < names.length; a = a + 1) {
+            TypeRef* name = (TypeRef*)names.get(a);
+            bool plain = name.kind == TypeKind.NAMED && name.args == null && !name.nullable && name.full_atom == name.name_atom;
+            bool taken = plain && params.index_of(name.name_atom) < 0
+                && (symbols.find_struct(name.full_atom, name.name_atom, this.scope) != null
+                    || symbols.find_alias(name.full_atom, name.name_atom, this.scope) != null);
+            if (!plain || taken) {
+                this.error_code(declaration, DiagnosticErrors.INVALID_IMPL, "an impl of a generic type names its parameters, not types: an impl for one set of arguments is not supported");
+                return false;
+            }
+            for (mut i32 b = 0; b < a; b = b + 1) {
+                TypeRef* earlier = (TypeRef*)names.get(b);
+                if (earlier.name_atom == name.name_atom) {
+                    this.error_code(declaration, DiagnosticErrors.INVALID_IMPL, "each type parameter of an impl needs a name of its own");
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    unsafe U32Map* impl_bindings(Node* declaration, StructInfo* instance) {
+        IdList* args = instance.type_args;
+        SymbolTable* symbols = this.symbols;
         TypeRef* target = declaration.type();
         PointerList* names = target.args;
         if (names == null || names.length != args.length) {
-            this.error_code(declaration, DiagnosticErrors.INVALID_IMPL, "impl must name every type parameter of the generic type");
             return (U32Map*)0;
         }
         U32Map* bindings = U32Map.create(Memory.arena(), 8);
         for (mut i32 a = 0; a < names.length; a = a + 1) {
             TypeRef* name = (TypeRef*)names.get(a);
             bindings.put(name.name_atom, args.get(a));
+            bindings.put(SymbolTable.mode_key(name.name_atom), symbols.argument_mode(instance, a));
         }
         return bindings;
     }
@@ -188,6 +222,8 @@ impl SemanticAnalyzer {
                 IdList* names = params.names;
                 for (mut i32 a = 0; a < given.length; a = a + 1) {
                     interface_bindings.put(names.get(a), this.resolve((TypeRef*)given.get(a), at));
+                    u32 mode = symbols.mode_of((TypeRef*)given.get(a), symbols.bindings);
+                    interface_bindings.put(SymbolTable.mode_key(names.get(a)), mode);
                 }
             }
         } else if (reference.args != null) {
@@ -327,7 +363,16 @@ impl SemanticAnalyzer {
         if (method.is_instance == signature.flag()) {
             return false;
         }
-        if (method.return_type != this.resolve(signature.type(), signature)) {
+        mut u32 wanted = this.resolve(signature.type(), signature);
+        if (method.is_async) {
+            SymbolTable* symbols = this.symbols;
+            IdList* task = symbols.task_args(wanted);
+            if (task == null || (!Types.is_void(task.get(1)) && task.get(1) != this.thrown_type(method))) {
+                return false;
+            }
+            wanted = task.get(0);
+        }
+        if (method.return_type != wanted) {
             return false;
         }
         IdList* param_types = method.param_types;

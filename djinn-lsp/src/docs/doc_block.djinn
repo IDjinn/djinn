@@ -1,0 +1,202 @@
+namespace djinnc;
+
+// A problem inside a documentation comment. `from`/`to` and the fix are byte offsets of the file.
+struct DocError {
+    ptr<i8> id;
+    ptr<i8> message;
+    i32 severity;
+    i32 from;
+    i32 to;
+    ptr<i8> fix_title;
+    ptr<i8> fix_text;
+    i32 fix_from;
+    i32 fix_to;
+
+    public unsafe void fix(ptr<i8> title, i32 from, i32 to, ptr<i8> text) {
+        this.fix_title = title;
+        this.fix_from = from;
+        this.fix_to = to;
+        this.fix_text = text;
+    }
+}
+
+// The `///` (or `/** */`) comment of a declaration: its text without the comment markers, where each character of
+// that text is in the file, and the XML tree when it is written with tags.
+struct DocBlock {
+    Unit* unit;
+    Sym* owner;
+    i32 first_tok;
+    i32 last_tok;
+    ptr<i8> text;
+    i32 length;
+    ptr<i32> offsets;
+    bool xml;
+    DocNode* root;
+    PointerList* errors;
+
+    // The file offset of the character at `at`.
+    public unsafe i32 source_start(i32 at) {
+        if (at >= this.length) {
+            return this.source_end(this.length);
+        }
+        return this.offsets[at];
+    }
+
+    // The file offset right after the character before `to`.
+    public unsafe i32 source_end(i32 to) {
+        if (to <= 0) {
+            return this.offsets[0];
+        }
+        return this.offsets[to - 1] + 1;
+    }
+
+    public unsafe DocError* error(ptr<i8> id, ptr<i8> message, i32 severity, i32 from, i32 to) {
+        DocError* error = (DocError*)Memory.zalloc(sizeof(DocError));
+        error.id = id;
+        error.message = message;
+        error.severity = severity;
+        error.from = from;
+        error.to = to;
+        if (to <= from) {
+            error.to = from + 1;
+        }
+        this.errors.push((ptr)error);
+        return error;
+    }
+}
+
+struct DocSource {
+    // The first token of a declaration, its attributes included.
+    public static unsafe i32 declaration_start(Sym* sym) {
+        Unit* u = sym.unit;
+        mut i32 c = u.code_of[sym.first_tok];
+        if (c < 0) {
+            return sym.first_tok;
+        }
+        while (c > 0 && u.is_punct(c - 1, 93)) {
+            i32 open = u.match[c - 1];
+            if (open < 0) {
+                break;
+            }
+            c = open;
+        }
+        return u.code[c];
+    }
+
+    // The documentation comment written for this declaration, or null. Locals and parameters have none: a parameter
+    // is described by the `<param>` of its function.
+    public static unsafe DocBlock* of(Sym* sym) {
+        if (sym.is_local() || sym.kind == SK.IMPORT || sym.unit.syms == null) {
+            return (DocBlock*)0;
+        }
+        i32 raw = DocSource.declaration_start(sym);
+        mut DocBlock* block = DocSource.before(sym.unit, raw);
+        if (block == null && raw != sym.first_tok) {
+            block = DocSource.before(sym.unit, sym.first_tok);
+        }
+        if (block != null) {
+            block.owner = sym;
+        }
+        return block;
+    }
+
+    // The documentation comment that ends right above the token `raw`.
+    public static unsafe DocBlock* before(Unit* u, i32 raw) {
+        mut i32 first = raw;
+        mut i32 expected_line = u.line_of(u.tstart[raw]);
+        mut i32 cursor = raw - 1;
+        mut bool documented = false;
+        while (cursor >= 0 && (u.tkind[cursor] == Tk.COMMENT || u.tkind[cursor] == Tk.DOC)) {
+            i32 end_line = u.line_of(u.tend[cursor] - 1);
+            if (end_line + 1 < expected_line || end_line > expected_line || !u.starts_line(cursor)) {
+                break;
+            }
+            if (u.tkind[cursor] == Tk.DOC) {
+                documented = true;
+            }
+            first = cursor;
+            expected_line = u.line_of(u.tstart[cursor]);
+            cursor = cursor - 1;
+        }
+        if (!documented) {
+            return (DocBlock*)0;
+        }
+        return DocSource.read(u, first, raw);
+    }
+
+    // Reads the doc comment tokens of [first, end).
+    public static unsafe DocBlock* read(Unit* u, i32 first, i32 end) {
+        DocBlock* block = (DocBlock*)Memory.zalloc(sizeof(DocBlock));
+        block.unit = u;
+        block.first_tok = 0 - 1;
+        block.errors = PointerList.create();
+        mut i32 size = 1;
+        for (mut i32 t = first; t < end; t = t + 1) {
+            if (u.tkind[t] == Tk.DOC) {
+                size = size + u.tend[t] - u.tstart[t] + 1;
+            }
+        }
+        ByteBuffer* text = ByteBuffer.create();
+        block.offsets = (ptr<i32>)Memory.zalloc((u64)size * 4);
+        for (mut i32 t = first; t < end; t = t + 1) {
+            if (u.tkind[t] != Tk.DOC) {
+                continue;
+            }
+            if (block.first_tok < 0) {
+                block.first_tok = t;
+            }
+            block.last_tok = t;
+            DocSource.append(block, text, t);
+        }
+        block.length = text.length;
+        block.text = text.cstr();
+        block.xml = DocXml.looks_like_xml(block.text, block.length);
+        if (block.xml) {
+            DocXml.parse(block);
+        }
+        return block;
+    }
+
+    // Appends the lines of one comment token, without `///`, `/**`, the leading `*` and one space.
+    static unsafe void append(DocBlock* block, ByteBuffer* text, i32 raw) {
+        Unit* u = block.unit;
+        bool starred = u.text[u.tstart[raw] + 1] == 42;
+        i32 from = u.tstart[raw] + 3;
+        mut i32 to = u.tend[raw];
+        if (starred && to - from >= 2 && u.text[to - 1] == 47 && u.text[to - 2] == 42) {
+            to = to - 2;
+        }
+        mut i32 line_start = from;
+        for (mut i32 i = from; i <= to; i = i + 1) {
+            if (i < to && u.text[i] != 10) {
+                continue;
+            }
+            mut i32 a = line_start;
+            mut i32 b = i;
+            if (starred && line_start != from) {
+                while (a < b && (u.text[a] == 32 || u.text[a] == 9)) {
+                    a = a + 1;
+                }
+                if (a < b && u.text[a] == 42) {
+                    a = a + 1;
+                }
+            }
+            if (a < b && u.text[a] == 32) {
+                a = a + 1;
+            }
+            while (b > a && (u.text[b - 1] == 13 || u.text[b - 1] == 32 || u.text[b - 1] == 9)) {
+                b = b - 1;
+            }
+            // the empty lines that only open and close a block comment say nothing
+            if (!starred || b > a || (line_start != from && i != to)) {
+                for (mut i32 k = a; k < b; k = k + 1) {
+                    block.offsets[text.length] = k;
+                    text.append_byte((i32)u.text[k]);
+                }
+                block.offsets[text.length] = b;
+                text.append_byte(10);
+            }
+            line_start = i + 1;
+        }
+    }
+}

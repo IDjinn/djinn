@@ -2,6 +2,63 @@
 
 ## [Unreleased]
 
+### Changed
+- Struct methods tell LLVM that `this` points to a whole object (`nonnull noundef dereferenceable align`), which lets it move field reads out of loops and conditions. Breaking for `unsafe` code that calls a method through a null or too short pointer: it is undefined behavior, even when the method reads no field.
+- An unknown `[Abi(...)]` name on an `extern` declaration is an error (`E3067`), as it already was on a definition.
+
+### Fixed
+- `extern "C"` functions that take or return a struct by value did not follow the C calling convention (crash or wrong values on most struct sizes). They are now lowered as a C compiler does it on x86-64 (Windows and System V), AArch64 and WebAssembly. Narrow integers and `bool` are extended as the target requires.
+- `[Abi(Stdcall)]`, `[Abi(Fastcall)]`, `[Abi(SysV)]` and `[Abi(Win64)]` did not set the calling convention.
+- VS Code extension: profiling a library project with perf (the std, for example) reported "the Linux build failed (djinnc exit code 0)". It now says that a library has no entry point to profile, without building it.
+
+## [0.7.20] - 2026-11-28
+
+0.7.19 was not published (its release build failed on the language server): this release also carries its changes and those of 0.7.17 and 0.7.18, listed in their own sections of the changelog, breaking ones included.
+
+### Added
+- Refinement types (#21): `struct Positive : u32 where value > 0;` declares a type with the representation of an integer or float base and a predicate over `value`. `(Positive)x` returns a `result<Positive, ContractViolation>` (new core error type), `(Positive!)x` the value, trapping with R10013; both follow the contracts mode of the declaring file. A constant converts implicitly and is checked while compiling (`E3087`, `W6011` under `observe`/`ignore`); a refinement converts to its base and its operators yield the base. The compiler refuses zeroed storage a predicate rejects (`E3092`), in-place mutation (`E3093`), foreign functions that would produce one (`E3094`) and array, pointer or union conversions that would forge one. The web target has the `!` form and constants only. See `GRAMMAR.md`, "Refinement types".
+- `try` also takes a `result<T, E>` value: `try r ?: fallback`, or `try r` inside a function that declares `throws`.
+- Type arguments are inferred from inline arrays (`T[N]`, the element and the length) and from `T?` parameters.
+
+### Changed
+- Breaking: values the compiler accepted and then read as something else are errors. A union with payloads (`optional<T>`, `result<T, E>`) or an inline array converts implicitly only to its own type (`E3054`), and array literal elements must convert to the element type. A number literal whose array type is inferred widens to the widest element of its kind (`[1, big]` is an `arr<i64>`); other signedness mixes need a cast.
+- Breaking: `impl` of a generic type names distinct parameters, not types (`impl Box<i32>` applied to every instance, `E3006`); a type parameter is declared once (`E3003`); extra explicit type arguments are `E3004`; an unknown interface in a `where` bound is `E3007` even if the generic is never used.
+- Breaking: an overflow suffix on a type argument is part of the instance. `Box<i32s>`, `Box<i32w>` and `Box<i32>` are different types (also `arr<u32w>`, `optional<i32s>`, `task<i32s>` and every other generic type), so assigning one to another is an error (`E3054`).
+
+### Fixed
+- `i64? x = 5;` and `optional<f64> y = 2.5;` produced an empty value; the literal now takes the payload type.
+- An `extern` block after an `import` made the imported types unknown.
+- The compiler crashed on a `void` field or union payload, including one from a type argument (`Box<void>`), on a `void` array, and on a struct that holds itself by value; they are `E3048` and `E4003`.
+- `null` no longer decides a type argument of a generic call.
+- A generic struct ignored the overflow mode of its argument: `Acc<i32s>` trapped (R10008) instead of saturating. Its fields, methods and impls now follow it, as generic functions do, and the mode is inferred through `Box<T>` and `T?` parameters.
+
+## [0.7.19] - 2026-11-28
+
+0.7.17 and 0.7.18 were not published: this release also carries their changes, listed in their own sections of the changelog, breaking ones included.
+
+### Added
+- Template parameters that take constants, as non-type template parameters in C++: `struct Array<T, N>` takes a type or a constant for `N`, `struct Ring<T, u8 CAPACITY>` only a `u8` constant. An argument is a literal, a `constexpr` global, a struct constant or enum variant, or a parenthesized constant expression (`Matrix<(N * 2)>`, `i32[(cells(N))]` with a `constexpr` function). In a call to a generic function a plain constant name goes after a type argument (`count<i32, LANES>()`) or in parentheses (`shade<(LANES)>()`). Inside the instance the name folds to its constant; it is inferred from the arguments of generic functions. New errors: `E3078` (not a constant, or it does not fit the parameter), `E3079` (a constant used as a type), `E3080` (a type given to a constant parameter), `E3082` (a constant parameter that is not an integer, bool, char or enum).
+- Inline arrays `T[N]`: N elements held in the value (fields, locals, parameters), copied with it, built with `{}` or an array literal of exactly N values. Indexing is bounds checked at compile time for a constant index (`E3057`) and at run time otherwise (R10010); an element of an immutable holder cannot be changed (`E3042`); a size that is not a positive constant, a literal of another length and elements that own memory are `E3081`. They are copied as a whole, so one type holds at most 4096 values in inline arrays (`E3081`): keep larger buffers in an `arr<T>` or a `List`. Works on the web target too.
+- Templates that instantiate themselves without end stop at 256 levels with `E3084`.
+- An `arr<T>` converts to `slice<T>`; one made from the `arr` a method returns keeps borrowing the receiver (`E5003`, `E5006`).
+- `Name<args>.member(...)` calls a static member of a generic instance (`vector<u64, 4>.splat(1)`).
+- `type_trait(T, integer)` and `same_type(A, B)`: bool constants for `if constexpr` in generic code (`E3083` for an unknown trait), wrapped in `std::types` as `is_integer<T>()`, `is_float<T>()`, `is_same<A, B>()` and the like.
+- `std::simd`: `vector<T, N>` (1 to 64 lanes of an integer or float type, `E3085` for another shape, wrapping integer arithmetic, comparisons into `mask<N>`, `select`, shuffles, reductions, saturating and widening operations, `load`/`store` on slices with bounds checks and `unsafe` unaligned pointer forms), `mask<N>` (`any`, `all`, `count`, `bits`), `Vectors` (`concatenate`, `low_half`, `high_half`, `multiply_add_adjacent`, `sum_absolute_differences`) and `Cpu` (the SIMD extensions of the running CPU: `Cpu.has_avx2()`, read with cpuid). On native targets each `[Simd]` operation is generated as LLVM vector code (SSE/AVX, NEON, SIMD128, or scalar code on a CPU without SIMD); the Djinn body is its reference: it runs where there is no vector form (16-bit float lanes) and gives the same result. Outside `std::simd` the attribute does nothing. The JavaScript `--target web` has no `std::simd`; `--target wasm` does. `shuffle_bytes` uses `pshufb` (SSSE3/AVX2/AVX-512BW), `tbl` on AArch64 and `swizzle` on WebAssembly when the target has them.
+- `[Target("avx2")]` compiles a function for more CPU features than the program's target; calling it from code without them needs `unsafe` (`E3052`), after checking `Cpu`. Features of another architecture are ignored.
+
+### Changed
+- `str.hash()` and `string.hash()` of a constant fold at compile time (`constexpr u64 KEY = NAME.hash();`), and text literals carry the low 28 bits of their hash in `StringMeta` (above the 4 flag bits), so comparing two literals with different hashes returns without reading the bytes. `literal.meta.bits` is no longer just `1`: read the flags with `bits & 15` (`StringMeta.FLAGS_MASK` in std).
+- The hash of texts over 64 bytes runs on two `vector<u64, 4>`: AVX2 when the CPU has it, SSE2 otherwise on x86-64, scalar elsewhere; the value is unchanged.
+- The x86 features of a `--cpu` name come from a table generated from LLVM (`tools/cpu_features.sh`), which knows every name LLVM 21 does: calling a `[Target]` function no longer needs `unsafe` on a CPU that has the features but was missing from the old list (`emeraldrapids`, `lunarlake`, `sierraforest`, ...). A name outside the table gets the SSE2 baseline.
+
+### Fixed
+- A struct passed, assigned or returned where a different struct is expected is `E3054`. It was accepted, and the program read the bytes as the other struct. Two instances of one generic are different structs: `signal<u32> version = state(0);` makes a `signal<i32>`, so write `state((u32)0)`.
+- The compiler crashed at `-O1` and above on a loop inside the branch an `if constexpr` discards.
+- `--target wasm` links programs that use `fma`, `f16` or `bf16` (they failed with `undefined symbol: fma`, `__truncsfhf2`, ...).
+- Converting an `f64` to `f16` or `bf16` rounds once. It went through `f32`, so a value just off the point halfway between two results could round to the wrong one.
+
+## [0.7.18] - 2026-11-27
+
 ### Added
 - The body of a generic struct, `impl` block, function or method is checked where it is declared, instantiated or not, in programs and in libraries (a `--library` build with such an error writes no `.djlib`). A member missing from a type that does not depend on the parameters is `E3017` or `E3027`; on a parameter with `where` bounds, a member that neither the bounds nor any type implementing all of them has is the new `E3074`. A parameter without bounds is still checked only in each instance. A program that compiled with a broken body that nothing instantiated is now rejected.
 - Typed platform APIs in `std::sys`; failures are `result<T, OsError>`. `ProcessEnvironment` (`EnvironmentVariable` with `value`, `set`, `set_if_absent`, `remove`; `EnvironmentSnapshot`), `Arguments` and `ProcessArguments`, `ProcessId`, `OsHandle` and `Pipe`, `Module` and `ModuleSymbol`, `MemoryRegion` (bounds and protection checked), `Thread`, `SystemInfo` and `Duration`. Handles, modules, memory regions, commands and child processes are released by their owner; a value left inside its `result` or `optional` is not, so move it into a local or pass it by value.
@@ -15,6 +72,8 @@
 - A `str` or `string` given as an `i8*` union variant payload, and a byte pointer given as a `str` or `string` payload, is converted as in a call instead of being stored as it was, which read the wrong bytes.
 
 ### Changed
+- Breaking: an async function now writes `task<T>` as its return type (`task<void>` for no value). A function that returns `task<T>` and uses `await`, or is `main`, is async, so the `async` keyword is optional; with the keyword the `task<T>` is still required (`E3075`). `return` takes a `T`, and the error type of the task comes from `throws(E)` (`E3077`). The return type of a function is no longer rewritten because it awaits: `await` in a function that does not return a task is `E3076` (use `.sync` there), including `main`, constructors, properties and operators. A `task<T>` function with neither `await` nor `async` only passes a task on. Change `async i32 f()` to `task<i32> f()`; libraries must be rebuilt.
+- The unused `task<T>` struct of `std::sys`, whose methods were never implemented, was removed: it hid the core `task`. `Task.pause` and `Task.delay` return `task<void>`.
 - Breaking: the untyped `Process` API is gone. `Process.argc` / `argv` are `Arguments.all()` or `Process.arguments()`; `Process.env` is `ProcessEnvironment.value`; `Process.start` and the functions taking a `void*` process are `ProcessCommand` and `ChildProcess`; `Process.run` takes a `str` and returns `result<ProcessStatus, OsError>`. `getenv` and `system` stay as raw externs in `std::libc`.
 - The fallback of `??` and the argument of `Enum.parseValue` are type checked. A value without an implicit conversion is error `E3054`: a pointer, a float or a narrowing number as the fallback of an `i32?`, a pointer of another type as the fallback of a pointer, and a pointer, float, string, struct, unsigned integer or `bool` given to `parseValue`, which takes an `i64` (cast an unsigned value with `(i64)`). Before, the type checker accepted these; they then failed with `LLVM module verification failed` or compiled.
 - Constructor arguments (`new Box(x)`, `Box(x)`, generic and overloaded constructors) are checked like function call arguments: a narrowing or otherwise lossy conversion is error `E3054`, which names the parameter and the struct (add an explicit cast), so is a number or a pointer of another type used as a pointer, passing `null` or a nullable pointer as `T*` is `E3053`, and a struct where a number or pointer is expected (or the reverse) is `E3024`, as in a call. Before, the type checker accepted these.

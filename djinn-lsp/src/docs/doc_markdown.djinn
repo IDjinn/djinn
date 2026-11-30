@@ -1,0 +1,687 @@
+namespace djinnc;
+
+// Markdown built from the nodes of a documentation comment: runs of white space become one space.
+struct DocWriter {
+    ByteBuffer* out;
+    DocBlock* block;
+    bool space;
+    bool cell;
+
+    public static unsafe DocWriter* create(DocBlock* block) {
+        DocWriter* writer = (DocWriter*)Memory.zalloc(sizeof(DocWriter));
+        writer.out = ByteBuffer.create();
+        writer.block = block;
+        return writer;
+    }
+
+    unsafe i32 last() {
+        if (this.out.length == 0) {
+            return 0;
+        }
+        return (i32)this.out.data[this.out.length - 1];
+    }
+
+    // Appends markdown as it is, after the pending space.
+    public unsafe void markup(ptr<i8> value) {
+        this.separate();
+        this.out.append(value);
+    }
+
+    public unsafe void separate() {
+        i32 previous = this.last();
+        if (this.space && previous != 0 && previous != 10 && previous != 32) {
+            this.out.append_byte(32);
+        }
+        this.space = false;
+    }
+
+    public unsafe void text(ptr<i8> value) {
+        i32 length = strlen(value);
+        for (mut i32 i = 0; i < length; i = i + 1) {
+            i32 c = (i32)(u8)value[i];
+            if (DocText.is_space(c)) {
+                this.space = true;
+                continue;
+            }
+            this.separate();
+            i32 previous = this.last();
+            bool special = c == 92 || c == 96 || c == 42 || c == 95 || c == 91 || c == 93 || c == 60 || c == 62;
+            if (special || (c == 35 && (previous == 0 || previous == 10)) || (c == 124 && this.cell)) {
+                this.out.append_byte(92);
+            }
+            this.out.append_byte(c);
+        }
+    }
+
+    // Starts a new paragraph.
+    public unsafe void paragraph() {
+        this.space = false;
+        if (this.out.length == 0) {
+            return;
+        }
+        while (this.last() == 32) {
+            this.out.length = this.out.length - 1;
+        }
+        if (this.last() != 10) {
+            this.out.append_byte(10);
+        }
+        if (this.out.length < 2 || this.out.data[this.out.length - 2] != 10) {
+            this.out.append_byte(10);
+        }
+    }
+
+    public unsafe ptr<i8> finish() {
+        return DocText.trim(this.out.cstr());
+    }
+}
+
+struct DocMarkdown {
+    // What hover and completion show for a declaration, or null.
+    public static unsafe ptr<i8> of(Sym* sym) {
+        DocBlock* own = DocSource.of(sym);
+        ptr<i8> plain = DocMarkdown.plain(sym);
+        if (own != null && !own.xml) {
+            return plain;
+        }
+        if (own == null && plain != null) {
+            return plain;
+        }
+        PointerList* blocks = DocMarkdown.chain(sym);
+        if (blocks.length > 0) {
+            return DocMarkdown.sections(blocks);
+        }
+        if (DocMarkdown.described_by_owner(sym)) {
+            return DocMarkdown.parameter(sym.parent, sym.name);
+        }
+        return null;
+    }
+
+    // The short form, for signature help.
+    public static unsafe ptr<i8> summary(Sym* sym) {
+        DocBlock* own = DocSource.of(sym);
+        if (own == null || !own.xml) {
+            ptr<i8> plain = DocMarkdown.plain(sym);
+            if (plain != null) {
+                return plain;
+            }
+        }
+        PointerList* blocks = DocMarkdown.chain(sym);
+        ptr<i8> text = DocMarkdown.summary_section(blocks);
+        if (strlen(text) == 0) {
+            return null;
+        }
+        return text;
+    }
+
+    // The `<param>` of a parameter of `owner`, or null.
+    public static unsafe ptr<i8> parameter(Sym* owner, ptr<i8> name) {
+        PointerList* blocks = DocMarkdown.chain(owner);
+        for (mut i32 i = 0; i < blocks.length; i = i + 1) {
+            DocBlock* block = (DocBlock*)blocks.get(i);
+            if (!block.xml) {
+                continue;
+            }
+            for (mut i32 n = 0; n < block.root.children.length; n = n + 1) {
+                DocNode* node = (DocNode*)block.root.children.get(n);
+                ptr<i8> named = node.value("name");
+                if (node.named("param") && named != null && Strings.same(named, name)) {
+                    ptr<i8> text = DocMarkdown.body(block, node);
+                    if (strlen(text) > 0) {
+                        return text;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    static unsafe bool described_by_owner(Sym* sym) {
+        if (sym.parent == null) {
+            return false;
+        }
+        return (sym.flags & SF.PARAM) != 0 || (sym.kind == SK.FIELD && sym.parent.kind == SK.STRUCT);
+    }
+
+    // The comment text above a declaration, whatever its form.
+    public static unsafe ptr<i8> plain(Sym* sym) {
+        Unit* u = sym.unit;
+        if (u.code_of[sym.first_tok] < 0) {
+            return null;
+        }
+        i32 raw = DocSource.declaration_start(sym);
+        mut ptr<i8> doc = u.doc_before(raw);
+        if (doc == null && raw != sym.first_tok) {
+            doc = u.doc_before(sym.first_tok);
+        }
+        return doc;
+    }
+
+    // The comments that document a declaration: its own, then those it inherits (`<inheritdoc/>`, or nothing written
+    // on the implementation of an interface member).
+    public static unsafe PointerList* chain(Sym* sym) {
+        PointerList* blocks = PointerList.create();
+        mut Sym* current = sym;
+        for (mut i32 depth = 0; depth < 5 && current != null; depth = depth + 1) {
+            DocBlock* block = DocSource.of(current);
+            mut Sym* next = (Sym*)0;
+            if (block == null) {
+                if (DocMarkdown.plain(current) == null) {
+                    next = DocDecl.base_declaration(current);
+                }
+            } else {
+                blocks.push((ptr)block);
+                if (block.xml) {
+                    for (mut i32 i = 0; i < block.root.children.length; i = i + 1) {
+                        DocNode* node = (DocNode*)block.root.children.get(i);
+                        if (!node.named("inheritdoc")) {
+                            continue;
+                        }
+                        ptr<i8> cref = node.value("cref");
+                        if (cref != null) {
+                            Cref* resolved = Cref.resolve(current.unit, current, cref);
+                            next = resolved.target;
+                        } else {
+                            next = DocDecl.base_declaration(current);
+                        }
+                    }
+                }
+            }
+            if (next == sym) {
+                break;
+            }
+            current = next;
+        }
+        return blocks;
+    }
+
+    // The top level elements `tag` of the first comment of the chain that has any; `found` receives that comment.
+    static unsafe PointerList* elements(PointerList* blocks, ptr<i8> tag, DocBlock** found) {
+        PointerList* out = PointerList.create();
+        for (mut i32 i = 0; i < blocks.length && out.length == 0; i = i + 1) {
+            DocBlock* block = (DocBlock*)blocks.get(i);
+            if (!block.xml) {
+                continue;
+            }
+            for (mut i32 n = 0; n < block.root.children.length; n = n + 1) {
+                DocNode* node = (DocNode*)block.root.children.get(n);
+                if (node.named(tag)) {
+                    out.push((ptr)node);
+                    *(found + 0) = block;
+                }
+            }
+        }
+        return out;
+    }
+
+    // `<summary>` and whatever is written outside of the sections.
+    static unsafe ptr<i8> summary_section(PointerList* blocks) {
+        for (mut i32 i = 0; i < blocks.length; i = i + 1) {
+            DocBlock* block = (DocBlock*)blocks.get(i);
+            if (!block.xml) {
+                return DocText.trim(block.text);
+            }
+            DocWriter* writer = DocWriter.create(block);
+            for (mut i32 n = 0; n < block.root.children.length; n = n + 1) {
+                DocNode* node = (DocNode*)block.root.children.get(n);
+                if (node.named("summary")) {
+                    writer.paragraph();
+                    DocMarkdown.children(writer, node);
+                    writer.paragraph();
+                } else if (node.is_text() || !DocTags.section(node.name)) {
+                    DocMarkdown.render(writer, node);
+                }
+            }
+            ptr<i8> text = writer.finish();
+            if (strlen(text) > 0) {
+                return text;
+            }
+        }
+        return "";
+    }
+
+    static unsafe void heading(ByteBuffer* out, ptr<i8> title) {
+        if (out.length > 0) {
+            out.append("\n\n");
+        }
+        out.append("**");
+        out.append(title);
+        out.append("**");
+    }
+
+    // `- `name` — text` for every `<tag name="...">`, the first comment of the chain that describes a name wins.
+    static unsafe void named_list(ByteBuffer* out, PointerList* blocks, ptr<i8> tag, ptr<i8> title) {
+        PointerList* seen = PointerList.create();
+        for (mut i32 i = 0; i < blocks.length; i = i + 1) {
+            DocBlock* block = (DocBlock*)blocks.get(i);
+            if (!block.xml) {
+                continue;
+            }
+            for (mut i32 n = 0; n < block.root.children.length; n = n + 1) {
+                DocNode* node = (DocNode*)block.root.children.get(n);
+                ptr<i8> name = node.value("name");
+                if (!node.named(tag) || name == null || seen.contains_string(name)) {
+                    continue;
+                }
+                if (seen.length == 0) {
+                    DocMarkdown.heading(out, title);
+                    out.append("\n");
+                }
+                seen.push((ptr)name);
+                out.append("\n- `");
+                out.append(name);
+                out.append("`");
+                ptr<i8> text = DocMarkdown.body(block, node);
+                if (strlen(text) > 0) {
+                    out.append(" — ");
+                    DocMarkdown.indented(out, text);
+                }
+            }
+        }
+    }
+
+    // Keeps the following lines of a text inside its list entry.
+    static unsafe void indented(ByteBuffer* out, ptr<i8> text) {
+        i32 length = strlen(text);
+        for (mut i32 i = 0; i < length; i = i + 1) {
+            out.append_byte((i32)text[i]);
+            if (text[i] == 10) {
+                out.append("  ");
+            }
+        }
+    }
+
+    static unsafe void block_section(ByteBuffer* out, PointerList* blocks, ptr<i8> tag, ptr<i8> title, bool inline_text) {
+        DocBlock* block = (DocBlock*)0;
+        PointerList* nodes = DocMarkdown.elements(blocks, tag, &block);
+        mut bool first = true;
+        for (mut i32 i = 0; i < nodes.length; i = i + 1) {
+            ptr<i8> text = DocMarkdown.body(block, (DocNode*)nodes.get(i));
+            if (strlen(text) == 0) {
+                continue;
+            }
+            if (first) {
+                DocMarkdown.heading(out, title);
+                if (inline_text && !Paths.contains(text, "\n")) {
+                    out.append(" — ");
+                } else {
+                    out.append("\n\n");
+                }
+                first = false;
+            } else {
+                out.append("\n\n");
+            }
+            out.append(text);
+        }
+    }
+
+    static unsafe void error_list(ByteBuffer* out, PointerList* blocks) {
+        DocBlock* block = (DocBlock*)0;
+        PointerList* nodes = DocMarkdown.elements(blocks, "exception", &block);
+        if (nodes.length == 0) {
+            return;
+        }
+        DocMarkdown.heading(out, "Errors");
+        out.append("\n");
+        for (mut i32 i = 0; i < nodes.length; i = i + 1) {
+            DocNode* node = (DocNode*)nodes.get(i);
+            DocWriter* writer = DocWriter.create(block);
+            DocMarkdown.link(writer, node, false);
+            out.append("\n- ");
+            out.append(writer.finish());
+            ptr<i8> text = DocMarkdown.body(block, node);
+            if (strlen(text) > 0) {
+                out.append(" — ");
+                DocMarkdown.indented(out, text);
+            }
+        }
+    }
+
+    static unsafe void see_also(ByteBuffer* out, PointerList* blocks) {
+        DocBlock* block = (DocBlock*)0;
+        PointerList* nodes = DocMarkdown.elements(blocks, "seealso", &block);
+        if (nodes.length == 0) {
+            return;
+        }
+        DocMarkdown.heading(out, "See also");
+        for (mut i32 i = 0; i < nodes.length; i = i + 1) {
+            DocWriter* writer = DocWriter.create(block);
+            DocMarkdown.link(writer, (DocNode*)nodes.get(i), true);
+            if (i > 0) {
+                out.append(",");
+            }
+            out.append(" ");
+            out.append(writer.finish());
+        }
+    }
+
+    static unsafe ptr<i8> sections(PointerList* blocks) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append(DocMarkdown.summary_section(blocks));
+        DocMarkdown.named_list(out, blocks, "typeparam", "Type parameters");
+        DocMarkdown.named_list(out, blocks, "param", "Parameters");
+        DocMarkdown.block_section(out, blocks, "returns", "Returns", true);
+        DocMarkdown.block_section(out, blocks, "value", "Value", true);
+        DocMarkdown.error_list(out, blocks);
+        DocMarkdown.block_section(out, blocks, "remarks", "Remarks", false);
+        DocMarkdown.block_section(out, blocks, "example", "Example", false);
+        DocMarkdown.see_also(out, blocks);
+        if (out.length == 0) {
+            return null;
+        }
+        return out.cstr();
+    }
+
+    // What an element holds, as markdown.
+    public static unsafe ptr<i8> body(DocBlock* block, DocNode* node) {
+        DocWriter* writer = DocWriter.create(block);
+        DocMarkdown.children(writer, node);
+        return writer.finish();
+    }
+
+    static unsafe void children(DocWriter* writer, DocNode* node) {
+        for (mut i32 i = 0; i < node.children.length; i = i + 1) {
+            DocMarkdown.render(writer, (DocNode*)node.children.get(i));
+        }
+    }
+
+    static unsafe void wrapped(DocWriter* writer, DocNode* node, ptr<i8> marker) {
+        writer.markup(marker);
+        DocMarkdown.children(writer, node);
+        writer.out.append(marker);
+    }
+
+    static unsafe void render(DocWriter* writer, DocNode* node) {
+        if (node.is_text()) {
+            writer.text(node.text);
+        } else if (node.named("c")) {
+            ByteBuffer* content = ByteBuffer.create();
+            node.content(content);
+            DocMarkdown.code_span(writer, DocText.trim(content.cstr()));
+        } else if (node.named("code")) {
+            DocMarkdown.code_block(writer, node);
+        } else if (node.named("para")) {
+            writer.paragraph();
+            DocMarkdown.children(writer, node);
+            writer.paragraph();
+        } else if (node.named("see") || node.named("seealso")) {
+            DocMarkdown.link(writer, node, true);
+        } else if (node.named("paramref") || node.named("typeparamref")) {
+            ptr<i8> name = node.value("name");
+            if (name != null) {
+                DocMarkdown.code_span(writer, name);
+            }
+        } else if (node.named("b")) {
+            DocMarkdown.wrapped(writer, node, "**");
+        } else if (node.named("i")) {
+            DocMarkdown.wrapped(writer, node, "*");
+        } else if (node.named("br")) {
+            writer.space = false;
+            writer.out.append("  \n");
+        } else if (node.named("a")) {
+            DocMarkdown.link(writer, node, true);
+        } else if (node.named("list")) {
+            DocMarkdown.list(writer, node);
+        } else {
+            DocMarkdown.children(writer, node);
+        }
+    }
+
+    static unsafe void code_span(DocWriter* writer, ptr<i8> code) {
+        i32 length = strlen(code);
+        if (length == 0) {
+            return;
+        }
+        mut ptr<i8> fence = "`";
+        mut ptr<i8> pad = "";
+        if (Paths.contains(code, "`")) {
+            fence = "``";
+            pad = " ";
+        }
+        writer.markup(fence);
+        writer.out.append(pad);
+        for (mut i32 i = 0; i < length; i = i + 1) {
+            i32 c = (i32)code[i];
+            if (c == 10 || c == 13) {
+                writer.out.append_byte(32);
+            } else if (c == 124 && writer.cell) {
+                writer.out.append("\\|");
+            } else {
+                writer.out.append_byte(c);
+            }
+        }
+        writer.out.append(pad);
+        writer.out.append(fence);
+    }
+
+    // The lines of `<code>` without the indentation they all share and the blank lines around them.
+    static unsafe void code_block(DocWriter* writer, DocNode* node) {
+        ByteBuffer* content = ByteBuffer.create();
+        node.content(content);
+        ptr<i8> code = content.cstr();
+        i32 length = content.length;
+        mut i32 shared = 10000;
+        mut i32 first = 0 - 1;
+        mut i32 last = 0;
+        mut i32 start = 0;
+        for (mut i32 i = 0; i <= length; i = i + 1) {
+            if (i < length && code[i] != 10) {
+                continue;
+            }
+            mut i32 at = start;
+            while (at < i && (code[at] == 32 || code[at] == 9)) {
+                at = at + 1;
+            }
+            if (at < i) {
+                if (at - start < shared) {
+                    shared = at - start;
+                }
+                if (first < 0) {
+                    first = start;
+                }
+                last = i;
+            }
+            start = i + 1;
+        }
+        if (first < 0) {
+            return;
+        }
+        mut ptr<i8> fence = "```";
+        if (Paths.contains(code, "```")) {
+            fence = "~~~";
+        }
+        writer.paragraph();
+        writer.out.append(fence);
+        mut ptr<i8> language = node.value("language");
+        if (language == null) {
+            language = "djinn";
+        }
+        writer.out.append(language);
+        writer.out.append("\n");
+        start = first;
+        for (mut i32 i = first; i <= last; i = i + 1) {
+            if (i < last && code[i] != 10) {
+                continue;
+            }
+            if (i - start > shared) {
+                writer.out.append_slice(code + start + shared, i - start - shared);
+            }
+            writer.out.append("\n");
+            start = i + 1;
+        }
+        writer.out.append(fence);
+        writer.paragraph();
+    }
+
+    // `[label](file:///path#L3,5)` for a declaration of the workspace, `code` otherwise; `href` links to a page.
+    static unsafe void link(DocWriter* writer, DocNode* node, bool use_content) {
+        mut ptr<i8> label = "";
+        if (use_content) {
+            label = DocMarkdown.body(writer.block, node);
+        }
+        ptr<i8> href = node.value("href");
+        if (href != null) {
+            writer.markup("[");
+            if (strlen(label) > 0) {
+                writer.out.append(label);
+            } else {
+                writer.text(href);
+            }
+            writer.out.append("](");
+            writer.out.append(href);
+            writer.out.append(")");
+            return;
+        }
+        ptr<i8> word = node.value("langword");
+        if (word != null) {
+            DocMarkdown.code_span(writer, word);
+            return;
+        }
+        ptr<i8> cref = node.value("cref");
+        if (cref == null) {
+            if (strlen(label) > 0) {
+                writer.markup(label);
+            }
+            return;
+        }
+        Cref* resolved = Cref.resolve(writer.block.unit, writer.block.owner, cref);
+        mut ptr<i8> shown = DocMarkdown.display(cref);
+        Sym* target = resolved.target;
+        if (target == null) {
+            if (strlen(label) > 0) {
+                writer.markup(label);
+            } else {
+                DocMarkdown.code_span(writer, shown);
+            }
+            return;
+        }
+        writer.markup("[");
+        if (strlen(label) > 0) {
+            writer.out.append(label);
+        } else {
+            writer.space = false;
+            DocMarkdown.code_span(writer, shown);
+        }
+        writer.out.append("](");
+        Unit* u = target.unit;
+        i32 offset = u.tstart[target.name_tok];
+        i32 line = u.line_of(offset);
+        writer.out.append(u.uri);
+        writer.out.append("#L");
+        writer.out.append_int((i64)(line + 1));
+        writer.out.append(",");
+        writer.out.append_int((i64)(u.character_of_offset(line, offset) + 1));
+        writer.out.append(")");
+    }
+
+    // `List{T}` reads as `List<T>`.
+    static unsafe ptr<i8> display(ptr<i8> cref) {
+        i32 length = strlen(cref);
+        mut i32 start = 0;
+        if (length > 2 && cref[1] == 58 && cref[2] != 58) {
+            start = 2;
+        }
+        ByteBuffer* out = ByteBuffer.create();
+        for (mut i32 i = start; i < length; i = i + 1) {
+            if (cref[i] == 123) {
+                out.append_byte(60);
+            } else if (cref[i] == 125) {
+                out.append_byte(62);
+            } else {
+                out.append_byte((i32)cref[i]);
+            }
+        }
+        return out.cstr();
+    }
+
+    static unsafe DocNode* child(DocNode* node, ptr<i8> tag) {
+        for (mut i32 i = 0; i < node.children.length; i = i + 1) {
+            DocNode* found = (DocNode*)node.children.get(i);
+            if (found.named(tag)) {
+                return found;
+            }
+        }
+        return (DocNode*)0;
+    }
+
+    static unsafe ptr<i8> cell(DocBlock* block, DocNode* node, bool table) {
+        if (node == null) {
+            return "";
+        }
+        DocWriter* writer = DocWriter.create(block);
+        writer.cell = table;
+        DocMarkdown.children(writer, node);
+        ptr<i8> text = writer.finish();
+        if (!table) {
+            return text;
+        }
+        i32 length = strlen(text);
+        ByteBuffer* line = ByteBuffer.create();
+        for (mut i32 i = 0; i < length; i = i + 1) {
+            if (text[i] == 10) {
+                line.append_byte(32);
+            } else {
+                line.append_byte((i32)text[i]);
+            }
+        }
+        return line.cstr();
+    }
+
+    static unsafe void row(ByteBuffer* out, ptr<i8> term, ptr<i8> description) {
+        out.append("| ");
+        out.append(term);
+        out.append(" | ");
+        out.append(description);
+        out.append(" |\n");
+    }
+
+    static unsafe void list(DocWriter* writer, DocNode* node) {
+        ptr<i8> type = node.value("type");
+        bool table = type != null && Strings.same(type, "table");
+        bool numbered = type != null && Strings.same(type, "number");
+        writer.paragraph();
+        DocNode* header = DocMarkdown.child(node, "listheader");
+        if (table) {
+            if (header != null) {
+                DocMarkdown.row(writer.out, DocMarkdown.cell(writer.block, DocMarkdown.child(header, "term"), true), DocMarkdown.cell(writer.block, DocMarkdown.child(header, "description"), true));
+            } else {
+                DocMarkdown.row(writer.out, "Term", "Description");
+            }
+            writer.out.append("| --- | --- |\n");
+        }
+        mut i32 number = 0;
+        for (mut i32 i = 0; i < node.children.length; i = i + 1) {
+            DocNode* item = (DocNode*)node.children.get(i);
+            if (!item.named("item") && !(item.named("listheader") && !table)) {
+                continue;
+            }
+            DocNode* term = DocMarkdown.child(item, "term");
+            DocNode* description = DocMarkdown.child(item, "description");
+            if (table) {
+                if (term == null && description == null) {
+                    DocMarkdown.row(writer.out, DocMarkdown.cell(writer.block, item, true), "");
+                } else {
+                    DocMarkdown.row(writer.out, DocMarkdown.cell(writer.block, term, true), DocMarkdown.cell(writer.block, description, true));
+                }
+                continue;
+            }
+            if (numbered) {
+                number = number + 1;
+                writer.out.append_int((i64)number);
+                writer.out.append(". ");
+            } else {
+                writer.out.append("- ");
+            }
+            if (term == null && description == null) {
+                DocMarkdown.indented(writer.out, DocMarkdown.cell(writer.block, item, false));
+            } else {
+                DocMarkdown.indented(writer.out, DocMarkdown.cell(writer.block, term, false));
+                if (term != null && description != null) {
+                    writer.out.append(" — ");
+                }
+                DocMarkdown.indented(writer.out, DocMarkdown.cell(writer.block, description, false));
+            }
+            writer.out.append("\n");
+        }
+        writer.paragraph();
+    }
+}
