@@ -19,6 +19,15 @@ Working from a checkout:
 
 Settings: `djinn.server.path`, `djinn.compilerPath`, `djinn.runtimeDir`, `djinn.stdDir`, `djinn.runtimeLib`, `djinn.libDir`, `djinn.llvmBinDir`, `djinn.build.*`, `djinn.debug.optimization`, `djinn.perf.*`.
 
+## Documentation comments
+
+`///` comments with the XML tags of C# (`<summary>`, `<param>`, `<returns>`, …) show in hover, completion and signature help, and are checked as you type (see the [language server](../../djinn-lsp/README.md#documentation-comments)). In the editor:
+
+- Typing `///` above a declaration writes the whole comment, with a tab stop per tag (`djinn.documentation.autoGenerate`). The code action **Add documentation comment** does the same for a declaration that has none.
+- Enter continues a `///` or `/** */` comment.
+- Typing the `>` of a tag adds the closing tag (`djinn.documentation.autoClosingTags`).
+- Tags, attributes and entities are highlighted inside the comment; completion offers tags after `<`, attributes, and declarations in `cref="…"`.
+
 ## Profile with perf
 
 `Djinn: Profile (CPU, memory, pages, levels)` is the single entry point. `Djinn: Detect perf setup` finds where perf runs (the host on Linux, each WSL distribution on Windows), including the real binary under `/usr/lib/linux-tools/` when the Ubuntu wrapper fails on a WSL kernel, and checks CPU sampling, page faults, uprobes and `python3` (needed for allocations). It can pin the choice in `djinn.perf.runner`, `djinn.perf.distro` and `djinn.perf.path`; with `auto` (default) the first working one is used, and when none works the error says why and offers the install command.

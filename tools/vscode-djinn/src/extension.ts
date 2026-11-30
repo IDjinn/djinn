@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { Android } from "./android";
 import { DebugAdapterFactory, DebugProvider } from "./debug";
 import { InlineDiagnostics } from "./diagnostics";
+import { DocComments } from "./docComments";
 import { InlineFixes } from "./inlinefix";
 import { IrView } from "./ir";
 import { Profiling } from "./profiling";
@@ -66,6 +67,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
   await client.start();
+  // after the client: its change listener has to run before this one asks about the new text
+  context.subscriptions.push(new DocComments(client).register());
 }
 
 export async function deactivate(): Promise<void> {

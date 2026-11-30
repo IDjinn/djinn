@@ -2,7 +2,10 @@ namespace djinnc;
 
 struct RefHit {
     Unit* unit;
+    // the token of the use, or -1 for a name inside a documentation comment
     i32 token;
+    i32 from;
+    i32 to;
 }
 
 struct Navigation {
@@ -18,6 +21,8 @@ struct Navigation {
             out.append("(local) ");
         } else if (sym.kind == SK.FIELD) {
             out.append("(field) ");
+        } else if (sym.kind == SK.PROPERTY) {
+            out.append("(property) ");
         } else if (sym.kind == SK.ENUM_MEMBER) {
             out.append("(member) ");
             out.append(sym.parent.name);
@@ -29,31 +34,57 @@ struct Navigation {
         return out.cstr();
     }
 
-    public static unsafe ptr<i8> doc_for(Sym* sym) {
-        Unit* u = sym.unit;
-        mut i32 c = u.code_of[sym.first_tok];
-        if (c < 0) {
-            return null;
+    // The signature of a declaration, its documentation and where it lives.
+    public static unsafe ptr<i8> describe(Sym* sym) {
+        ByteBuffer* md = ByteBuffer.create();
+        md.append("```djinn\n");
+        md.append(Navigation.signature(sym));
+        md.append("\n```");
+        ptr<i8> doc = DocMarkdown.of(sym);
+        if (doc != null) {
+            md.append("\n\n");
+            md.append(doc);
         }
-        while (c > 0 && u.is_punct(c - 1, 93)) {
-            i32 open = u.match[c - 1];
-            if (open < 0) {
-                break;
-            }
-            c = open;
+        if (sym.is_global() && sym.unit.namespace_name != null) {
+            md.append("\n\n---\n*namespace* `");
+            md.append(sym.unit.namespace_name);
+            md.append("`");
+        } else if (sym.is_member() && sym.parent != null) {
+            md.append("\n\n---\n*member of* `");
+            md.append(sym.parent.name);
+            md.append("`");
         }
-        mut i32 raw = u.code[c];
-        mut ptr<i8> doc = u.doc_before(raw);
-        if (doc == null && raw != sym.first_tok) {
-            doc = u.doc_before(sym.first_tok);
+        return md.cstr();
+    }
+
+    // The declaration under the position, in code or in a documentation comment, and the bytes that name it.
+    public static unsafe Sym* symbol_at(Unit* u, i32 offset, i32* from, i32* to) {
+        DocRef* documented = DocLinks.at(u, offset);
+        if (documented != null) {
+            from[0] = documented.from;
+            to[0] = documented.to;
+            return documented.target;
         }
-        return doc;
+        i32 raw = u.token_touching(offset);
+        if (raw < 0) {
+            return (Sym*)0;
+        }
+        from[0] = u.tstart[raw];
+        to[0] = u.tend[raw];
+        return Resolve.at(u, raw);
     }
 
     public static unsafe ByteBuffer* hover(Unit* u, i32 line, i32 character) {
         i32 offset = u.offset_of_position(line, character);
         i32 raw = u.token_touching(offset);
-        if (raw < 0) {
+        if (raw < 0 || u.tkind[raw] == Tk.DOC) {
+            mut i32 comment = raw;
+            if (comment < 0) {
+                comment = u.token_at_offset(offset - 1);
+            }
+            if (comment >= 0 && u.tkind[comment] == Tk.DOC) {
+                return DocAssist.hover(u, comment, offset);
+            }
             return (ByteBuffer*)0;
         }
         i32 kind = u.tkind[raw];
@@ -88,23 +119,7 @@ struct Navigation {
             md.append(contextual_docs);
             return Navigation.hover_result(u, raw, md);
         }
-        md.append("```djinn\n");
-        md.append(Navigation.signature(sym));
-        md.append("\n```");
-        ptr<i8> doc = Navigation.doc_for(sym);
-        if (doc != null) {
-            md.append("\n\n");
-            md.append(doc);
-        }
-        if (sym.is_global() && sym.unit.namespace_name != null) {
-            md.append("\n\n---\n*namespace* `");
-            md.append(sym.unit.namespace_name);
-            md.append("`");
-        } else if (sym.is_member() && sym.parent != null) {
-            md.append("\n\n---\n*member of* `");
-            md.append(sym.parent.name);
-            md.append("`");
-        }
+        md.append(Navigation.describe(sym));
         return Navigation.hover_result(u, raw, md);
     }
 
@@ -123,7 +138,10 @@ struct Navigation {
         i32 raw = u.token_touching(offset);
         ByteBuffer* out = ByteBuffer.create();
         out.append("[");
-        if (raw >= 0) {
+        DocRef* documented = DocLinks.at(u, offset);
+        if (documented != null) {
+            Lsp.location(out, documented.target);
+        } else if (raw >= 0) {
             PointerList* found = Resolve.candidates(u, raw);
             for (mut i32 i = 0; i < found.length; i = i + 1) {
                 if (i > 0) {
@@ -185,37 +203,50 @@ struct Navigation {
                     continue;
                 }
                 if (Resolve.at(unit, raw) == target) {
-                    RefHit* hit = (RefHit*)Memory.zalloc(sizeof(RefHit));
-                    hit.unit = unit;
-                    hit.token = raw;
-                    hits.push((ptr)hit);
+                    Navigation.add_hit(hits, unit, raw, unit.tstart[raw], unit.tend[raw]);
+                }
+            }
+            PointerList* documented = DocLinks.collect(unit, target.name);
+            for (mut i32 i2 = 0; i2 < documented.length; i2 = i2 + 1) {
+                DocRef* reference = (DocRef*)documented.get(i2);
+                // only where the name itself is written: renaming a constructor does not touch the type
+                if (reference.target == target && reference.to - reference.from == length) {
+                    Navigation.add_hit(hits, unit, 0 - 1, reference.from, reference.to);
                 }
             }
         }
     }
 
+    static unsafe void add_hit(PointerList* hits, Unit* unit, i32 token, i32 from, i32 to) {
+        RefHit* hit = (RefHit*)Memory.zalloc(sizeof(RefHit));
+        hit.unit = unit;
+        hit.token = token;
+        hit.from = from;
+        hit.to = to;
+        hits.push((ptr)hit);
+    }
+
     public static unsafe ByteBuffer* references(Unit* u, i32 line, i32 character, bool include_declaration) {
         i32 offset = u.offset_of_position(line, character);
-        i32 raw = u.token_touching(offset);
+        i32 from = 0;
+        i32 to = 0;
         ByteBuffer* out = ByteBuffer.create();
         out.append("[");
-        if (raw >= 0) {
-            Sym* sym = Resolve.at(u, raw);
-            if (sym != null) {
-                PointerList* hits = PointerList.create();
-                Navigation.collect_references(sym, hits, (Unit*)0);
-                mut bool first = true;
-                for (mut i32 i = 0; i < hits.length; i = i + 1) {
-                    RefHit* hit = (RefHit*)hits.get(i);
-                    if (!include_declaration && hit.unit == sym.unit && hit.token == sym.name_tok) {
-                        continue;
-                    }
-                    if (!first) {
-                        out.append(",");
-                    }
-                    first = false;
-                    Lsp.token_location(out, hit.unit, hit.token);
+        Sym* sym = Navigation.symbol_at(u, offset, &from, &to);
+        if (sym != null) {
+            PointerList* hits = PointerList.create();
+            Navigation.collect_references(sym, hits, (Unit*)0);
+            mut bool first = true;
+            for (mut i32 i = 0; i < hits.length; i = i + 1) {
+                RefHit* hit = (RefHit*)hits.get(i);
+                if (!include_declaration && hit.unit == sym.unit && hit.token == sym.name_tok) {
+                    continue;
                 }
+                if (!first) {
+                    out.append(",");
+                }
+                first = false;
+                Lsp.byte_location(out, hit.unit, hit.from, hit.to);
             }
         }
         out.append("]");
@@ -224,23 +255,22 @@ struct Navigation {
 
     public static unsafe ByteBuffer* highlights(Unit* u, i32 line, i32 character) {
         i32 offset = u.offset_of_position(line, character);
-        i32 raw = u.token_touching(offset);
+        i32 from = 0;
+        i32 to = 0;
         ByteBuffer* out = ByteBuffer.create();
         out.append("[");
-        if (raw >= 0) {
-            Sym* sym = Resolve.at(u, raw);
-            if (sym != null) {
-                PointerList* hits = PointerList.create();
-                Navigation.collect_references(sym, hits, u);
-                for (mut i32 i = 0; i < hits.length; i = i + 1) {
-                    RefHit* hit = (RefHit*)hits.get(i);
-                    if (i > 0) {
-                        out.append(",");
-                    }
-                    out.append("{\"range\":");
-                    Lsp.token_range(out, hit.unit, hit.token, hit.token);
-                    out.append(",\"kind\":1}");
+        Sym* sym = Navigation.symbol_at(u, offset, &from, &to);
+        if (sym != null) {
+            PointerList* hits = PointerList.create();
+            Navigation.collect_references(sym, hits, u);
+            for (mut i32 i = 0; i < hits.length; i = i + 1) {
+                RefHit* hit = (RefHit*)hits.get(i);
+                if (i > 0) {
+                    out.append(",");
                 }
+                out.append("{\"range\":");
+                Lsp.range(out, hit.unit, hit.from, hit.to);
+                out.append(",\"kind\":1}");
             }
         }
         out.append("]");
@@ -250,18 +280,21 @@ struct Navigation {
     public static unsafe ByteBuffer* prepare_rename(Unit* u, i32 line, i32 character) {
         i32 offset = u.offset_of_position(line, character);
         i32 raw = u.token_touching(offset);
-        if (raw < 0 || (u.tkind[raw] != Tk.IDENT && u.tkind[raw] != Tk.TYPE)) {
+        bool documented = DocLinks.at(u, offset) != null;
+        if (!documented && (raw < 0 || (u.tkind[raw] != Tk.IDENT && u.tkind[raw] != Tk.TYPE))) {
             return (ByteBuffer*)0;
         }
-        Sym* sym = Resolve.at(u, raw);
+        i32 from = 0;
+        i32 to = 0;
+        Sym* sym = Navigation.symbol_at(u, offset, &from, &to);
         if (sym == null || sym.unit.library) {
             return (ByteBuffer*)0;
         }
         ByteBuffer* out = ByteBuffer.create();
         out.append("{\"range\":");
-        Lsp.token_range(out, u, raw, raw);
+        Lsp.range(out, u, from, to);
         out.append(",\"placeholder\":");
-        out.append_json_string(u.token_text(raw));
+        out.append_json_string(Strings.duplicate(u.text + from, to - from));
         out.append("}");
         return out;
     }
@@ -281,11 +314,12 @@ struct Navigation {
 
     public static unsafe ByteBuffer* rename(Unit* u, i32 line, i32 character, ptr<i8> new_name) {
         i32 offset = u.offset_of_position(line, character);
-        i32 raw = u.token_touching(offset);
-        if (raw < 0 || !Navigation.valid_identifier(new_name)) {
+        if (!Navigation.valid_identifier(new_name)) {
             return (ByteBuffer*)0;
         }
-        Sym* sym = Resolve.at(u, raw);
+        i32 from = 0;
+        i32 to = 0;
+        Sym* sym = Navigation.symbol_at(u, offset, &from, &to);
         if (sym == null || sym.unit.library) {
             return (ByteBuffer*)0;
         }
@@ -313,7 +347,7 @@ struct Navigation {
                     }
                     any = true;
                     out.append("{\"range\":");
-                    Lsp.token_range(out, unit, hit.token, hit.token);
+                    Lsp.range(out, unit, hit.from, hit.to);
                     out.append(",\"newText\":");
                     out.append_json_string(new_name);
                     out.append("}");
@@ -384,7 +418,7 @@ struct Navigation {
             label = sym.name;
         }
         out.append_json_string(label);
-        ptr<i8> doc = Navigation.doc_for(sym);
+        ptr<i8> doc = DocMarkdown.summary(sym);
         if (doc != null) {
             out.append(",\"documentation\":");
             Lsp.markdown(out, doc);
@@ -401,6 +435,11 @@ struct Navigation {
                 first = false;
                 out.append("{\"label\":");
                 out.append_json_string(param.detail);
+                ptr<i8> described = DocMarkdown.parameter(sym, param.name);
+                if (described != null) {
+                    out.append(",\"documentation\":");
+                    Lsp.markdown(out, described);
+                }
                 out.append("}");
             }
         }

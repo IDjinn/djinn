@@ -1,0 +1,384 @@
+namespace djinnc;
+
+// A forgiving reader of the XML of a documentation comment: whatever is not well formed stays readable as text and
+// becomes a `DocError`. The content of `<c>` and `<code>` is not parsed, so generics need no escaping there.
+struct DocXml {
+    DocBlock* block;
+    ptr<i8> text;
+    i32 length;
+    i32 pos;
+    PointerList* open;
+    ByteBuffer* pending;
+
+    // A comment is read as XML when it uses a tag the tools know, or closes some tag; otherwise it is plain text.
+    public static unsafe bool looks_like_xml(ptr<i8> text, i32 length) {
+        for (mut i32 i = 0; i + 1 < length; i = i + 1) {
+            if (text[i] != 60) {
+                continue;
+            }
+            bool closing = text[i + 1] == 47;
+            mut i32 from = i + 1;
+            if (closing) {
+                from = from + 1;
+            }
+            mut i32 end = from;
+            while (end < length && DocText.is_name_part((i32)text[end])) {
+                end = end + 1;
+            }
+            if (end == from || end >= length || !DocText.is_name_start((i32)text[from])) {
+                continue;
+            }
+            i32 after = (i32)text[end];
+            if (closing && after == 62) {
+                return true;
+            }
+            if (!closing && (after == 62 || after == 47 || DocText.is_space(after)) && DocTags.known(Strings.duplicate(text + from, end - from))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static unsafe void parse(DocBlock* block) {
+        DocXml* parser = (DocXml*)Memory.zalloc(sizeof(DocXml));
+        parser.block = block;
+        parser.text = block.text;
+        parser.length = block.length;
+        parser.open = PointerList.create();
+        parser.pending = ByteBuffer.create();
+        block.root = DocNode.element("", 0);
+        parser.open.push((ptr)block.root);
+        parser.run();
+    }
+
+    unsafe i32 at(i32 index) {
+        if (index >= this.length) {
+            return 0;
+        }
+        return (i32)(u8)this.text[index];
+    }
+
+    unsafe DocNode* top() {
+        return (DocNode*)this.open.get(this.open.length - 1);
+    }
+
+    unsafe void flush() {
+        if (this.pending.length == 0) {
+            return;
+        }
+        DocNode* parent = this.top();
+        parent.children.push((ptr)DocNode.run(Strings.duplicate(this.pending.cstr(), this.pending.length)));
+        this.pending.length = 0;
+    }
+
+    unsafe void run() {
+        while (this.pos < this.length) {
+            i32 c = this.at(this.pos);
+            if (c == 38) {
+                this.entity();
+            } else if (c != 60) {
+                this.pending.append_byte(c);
+                this.pos = this.pos + 1;
+            } else if (this.at(this.pos + 1) == 33 && this.at(this.pos + 2) == 45 && this.at(this.pos + 3) == 45) {
+                this.comment();
+            } else if (this.at(this.pos + 1) == 47) {
+                this.closing_tag();
+            } else if (DocText.is_name_start(this.at(this.pos + 1))) {
+                this.opening_tag();
+            } else {
+                this.stray_bracket("write &lt; for a '<' that does not start a tag");
+            }
+        }
+        this.flush();
+        i32 end = this.last_content();
+        while (this.open.length > 1) {
+            this.abandon(end);
+        }
+        this.block.root.to = this.length;
+    }
+
+    // Where a missing closing tag goes: after the last character that is not white space.
+    unsafe i32 last_content() {
+        mut i32 end = this.length;
+        while (end > 0 && DocText.is_space((i32)this.text[end - 1])) {
+            end = end - 1;
+        }
+        return this.block.source_end(end);
+    }
+
+    unsafe void comment() {
+        mut i32 end = this.pos + 4;
+        while (end + 2 < this.length && !(this.at(end) == 45 && this.at(end + 1) == 45 && this.at(end + 2) == 62)) {
+            end = end + 1;
+        }
+        this.pos = end + 3;
+        if (this.pos > this.length) {
+            this.pos = this.length;
+        }
+    }
+
+    unsafe void stray_bracket(ptr<i8> message) {
+        i32 from = this.block.source_start(this.pos);
+        DocError* error = this.block.error("doc-xml", message, DiagSeverity.INFORMATION, from, from + 1);
+        error.fix("Replace '<' with &lt;", from, from + 1, "&lt;");
+        this.pending.append_byte(60);
+        this.pos = this.pos + 1;
+    }
+
+    unsafe void entity() {
+        mut i32 end = this.pos + 1;
+        while (end < this.length && end - this.pos < 12 && (Strings.is_ident_part((char)(this.at(end))) || this.at(end) == 35)) {
+            end = end + 1;
+        }
+        if (this.at(end) == 59 && end > this.pos + 1) {
+            ptr<i8> name = Strings.duplicate(this.text + this.pos + 1, end - this.pos - 1);
+            i32 decoded = DocXml.code_point(name);
+            if (decoded > 0) {
+                this.pending.append_utf8((i64)decoded);
+                this.pos = end + 1;
+                return;
+            }
+        }
+        this.pending.append_byte(38);
+        this.pos = this.pos + 1;
+    }
+
+    static unsafe i32 code_point(ptr<i8> name) {
+        if (Strings.same(name, "lt")) {
+            return 60;
+        }
+        if (Strings.same(name, "gt")) {
+            return 62;
+        }
+        if (Strings.same(name, "amp")) {
+            return 38;
+        }
+        if (Strings.same(name, "quot")) {
+            return 34;
+        }
+        if (Strings.same(name, "apos")) {
+            return 39;
+        }
+        if (name[0] != 35) {
+            return 0;
+        }
+        bool hex = name[1] == 120 || name[1] == 88;
+        mut i32 radix = 10;
+        mut i32 i = 1;
+        if (hex) {
+            radix = 16;
+            i = 2;
+        }
+        i32 length = strlen(name);
+        mut i32 value = 0;
+        while (i < length && value < 1114112) {
+            i32 digit = Strings.digit_value((char)(name[i]));
+            if (digit < 0 || digit >= radix) {
+                return 0;
+            }
+            value = value * radix + digit;
+            i = i + 1;
+        }
+        if (value >= 1114112) {
+            return 0;
+        }
+        return value;
+    }
+
+    unsafe i32 name_end(i32 from) {
+        mut i32 end = from;
+        while (end < this.length && DocText.is_name_part(this.at(end))) {
+            end = end + 1;
+        }
+        return end;
+    }
+
+    unsafe i32 skip_space(i32 from) {
+        mut i32 at = from;
+        while (at < this.length && DocText.is_space(this.at(at))) {
+            at = at + 1;
+        }
+        return at;
+    }
+
+    unsafe void opening_tag() {
+        i32 start = this.pos;
+        i32 name_from = start + 1;
+        i32 name_to = this.name_end(name_from);
+        DocNode* node = DocNode.element(Strings.duplicate(this.text + name_from, name_to - name_from), start);
+        node.name_from = name_from;
+        node.name_to = name_to;
+        mut i32 at = name_to;
+        mut bool complete = false;
+        mut bool empty = false;
+        while (at < this.length) {
+            at = this.skip_space(at);
+            i32 c = this.at(at);
+            if (c == 62) {
+                at = at + 1;
+                complete = true;
+                break;
+            }
+            if (c == 47 && this.at(at + 1) == 62) {
+                at = at + 2;
+                complete = true;
+                empty = true;
+                break;
+            }
+            if (!DocText.is_name_start(c)) {
+                break;
+            }
+            at = this.attribute(node, at);
+            if (at < 0) {
+                break;
+            }
+        }
+        if (!complete) {
+            this.stray_bracket("this tag is not finished: add '>', or write &lt; for a '<'");
+            return;
+        }
+        this.flush();
+        node.open_end = at;
+        node.to = at;
+        DocNode* parent = this.top();
+        parent.children.push((ptr)node);
+        this.pos = at;
+        if (empty || node.named("br")) {
+            return;
+        }
+        this.open.push((ptr)node);
+        if (node.named("c") || node.named("code")) {
+            this.verbatim(node);
+        }
+    }
+
+    // `name="value"`; the index after it, or -1.
+    unsafe i32 attribute(DocNode* node, i32 from) {
+        i32 name_to = this.name_end(from);
+        mut i32 at = this.skip_space(name_to);
+        if (this.at(at) != 61) {
+            return 0 - 1;
+        }
+        at = this.skip_space(at + 1);
+        i32 quote = this.at(at);
+        if (quote != 34 && quote != 39) {
+            return 0 - 1;
+        }
+        mut i32 end = at + 1;
+        while (end < this.length && this.at(end) != quote && this.at(end) != 10) {
+            end = end + 1;
+        }
+        if (this.at(end) != quote) {
+            return 0 - 1;
+        }
+        DocAttr* attribute = (DocAttr*)Memory.zalloc(sizeof(DocAttr));
+        attribute.name = Strings.duplicate(this.text + from, name_to - from);
+        attribute.value = Strings.duplicate(this.text + at + 1, end - at - 1);
+        attribute.value_from = at + 1;
+        attribute.value_to = end;
+        node.attributes.push((ptr)attribute);
+        return end + 1;
+    }
+
+    // Reads up to the closing tag of `node`, keeping every other '<' as text.
+    unsafe void verbatim(DocNode* node) {
+        i32 name_length = node.name_to - node.name_from;
+        while (this.pos < this.length) {
+            i32 c = this.at(this.pos);
+            if (c == 60 && this.at(this.pos + 1) == 47 && Strings.starts_with(this.text, this.pos + 2, this.length, node.name) && !DocText.is_name_part(this.at(this.pos + 2 + name_length))) {
+                return;
+            }
+            if (c == 38) {
+                this.entity();
+            } else {
+                this.pending.append_byte(c);
+                this.pos = this.pos + 1;
+            }
+        }
+    }
+
+    unsafe void closing_tag() {
+        i32 start = this.pos;
+        i32 name_from = start + 2;
+        i32 name_to = this.name_end(name_from);
+        if (name_to == name_from) {
+            this.stray_bracket("write &lt; for a '<' that does not start a tag");
+            return;
+        }
+        ptr<i8> name = Strings.duplicate(this.text + name_from, name_to - name_from);
+        mut i32 at = this.skip_space(name_to);
+        if (this.at(at) == 62) {
+            at = at + 1;
+        } else {
+            i32 insert = this.block.source_end(name_to);
+            DocError* error = this.block.error("doc-xml", "this closing tag is missing '>'", DiagSeverity.WARNING, this.block.source_start(start), insert);
+            error.fix("Add '>'", insert, insert, ">");
+            at = name_to;
+        }
+        this.flush();
+        this.pos = at;
+        mut i32 depth = this.open.length - 1;
+        while (depth > 0) {
+            DocNode* candidate = (DocNode*)this.open.get(depth);
+            if (candidate.named(name)) {
+                break;
+            }
+            depth = depth - 1;
+        }
+        i32 source_from = this.block.source_start(start);
+        i32 source_to = this.block.source_end(at);
+        if (depth == 0) {
+            if (this.open.length == 1 || Suggest.distance(name, this.top().name) > 2) {
+                DocError* error = this.block.error("doc-xml", this.message("there is no <", name, "> to close here"), DiagSeverity.WARNING, source_from, source_to);
+                error.fix("Remove the closing tag", source_from, source_to, "");
+                return;
+            }
+            // a misspelled closing tag closes the element that is open
+            DocNode* current = this.top();
+            i32 from = this.block.source_start(name_from);
+            i32 to = this.block.source_end(name_to);
+            DocError* error = this.block.error("doc-xml", this.message("this closes <", current.name, ">, but the name is different"), DiagSeverity.WARNING, from, to);
+            error.fix("Rename the closing tag", from, to, current.name);
+            current.to = at;
+            this.open.truncate(this.open.length - 1);
+            return;
+        }
+        while (this.open.length - 1 > depth) {
+            this.abandon(source_from);
+        }
+        DocNode* node = this.top();
+        node.to = at;
+        this.open.truncate(this.open.length - 1);
+    }
+
+    unsafe ptr<i8> message(ptr<i8> before, ptr<i8> name, ptr<i8> after) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append(before);
+        out.append(name);
+        out.append(after);
+        return out.cstr();
+    }
+
+    // The element on top of the stack is never closed. A known tag is reported with the closing tag to add at
+    // `insert`; an unknown one (`List<T>`) goes back to being text.
+    unsafe void abandon(i32 insert) {
+        DocNode* node = this.top();
+        this.open.truncate(this.open.length - 1);
+        i32 from = this.block.source_start(node.from);
+        i32 to = this.block.source_end(node.open_end);
+        if (DocTags.known(node.name)) {
+            node.to = this.length;
+            DocError* error = this.block.error("doc-xml", this.message("<", node.name, "> is not closed"), DiagSeverity.WARNING, from, to);
+            error.fix(this.message("Add </", node.name, ">"), insert, insert, this.message("</", node.name, ">"));
+            return;
+        }
+        DocError* error = this.block.error("doc-xml", this.message("<", node.name, "> is not closed: write List{T} or &lt; for generics"), DiagSeverity.WARNING, from, to);
+        error.fix("Replace '<' with &lt;", from, from + 1, "&lt;");
+        DocNode* parent = this.top();
+        parent.children.truncate(parent.children.length - 1);
+        parent.children.push((ptr)DocNode.run(Strings.duplicate(this.text + node.from, node.open_end - node.from)));
+        for (mut i32 i = 0; i < node.children.length; i = i + 1) {
+            parent.children.push(node.children.get(i));
+        }
+    }
+}

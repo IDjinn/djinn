@@ -26,6 +26,26 @@ To add a diagnostic: create `src/diagnostics/rules/<name>.djinn` (copy `unclosed
 
 A rule can offer a quick fix with its finding: `report` returns the finding, and `item.fix(title, from, to, text)` replaces the bytes `[from, to)` with `text` (an insertion has `from == to`). The editor shows it as a quickfix; see `unmatched_bracket.djinn` and `unterminated_literal.djinn`.
 
+## Documentation comments
+
+`///` (or `/** */`) comments above a declaration document it. Written with the [XML tags of C#](https://learn.microsoft.com/dotnet/csharp/language-reference/xmldoc/recommended-tags) they are rendered in sections; any other text is shown as it is.
+
+```djinn
+/// <summary>Scales a square by <paramref name="factor"/>.</summary>
+/// <param name="shape">The square, see <see cref="Square.area"/>.</param>
+/// <param name="factor">How many times.</param>
+/// <returns>The new area, always &lt; 100.</returns>
+i32 scale(Square shape, i32 factor) { ... }
+```
+
+- Tags: `summary`, `remarks`, `returns`, `value`, `param`, `typeparam`, `paramref`, `typeparamref`, `exception` (shown as **Errors**), `see`, `seealso`, `example`, `c`, `code`, `para`, `list` (`bullet`, `number`, `table`) with `listheader`/`item`/`term`/`description`, `b`, `i`, `br`, `a`, `inheritdoc`.
+- `cref` takes `Name`, `Type.member`, `namespace::Name` and `List{T}` (or `List<T>`). Inside `<c>` and `<code>` the text is verbatim; elsewhere write `&lt;` for `<`.
+- A member that implements an interface and has no comment, or has `<inheritdoc/>`, shows the documentation of the interface member.
+- Editing: hover, completion (tags, attributes, `name`, `cref`, the whole comment on an empty `///` line), parameter documentation in signature help, definition/references/rename through `name` and `cref`, folding, and the code action **Add documentation comment**. The request `djinn/docTemplate` (`{textDocument, position}` just after a `///`) returns `{range, snippet}`, or null.
+- Findings: `doc-xml`, `doc-unknown-tag`, `doc-param`, `doc-typeparam`, `doc-missing-param` (only when some parameters are described) and `doc-cref`, most with a quick fix; `lint-disable:` in `djinn.editor` turns them off.
+
+The code lives in `src/docs/`. The compiler treats these comments as ordinary ones: it neither checks them nor writes a documentation file.
+
 ## For agents
 
 The same diagnostics from the command line, with the least text (`DJINNC` or `djinn.compilerPath` finds the compiler; the project is found from the file):

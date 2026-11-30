@@ -1,0 +1,655 @@
+namespace djinnc;
+
+// The items of one completion inside a documentation comment: they all replace [from, to).
+struct DocItems {
+    ByteBuffer* out;
+    Unit* unit;
+    i32 from;
+    i32 to;
+    i32 count;
+    // what a new line of a multi line snippet starts with
+    ptr<i8> prefix;
+    PointerList* labels;
+
+    // `{P}` in a snippet stands for the start of a comment line.
+    unsafe ptr<i8> expand(ptr<i8> snippet) {
+        ByteBuffer* text = ByteBuffer.create();
+        i32 length = strlen(snippet);
+        mut i32 i = 0;
+        while (i < length) {
+            if (Strings.starts_with(snippet, i, length, "{P}")) {
+                text.append(this.prefix);
+                i = i + 3;
+            } else {
+                text.append_byte((i32)snippet[i]);
+                i = i + 1;
+            }
+        }
+        return text.cstr();
+    }
+
+    public unsafe void add(ptr<i8> label, i32 kind, ptr<i8> filter, ptr<i8> insert, ptr<i8> documentation, bool suggest_again) {
+        if (this.labels.contains_string(label)) {
+            return;
+        }
+        this.labels.push((ptr)label);
+        if (this.count > 0) {
+            this.out.append(",");
+        }
+        this.out.append("{\"label\":");
+        this.out.append_json_string(label);
+        this.out.append(",\"kind\":");
+        this.out.append_int((i64)kind);
+        this.out.append(",\"filterText\":");
+        this.out.append_json_string(filter);
+        // the order of the calls is the order shown
+        this.out.append(",\"sortText\":\"");
+        this.out.append_int((i64)(10000 + this.count));
+        this.out.append("\",\"insertTextFormat\":2,\"insertTextMode\":2,\"textEdit\":{\"range\":");
+        Lsp.range(this.out, this.unit, this.from, this.to);
+        this.out.append(",\"newText\":");
+        this.out.append_json_string(this.expand(insert));
+        this.out.append("}");
+        if (documentation != null) {
+            this.out.append(",\"documentation\":");
+            Lsp.markdown(this.out, documentation);
+        }
+        if (suggest_again) {
+            this.out.append(",\"command\":{\"title\":\"Suggest\",\"command\":\"editor.action.triggerSuggest\"}");
+        }
+        this.out.append("}");
+        this.count = this.count + 1;
+    }
+}
+
+// Writing documentation comments: completion inside them, the skeleton for a declaration, hover on their tags.
+struct DocAssist {
+    public static unsafe bool is_line_comment(Unit* u, i32 raw) {
+        return u.text[u.tstart[raw] + 1] == 47;
+    }
+
+    // The declaration written right below the comment token `raw`.
+    public static unsafe Sym* declared_after(Unit* u, i32 raw) {
+        mut i32 next = raw + 1;
+        while (next < u.token_count && (u.tkind[next] == Tk.COMMENT || u.tkind[next] == Tk.DOC)) {
+            next = next + 1;
+        }
+        if (next >= u.token_count || u.line_of(u.tstart[next]) > u.line_of(u.tend[next - 1] - 1) + 1) {
+            return (Sym*)0;
+        }
+        for (mut i32 i = 0; i < u.syms.length; i = i + 1) {
+            Sym* sym = (Sym*)u.syms.get(i);
+            if (sym.is_local() || sym.kind == SK.IMPORT) {
+                continue;
+            }
+            if (sym.first_tok == next || DocSource.declaration_start(sym) == next) {
+                return sym;
+            }
+        }
+        return (Sym*)0;
+    }
+
+    // An empty `///` line with no other documentation around it.
+    static unsafe bool starts_comment(Unit* u, i32 raw) {
+        if (u.tkind[raw] != Tk.DOC || !DocAssist.is_line_comment(u, raw) || !u.starts_line(raw)) {
+            return false;
+        }
+        for (mut i32 i = u.tstart[raw] + 3; i < u.tend[raw]; i = i + 1) {
+            if (!DocText.is_space((i32)u.text[i])) {
+                return false;
+            }
+        }
+        i32 line = u.line_of(u.tstart[raw]);
+        if (raw > 0 && u.tkind[raw - 1] == Tk.DOC && u.line_of(u.tend[raw - 1] - 1) >= line - 1) {
+            return false;
+        }
+        if (raw + 1 < u.token_count && u.tkind[raw + 1] == Tk.DOC && u.line_of(u.tstart[raw + 1]) <= line + 1) {
+            return false;
+        }
+        return true;
+    }
+
+    static unsafe void template_line(ByteBuffer* out, ptr<i8> prefix, ptr<i8> open, ptr<i8> name, ptr<i8> close, i32* stop) {
+        out.append("\n");
+        out.append(prefix);
+        out.append(open);
+        if (name != null) {
+            out.append(name);
+            out.append("\">");
+        }
+        if (stop[0] > 0) {
+            out.append("$");
+            out.append_int((i64)stop[0]);
+            stop[0] = stop[0] + 1;
+        }
+        out.append(close);
+    }
+
+    // `/// <summary>` and a tag for each type parameter, parameter and result, with snippet tab stops when asked.
+    // The first line starts with `///`; the others start with `prefix`.
+    public static unsafe ptr<i8> template(Sym* sym, ptr<i8> prefix, bool snippet) {
+        ByteBuffer* out = ByteBuffer.create();
+        mut i32 stop = 0;
+        if (snippet) {
+            stop = 2;
+        }
+        out.append("/// <summary>\n");
+        out.append(prefix);
+        if (snippet) {
+            out.append("$1");
+        }
+        out.append("\n");
+        out.append(prefix);
+        out.append("</summary>");
+        PointerList* type_params = DocDecl.type_params(sym);
+        for (mut i32 i = 0; i < type_params.length; i = i + 1) {
+            DocAssist.template_line(out, prefix, "<typeparam name=\"", (ptr<i8>)type_params.get(i), "</typeparam>", &stop);
+        }
+        if (DocDecl.checks_params(sym)) {
+            PointerList* params = DocDecl.params(sym);
+            for (mut i32 i = 0; i < params.length; i = i + 1) {
+                Sym* param = (Sym*)params.get(i);
+                DocAssist.template_line(out, prefix, "<param name=\"", param.name, "</param>", &stop);
+            }
+        }
+        if (DocDecl.returns_value(sym)) {
+            DocAssist.template_line(out, prefix, "<returns>", null, "</returns>", &stop);
+        }
+        if (sym.kind == SK.PROPERTY) {
+            DocAssist.template_line(out, prefix, "<value>", null, "</value>", &stop);
+        }
+        return out.cstr();
+    }
+
+    // `djinn/docTemplate`: the skeleton that replaces the `///` just typed above a declaration.
+    public static unsafe ByteBuffer* template_request(Unit* u, i32 line, i32 character) {
+        i32 offset = u.offset_of_position(line, character);
+        i32 raw = u.token_at_offset(offset - 1);
+        if (raw < 0 || !DocAssist.starts_comment(u, raw)) {
+            return (ByteBuffer*)0;
+        }
+        Sym* sym = DocAssist.declared_after(u, raw);
+        if (sym == null) {
+            return (ByteBuffer*)0;
+        }
+        mut i32 end = u.tend[raw];
+        while (end > u.tstart[raw] && u.text[end - 1] == 13) {
+            end = end - 1;
+        }
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("{\"range\":");
+        Lsp.range(out, u, u.tstart[raw], end);
+        out.append(",\"snippet\":");
+        out.append_json_string(DocAssist.template(sym, "/// ", true));
+        out.append("}");
+        return out;
+    }
+
+    // The "Add documentation comment" action for the undocumented declaration on `line`.
+    public static unsafe void append_action(ByteBuffer* out, i32* count, Unit* u, i32 line) {
+        if (u.syms == null || u.library) {
+            return;
+        }
+        for (mut i32 i = 0; i < u.syms.length; i = i + 1) {
+            Sym* sym = (Sym*)u.syms.get(i);
+            if (sym.is_local() || sym.kind == SK.IMPORT || sym.kind == SK.NAMESPACE || sym.kind == SK.IMPL) {
+                continue;
+            }
+            i32 start = DocSource.declaration_start(sym);
+            i32 start_line = u.line_of(u.tstart[start]);
+            if (line < start_line || line > u.line_of(u.tstart[sym.name_tok]) || !u.starts_line(start) || DocSource.of(sym) != null) {
+                continue;
+            }
+            i32 from = u.line_starts[start_line];
+            ByteBuffer* indent = ByteBuffer.create();
+            indent.append_slice(u.text + from, u.tstart[start] - from);
+            ByteBuffer* prefix = ByteBuffer.create();
+            prefix.append(indent.cstr());
+            prefix.append("/// ");
+            ByteBuffer* text = ByteBuffer.create();
+            text.append(indent.cstr());
+            text.append(DocAssist.template(sym, prefix.cstr(), false));
+            text.append("\n");
+            if (count[0] > 0) {
+                out.append(",");
+            }
+            count[0] = count[0] + 1;
+            ByteBuffer* title = ByteBuffer.create();
+            title.append("Add documentation comment to '");
+            title.append(sym.name);
+            title.append("'");
+            out.append("{\"title\":");
+            out.append_json_string(title.cstr());
+            out.append(",\"kind\":\"refactor.rewrite\",\"edit\":{\"changes\":{");
+            out.append_json_string(u.uri);
+            out.append(":[{\"range\":");
+            Lsp.range(out, u, from, from);
+            out.append(",\"newText\":");
+            out.append_json_string(text.cstr());
+            out.append("}]}}}");
+            return;
+        }
+    }
+
+    static unsafe bool documents(DocBlock* block, ptr<i8> tag, ptr<i8> name) {
+        if (block == null || !block.xml) {
+            return false;
+        }
+        for (mut i32 i = 0; i < block.root.children.length; i = i + 1) {
+            DocNode* node = (DocNode*)block.root.children.get(i);
+            if (!node.named(tag)) {
+                continue;
+            }
+            if (name == null) {
+                return true;
+            }
+            ptr<i8> named = node.value("name");
+            if (named != null && Strings.same(named, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static unsafe ptr<i8> join(ptr<i8> a, ptr<i8> b, ptr<i8> c) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append(a);
+        out.append(b);
+        out.append(c);
+        return out.cstr();
+    }
+
+    static unsafe void tag_item(DocItems* items, ptr<i8> label, ptr<i8> tag, ptr<i8> snippet, bool suggest_again) {
+        items.add(label, 15, DocAssist.join("<", label, ""), snippet, DocTags.description(tag), suggest_again);
+    }
+
+    // The tags to write after '<': first what the declaration still misses.
+    static unsafe void tags(DocItems* items, Sym* owner) {
+        if (owner != null) {
+            DocBlock* block = DocSource.of(owner);
+            if (!DocAssist.documents(block, "summary", null)) {
+                DocAssist.tag_item(items, "summary", "summary", "<summary>$0</summary>", false);
+            }
+            PointerList* type_params = DocDecl.type_params(owner);
+            for (mut i32 i = 0; i < type_params.length; i = i + 1) {
+                ptr<i8> name = (ptr<i8>)type_params.get(i);
+                if (!DocAssist.documents(block, "typeparam", name)) {
+                    ptr<i8> label = DocAssist.join("typeparam name=\"", name, "\"");
+                    DocAssist.tag_item(items, label, "typeparam", DocAssist.join("<", label, ">$0</typeparam>"), false);
+                }
+            }
+            PointerList* params = DocDecl.params(owner);
+            for (mut i32 i = 0; i < params.length; i = i + 1) {
+                Sym* param = (Sym*)params.get(i);
+                if (!DocAssist.documents(block, "param", param.name)) {
+                    ptr<i8> label = DocAssist.join("param name=\"", param.name, "\"");
+                    DocAssist.tag_item(items, label, "param", DocAssist.join("<", label, ">$0</param>"), false);
+                }
+            }
+            if (DocDecl.returns_value(owner) && !DocAssist.documents(block, "returns", null)) {
+                DocAssist.tag_item(items, "returns", "returns", "<returns>$0</returns>", false);
+            }
+            if (owner.kind == SK.PROPERTY && !DocAssist.documents(block, "value", null)) {
+                DocAssist.tag_item(items, "value", "value", "<value>$0</value>", false);
+            }
+            for (mut i32 i = 0; i < params.length; i = i + 1) {
+                Sym* param = (Sym*)params.get(i);
+                ptr<i8> label = DocAssist.join("paramref name=\"", param.name, "\"");
+                DocAssist.tag_item(items, label, "paramref", DocAssist.join("<", label, "/>$0"), false);
+            }
+            PointerList* visible = DocDecl.visible_type_params(owner);
+            for (mut i32 i = 0; i < visible.length; i = i + 1) {
+                ptr<i8> label = DocAssist.join("typeparamref name=\"", (ptr<i8>)visible.get(i), "\"");
+                DocAssist.tag_item(items, label, "typeparamref", DocAssist.join("<", label, "/>$0"), false);
+            }
+        }
+        DocAssist.tag_item(items, "summary", "summary", "<summary>$0</summary>", false);
+        DocAssist.tag_item(items, "remarks", "remarks", "<remarks>$0</remarks>", false);
+        DocAssist.tag_item(items, "param", "param", "<param name=\"$1\">$0</param>", true);
+        DocAssist.tag_item(items, "typeparam", "typeparam", "<typeparam name=\"$1\">$0</typeparam>", true);
+        DocAssist.tag_item(items, "returns", "returns", "<returns>$0</returns>", false);
+        DocAssist.tag_item(items, "value", "value", "<value>$0</value>", false);
+        DocAssist.tag_item(items, "exception", "exception", "<exception cref=\"$1\">$0</exception>", true);
+        DocAssist.tag_item(items, "example", "example", "<example>\n{P}<code>\n{P}$0\n{P}</code>\n{P}</example>", false);
+        DocAssist.tag_item(items, "see cref", "see", "<see cref=\"$1\"/>$0", true);
+        DocAssist.tag_item(items, "see href", "see", "<see href=\"$1\">$0</see>", false);
+        DocAssist.tag_item(items, "see langword", "see", "<see langword=\"${1|null,true,false,void,await,mut,unsafe|}\"/>$0", false);
+        DocAssist.tag_item(items, "seealso", "seealso", "<seealso cref=\"$1\"/>$0", true);
+        DocAssist.tag_item(items, "inheritdoc", "inheritdoc", "<inheritdoc/>$0", false);
+        DocAssist.tag_item(items, "c", "c", "<c>$0</c>", false);
+        DocAssist.tag_item(items, "code", "code", "<code>\n{P}$0\n{P}</code>", false);
+        DocAssist.tag_item(items, "para", "para", "<para>$0</para>", false);
+        DocAssist.tag_item(items, "paramref", "paramref", "<paramref name=\"$1\"/>$0", true);
+        DocAssist.tag_item(items, "typeparamref", "typeparamref", "<typeparamref name=\"$1\"/>$0", true);
+        DocAssist.tag_item(items, "list", "list", "<list type=\"${1|bullet,number,table|}\">\n{P}<item><description>$0</description></item>\n{P}</list>", false);
+        DocAssist.tag_item(items, "listheader", "listheader", "<listheader><term>$1</term><description>$0</description></listheader>", false);
+        DocAssist.tag_item(items, "item", "item", "<item><description>$0</description></item>", false);
+        DocAssist.tag_item(items, "term", "term", "<term>$0</term>", false);
+        DocAssist.tag_item(items, "description", "description", "<description>$0</description>", false);
+        DocAssist.tag_item(items, "b", "b", "<b>$0</b>", false);
+        DocAssist.tag_item(items, "i", "i", "<i>$0</i>", false);
+        DocAssist.tag_item(items, "br", "br", "<br/>$0", false);
+        DocAssist.tag_item(items, "a", "a", "<a href=\"$1\">$0</a>", false);
+    }
+
+    // The innermost element still open at `offset`, looking only at the comment lines above it.
+    static unsafe ptr<i8> open_element(Unit* u, i32 raw, i32 offset) {
+        mut i32 first = raw;
+        while (first > 0 && u.tkind[first - 1] == Tk.DOC && u.line_of(u.tend[first - 1] - 1) >= u.line_of(u.tstart[first]) - 1) {
+            first = first - 1;
+        }
+        PointerList* stack = PointerList.create();
+        for (mut i32 t = first; t <= raw; t = t + 1) {
+            mut i32 end = u.tend[t];
+            if (end > offset) {
+                end = offset;
+            }
+            mut i32 i = u.tstart[t];
+            while (i < end) {
+                if (u.text[i] != 60) {
+                    i = i + 1;
+                    continue;
+                }
+                bool closing = i + 1 < end && u.text[i + 1] == 47;
+                mut i32 from = i + 1;
+                if (closing) {
+                    from = from + 1;
+                }
+                mut i32 to = from;
+                while (to < end && DocText.is_name_part((i32)u.text[to])) {
+                    to = to + 1;
+                }
+                if (to == from) {
+                    i = i + 1;
+                    continue;
+                }
+                ptr<i8> name = Strings.duplicate(u.text + from, to - from);
+                mut i32 stop = to;
+                while (stop < end && u.text[stop] != 62 && u.text[stop] != 60) {
+                    stop = stop + 1;
+                }
+                if (closing) {
+                    for (mut i32 d = stack.length - 1; d >= 0; d = d - 1) {
+                        if (Strings.same((ptr<i8>)stack.get(d), name)) {
+                            stack.truncate(d);
+                            break;
+                        }
+                    }
+                } else if (stop < end && u.text[stop] == 62 && u.text[stop - 1] != 47 && DocTags.known(name) && !Strings.same(name, "br")) {
+                    stack.push((ptr)name);
+                }
+                i = stop;
+            }
+        }
+        if (stack.length == 0) {
+            return null;
+        }
+        return (ptr<i8>)stack.get(stack.length - 1);
+    }
+
+    static unsafe void symbol_item(DocItems* items, Sym* sym) {
+        if (sym.kind == SK.OPERATOR || sym.kind == SK.CONSTRUCTOR || sym.kind == SK.IMPL || sym.kind == SK.IMPORT || sym.is_local()) {
+            return;
+        }
+        items.add(sym.name, Completion.item_kind(sym), sym.name, sym.name, sym.detail, false);
+    }
+
+    static unsafe void cref_values(DocItems* items, Sym* owner, ptr<i8> typed) {
+        Unit* u = items.unit;
+        i32 length = strlen(typed);
+        mut i32 split = length;
+        while (split > 0 && typed[split - 1] != 46 && typed[split - 1] != 58) {
+            split = split - 1;
+        }
+        Workspace* ws = Workspace.get();
+        if (split > 0) {
+            // after `Type.` or `namespace::` only what is inside of it
+            items.from = items.to - (length - split);
+            mut i32 end = split;
+            while (end > 0 && (typed[end - 1] == 46 || typed[end - 1] == 58)) {
+                end = end - 1;
+            }
+            Cref* qualifier = Cref.resolve(u, owner, Strings.duplicate(typed, end));
+            Sym* target = qualifier.target;
+            if (target == null) {
+                return;
+            }
+            for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
+                Unit* unit = (Unit*)ws.units.get(i);
+                if (unit.syms == null) {
+                    continue;
+                }
+                for (mut i32 s = 0; s < unit.syms.length; s = s + 1) {
+                    Sym* sym = (Sym*)unit.syms.get(s);
+                    if (target.kind == SK.NAMESPACE) {
+                        if (unit.namespace_name != null && Strings.same(unit.namespace_name, target.name) && sym.kind != SK.NAMESPACE && (sym.is_global() || (sym.parent != null && sym.parent.kind == SK.NAMESPACE))) {
+                            DocAssist.symbol_item(items, sym);
+                        }
+                    } else if (Resolve.belongs_to(sym, target.name)) {
+                        DocAssist.symbol_item(items, sym);
+                    }
+                }
+            }
+            return;
+        }
+        if (owner != null) {
+            mut Sym* container = owner;
+            if (!owner.is_container()) {
+                container = owner.parent;
+            }
+            if (container != null && container.is_container()) {
+                for (mut i32 i = 0; i < u.syms.length; i = i + 1) {
+                    Sym* sym = (Sym*)u.syms.get(i);
+                    if (Resolve.belongs_to(sym, container.name)) {
+                        DocAssist.symbol_item(items, sym);
+                    }
+                }
+            }
+        }
+        for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
+            Unit* unit = (Unit*)ws.units.get(i);
+            if (unit.syms == null) {
+                continue;
+            }
+            for (mut i32 s = 0; s < unit.syms.length; s = s + 1) {
+                Sym* sym = (Sym*)unit.syms.get(s);
+                if (sym.is_global() || (sym.parent != null && sym.parent.kind == SK.NAMESPACE)) {
+                    DocAssist.symbol_item(items, sym);
+                }
+            }
+        }
+    }
+
+    static unsafe void words(DocItems* items, ptr<i8> list, i32 kind) {
+        PointerList* values = PointerList.create();
+        DocText.words(values, list);
+        for (mut i32 i = 0; i < values.length; i = i + 1) {
+            ptr<i8> value = (ptr<i8>)values.get(i);
+            items.add(value, kind, value, value, null, false);
+        }
+    }
+
+    static unsafe void attribute_values(DocItems* items, Sym* owner, ptr<i8> tag, ptr<i8> attribute, ptr<i8> typed) {
+        if (Strings.same(attribute, "cref")) {
+            DocAssist.cref_values(items, owner, typed);
+        } else if (Strings.same(attribute, "langword")) {
+            DocAssist.words(items, "null true false void this await async mut unsafe static const", 14);
+        } else if (Strings.same(attribute, "language")) {
+            DocAssist.words(items, "djinn c text", 12);
+        } else if (Strings.same(attribute, "type")) {
+            DocAssist.words(items, "bullet number table", 12);
+        } else if (Strings.same(attribute, "name") && owner != null) {
+            if (Strings.same(tag, "typeparam") || Strings.same(tag, "typeparamref")) {
+                PointerList* names = DocDecl.visible_type_params(owner);
+                for (mut i32 i = 0; i < names.length; i = i + 1) {
+                    ptr<i8> name = (ptr<i8>)names.get(i);
+                    items.add(name, 25, name, name, null, false);
+                }
+                return;
+            }
+            PointerList* params = DocDecl.params(owner);
+            for (mut i32 i = 0; i < params.length; i = i + 1) {
+                Sym* param = (Sym*)params.get(i);
+                items.add(param.name, 6, param.name, param.name, param.detail, false);
+            }
+        }
+    }
+
+    static unsafe void attribute_names(DocItems* items, ptr<i8> tag) {
+        mut ptr<i8> names = null;
+        if (DocText.listed("param typeparam paramref typeparamref", tag)) {
+            names = "name";
+        } else if (DocText.listed("see seealso", tag)) {
+            names = "cref href langword";
+        } else if (DocText.listed("exception inheritdoc", tag)) {
+            names = "cref";
+        } else if (Strings.same(tag, "list")) {
+            names = "type";
+        } else if (Strings.same(tag, "code")) {
+            names = "language";
+        } else if (Strings.same(tag, "a")) {
+            names = "href";
+        } else {
+            return;
+        }
+        PointerList* list = PointerList.create();
+        DocText.words(list, names);
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            ptr<i8> name = (ptr<i8>)list.get(i);
+            items.add(name, 10, name, DocAssist.join(name, "=\"$1\"", "$0"), null, true);
+        }
+    }
+
+    // Completion with the cursor inside the doc comment token `raw`.
+    public static unsafe ByteBuffer* complete(Unit* u, i32 raw, i32 offset) {
+        DocItems* items = (DocItems*)Memory.zalloc(sizeof(DocItems));
+        items.out = ByteBuffer.create();
+        items.unit = u;
+        items.labels = PointerList.create();
+        bool line_comment = DocAssist.is_line_comment(u, raw);
+        items.prefix = "* ";
+        if (line_comment) {
+            items.prefix = "/// ";
+        }
+        items.out.append("{\"isIncomplete\":false,\"items\":[");
+        mut i32 start = u.line_starts[u.line_of(offset)];
+        if (start < u.tstart[raw]) {
+            start = u.tstart[raw];
+        }
+        mut i32 bracket = offset - 1;
+        while (bracket >= start && u.text[bracket] != 60 && u.text[bracket] != 62) {
+            bracket = bracket - 1;
+        }
+        Sym* owner = DocAssist.declared_after(u, raw);
+        items.to = offset;
+        if (bracket >= start && u.text[bracket] == 60) {
+            DocAssist.inside_tag(items, raw, owner, bracket, offset);
+        } else if (owner != null && DocAssist.starts_comment(u, raw) && offset >= u.tstart[raw] + 3) {
+            items.from = u.tstart[raw];
+            items.add("/// documentation comment", 15, "///", DocAssist.template(owner, "/// ", true), "A `<summary>` and a tag for each parameter of the declaration below.", false);
+        } else if (offset >= u.tstart[raw] + 3) {
+            items.from = offset;
+            DocAssist.tags(items, owner);
+        }
+        items.out.append("]}");
+        return items.out;
+    }
+
+    // The cursor is after a '<' (at `bracket`) that is not closed yet.
+    static unsafe void inside_tag(DocItems* items, i32 raw, Sym* owner, i32 bracket, i32 offset) {
+        Unit* u = items.unit;
+        if (bracket + 1 < offset && u.text[bracket + 1] == 47) {
+            ptr<i8> open = DocAssist.open_element(u, raw, bracket);
+            if (open != null) {
+                items.from = bracket;
+                ptr<i8> close = DocAssist.join("</", open, ">");
+                items.add(close, 15, close, close, null, false);
+            }
+            return;
+        }
+        mut i32 name_end = bracket + 1;
+        while (name_end < offset && DocText.is_name_part((i32)u.text[name_end])) {
+            name_end = name_end + 1;
+        }
+        if (name_end == offset) {
+            items.from = bracket;
+            DocAssist.tags(items, owner);
+            return;
+        }
+        ptr<i8> tag = Strings.duplicate(u.text + bracket + 1, name_end - bracket - 1);
+        mut i32 quote = 0 - 1;
+        for (mut i32 i = name_end; i < offset; i = i + 1) {
+            if (u.text[i] == 34) {
+                if (quote < 0) {
+                    quote = i;
+                } else {
+                    quote = 0 - 1;
+                }
+            }
+        }
+        if (quote < 0) {
+            mut i32 word = offset;
+            while (word > name_end && DocText.is_name_part((i32)u.text[word - 1])) {
+                word = word - 1;
+            }
+            if (DocText.is_space((i32)u.text[word - 1])) {
+                items.from = word;
+                DocAssist.attribute_names(items, tag);
+            }
+            return;
+        }
+        mut i32 end = quote - 1;
+        while (end > name_end && (u.text[end] == 61 || DocText.is_space((i32)u.text[end]))) {
+            end = end - 1;
+        }
+        mut i32 from = end;
+        while (from > name_end && DocText.is_name_part((i32)u.text[from - 1])) {
+            from = from - 1;
+        }
+        items.from = quote + 1;
+        ptr<i8> attribute = Strings.duplicate(u.text + from, end + 1 - from);
+        DocAssist.attribute_values(items, owner, tag, attribute, Strings.duplicate(u.text + quote + 1, offset - quote - 1));
+    }
+
+    static unsafe ByteBuffer* hover_result(Unit* u, i32 from, i32 to, ptr<i8> markdown) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("{\"contents\":");
+        Lsp.markdown(out, markdown);
+        out.append(",\"range\":");
+        Lsp.range(out, u, from, to);
+        out.append("}");
+        return out;
+    }
+
+    // Hover in a documentation comment: the declaration a name stands for, or what a tag means.
+    public static unsafe ByteBuffer* hover(Unit* u, i32 raw, i32 offset) {
+        DocRef* reference = DocLinks.at(u, offset);
+        if (reference != null) {
+            return DocAssist.hover_result(u, reference.from, reference.to, Navigation.describe(reference.target));
+        }
+        mut i32 bracket = offset;
+        while (bracket >= u.tstart[raw] && (bracket >= u.tend[raw] || u.text[bracket] != 60)) {
+            bracket = bracket - 1;
+        }
+        if (bracket < u.tstart[raw]) {
+            return (ByteBuffer*)0;
+        }
+        mut i32 from = bracket + 1;
+        if (from < u.tend[raw] && u.text[from] == 47) {
+            from = from + 1;
+        }
+        mut i32 to = from;
+        while (to < u.tend[raw] && DocText.is_name_part((i32)u.text[to])) {
+            to = to + 1;
+        }
+        if (offset > to || to == from) {
+            return (ByteBuffer*)0;
+        }
+        ptr<i8> name = Strings.duplicate(u.text + from, to - from);
+        ptr<i8> description = DocTags.description(name);
+        if (description == null) {
+            return (ByteBuffer*)0;
+        }
+        return DocAssist.hover_result(u, from, to, DocAssist.join(DocAssist.join("`<", name, ">`\n\n"), description, ""));
+    }
+}
