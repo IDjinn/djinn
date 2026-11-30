@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.7.22] - 2026-11-30
+
+0.7.21 was not published (its release build failed packaging the VS Code extension): this release also carries its changes, listed in their own section of the changelog, breaking ones included.
+
+### Fixed
+- The VS Code extension could not be packaged because of a relative link in its README.
+
 ## [0.7.21] - 2026-11-30
 
 ### Added
