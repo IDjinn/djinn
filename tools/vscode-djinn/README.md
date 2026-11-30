@@ -21,7 +21,7 @@ Settings: `djinn.server.path`, `djinn.compilerPath`, `djinn.runtimeDir`, `djinn.
 
 ## Documentation comments
 
-`///` comments with the XML tags of C# (`<summary>`, `<param>`, `<returns>`, …) show in hover, completion and signature help, and are checked as you type (see the [language server](../../djinn-lsp/README.md#documentation-comments)). In the editor:
+`///` comments with the XML tags of C# (`<summary>`, `<param>`, `<returns>`, …) show in hover, completion and signature help, and are checked as you type (see the [language server](https://github.com/IDjinn/djinn/blob/master/djinn-lsp/README.md#documentation-comments)). In the editor:
 
 - Typing `///` above a declaration writes the whole comment, with a tab stop per tag (`djinn.documentation.autoGenerate`). The code action **Add documentation comment** does the same for a declaration that has none.
 - Enter continues a `///` or `/** */` comment.
