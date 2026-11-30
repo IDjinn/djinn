@@ -1,0 +1,168 @@
+namespace djinnc;
+
+// How far a recovery skips: to the next statement of a block, or to the next declaration of a file or a type.
+struct RecoveryPoint {
+    const i32 STATEMENT = 0;
+    const i32 DECLARATION = 1;
+}
+
+struct SyntaxRecovery {
+    // after this many syntax errors in one file the rest is mostly noise
+    const i32 LIMIT = 25;
+}
+
+impl Parser {
+    unsafe Node* parse_recoverable_declaration() {
+        i32 start = this.current();
+        mut i32 pending = 0;
+        if (this.extra_declarations != null) {
+            PointerList* queued = this.extra_declarations;
+            pending = queued.length;
+        }
+        Node* declaration = this.parse_declaration();
+        if (!this.recover(start, RecoveryPoint.DECLARATION)) {
+            return declaration;
+        }
+        PointerList* extra = this.extra_declarations;
+        if (extra != null && extra.length > pending) {
+            extra.length = pending;
+        }
+        return (Node*)0;
+    }
+
+    unsafe void parse_recoverable_member(Node* owner) {
+        i32 start = this.current();
+        i32 before = owner.count();
+        this.parse_member(owner);
+        if (this.recover(start, RecoveryPoint.DECLARATION)) {
+            owner.truncate_children(before);
+        }
+    }
+
+    unsafe void parse_recoverable_signature(Node* owner) {
+        i32 start = this.current();
+        i32 before = owner.count();
+        this.parse_interface_member(owner);
+        if (this.recover(start, RecoveryPoint.DECLARATION)) {
+            owner.truncate_children(before);
+        }
+    }
+
+    unsafe Node* parse_recoverable_statement() {
+        i32 start = this.current();
+        Node* statement = this.parse_statement();
+        if (!this.recover(start, RecoveryPoint.STATEMENT)) {
+            return statement;
+        }
+        PointerList* queued = this.queued_statements;
+        if (queued != null) {
+            queued.length = 0;
+        }
+        return (Node*)0;
+    }
+
+    // After a syntax error in the construct that starts at 'start', skips what is left of it and clears the failure,
+    // so the following errors are reported too. A speculative parse and a macro expansion fail as a whole.
+    bool recover(i32 start, i32 point) {
+        if (!this.failed || !this.recovering || this.quiet || this.expansion_depth > 0 || this.recoveries >= SyntaxRecovery.LIMIT) {
+            return false;
+        }
+        this.failed = false;
+        this.recoveries = this.recoveries + 1;
+        this.skip_construct(start, point);
+        this.resumed_at = this.pos;
+        return true;
+    }
+
+    // The construct ends with its ';', with the '}' that closes the braces it opened, or before the '}' of the block
+    // around it. It always consumes at least one token.
+    void skip_construct(i32 start, i32 point) {
+        if (this.kind_of(start) == TokenKind::RBRACE) {
+            this.pos = start + 1;
+            return;
+        }
+        // the ';' inside the header of a 'for' do not end it
+        bool counts_parentheses = this.kind_of(start) == TokenKind::FOR;
+        mut i32 braces = 0;
+        mut i32 parentheses = 0;
+        mut bool ended = false;
+        mut i32 token = start;
+        while (!ended && this.kind_of(token) != TokenKind::END_OF_FILE) {
+            bool unread = token >= this.pos;
+            if (unread && braces == 0 && token > start && this.resumes_at(token, point)) {
+                break;
+            }
+            TokenKind kind = this.kind_of(token);
+            if (kind == TokenKind::LBRACE) {
+                braces = braces + 1;
+            } else if (kind == TokenKind::RBRACE) {
+                if (braces == 0 && unread) {
+                    break;
+                }
+                if (braces > 0) {
+                    braces = braces - 1;
+                    ended = braces == 0;
+                }
+            } else if (kind == TokenKind::LPAREN && counts_parentheses) {
+                parentheses = parentheses + 1;
+            } else if (kind == TokenKind::RPAREN && counts_parentheses) {
+                parentheses = parentheses - 1;
+            } else if (kind == TokenKind::SEMICOLON) {
+                ended = braces == 0 && parentheses <= 0;
+            }
+            token = token + 1;
+            // an end the failed parse already read only counts when it stopped right there
+            if (ended && token < this.pos) {
+                ended = false;
+            }
+        }
+        if (token > this.pos) {
+            this.pos = token;
+        }
+        if (ended) {
+            this.match(TokenKind::SEMICOLON);
+        }
+        if (this.pos <= start) {
+            this.advance();
+        }
+    }
+
+    // A token that opens a line and clearly begins something new: what follows a forgotten ';', or a keyword.
+    bool resumes_at(i32 token, i32 point) {
+        if (this.line_of(token) == this.line_of(token - 1)) {
+            return false;
+        }
+        if (token == this.missing_semicolon) {
+            return true;
+        }
+        TokenKind kind = this.kind_of(token);
+        if (point == RecoveryPoint.STATEMENT) {
+            switch (kind) {
+                case TokenKind::RETURN: return true;
+                case TokenKind::IF: return true;
+                case TokenKind::FOR: return true;
+                case TokenKind::WHILE: return true;
+                case TokenKind::DO: return true;
+                case TokenKind::SWITCH: return true;
+                case TokenKind::CASE: return true;
+                case TokenKind::DEFAULT: return true;
+                case TokenKind::BREAK: return true;
+                case TokenKind::CONTINUE: return true;
+                default: return false;
+            }
+        }
+        switch (kind) {
+            case TokenKind::STRUCT: return true;
+            case TokenKind::ENUM: return true;
+            case TokenKind::INTERFACE: return true;
+            case TokenKind::IMPL: return true;
+            case TokenKind::NAMESPACE: return true;
+            case TokenKind::IMPORT: return true;
+            case TokenKind::EXTERN: return true;
+            case TokenKind::PUBLIC: return true;
+            case TokenKind::PRIVATE: return true;
+            case TokenKind::STATIC: return true;
+            default: return false;
+        }
+    }
+}

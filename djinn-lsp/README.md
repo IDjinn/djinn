@@ -36,3 +36,5 @@ djinn-lsp explain src/big.djinn 3                 # the line with carets, note, 
 ```
 
 `diagnostics` prints `#3 13:14 error E1000 Unterminated string literal [fix]`; `explain` is only paid for the problem about to be fixed. The numbers follow the file order and are stable while the file does not change. Exit code: 0 clean, 1 problems, 2 bad arguments or an unreadable file.
+
+The plan to build the server on the compiler front end is in [FRONTEND_PLAN.md](FRONTEND_PLAN.md).
