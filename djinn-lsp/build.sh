@@ -18,5 +18,9 @@ for source in $sources; do
 done
 rm -f "$lib"
 llvm-ar rcs "$lib" "${objects[@]}" 2>/dev/null || ar rcs "$lib" "${objects[@]}"
+# an optimized build, from a compiler that knows the build variants
+if "$djinnc" --help 2>/dev/null | grep -q -- '--release'; then
+    extra+=(--release)
+fi
 "$djinnc" "$here" -o "$out" --runtime-dir "$runtime" --runtime-lib "$lib" "${extra[@]}"
 echo "built $out"

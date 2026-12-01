@@ -38,6 +38,8 @@ ext=""
 case "$seed" in *.exe) ext=".exe" ;; esac
 
 opt_flags=(-O2)
+# stage2 and stage3 are built by the new compiler, which knows the build variants; the seed may not
+variant=(--release)
 
 link_flags=()
 if [ -n "$runtime_lib" ]; then
@@ -45,6 +47,8 @@ if [ -n "$runtime_lib" ]; then
     [ "$use_lld" = 1 ] && link_flags+=(--lld)
 fi
 
+# the lines djinnc reports its progress with when its output is not a terminal
+progress_lines='^(compiling|lexed|parsed|generated|wrote|linking|done) '
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
 rm -rf "$out"
@@ -63,8 +67,8 @@ if [ -n "$driver" ]; then
         || { cat "$out/driver.log"; echo "FAIL the testing library did not build"; exit 1; }
     BOOTSTRAP_SEED="$seed" BOOTSTRAP_OUT="$workflow_out" BOOTSTRAP_SEED_SOURCE="$workflow_out/seed_src" BOOTSTRAP_RUNTIME_DIR="$runtime" BOOTSTRAP_RUNTIME_LIB="$runtime_lib" BOOTSTRAP_LLD="$use_lld" \
         "$driver" test tests/bootstrap -o "$out/bootstrap_workflow$ext" "${workflow_flags[@]}" >"$out/workflow.log" 2>&1 \
-        || { grep -v "^djinnc:" "$out/workflow.log"; echo "FAIL bootstrap workflow"; exit 1; }
-    grep -v "^djinnc:" "$out/workflow.log"
+        || { grep -v -E "$progress_lines" "$out/workflow.log"; echo "FAIL bootstrap workflow"; exit 1; }
+    grep -v -E "$progress_lines" "$out/workflow.log"
 else
 echo "== seed -> stage1"
 bash "$root/tools/seed_source.sh" "$out/seed_src"
@@ -72,10 +76,10 @@ bash "$root/tools/seed_source.sh" "$out/seed_src"
     || { echo "FAIL stage1 not produced (see $out/stage1.log)"; exit 1; }
 
 echo "== stage1 -> stage2"
-"$out/stage1/djinnc$ext" djinnc -o "$out/stage2/djinnc$ext" --runtime-dir "$runtime" "${opt_flags[@]}" ${link_flags[@]+"${link_flags[@]}"} --keep-ir
+"$out/stage1/djinnc$ext" djinnc -o "$out/stage2/djinnc$ext" --runtime-dir "$runtime" "${variant[@]}" "${opt_flags[@]}" ${link_flags[@]+"${link_flags[@]}"} --keep-ir
 
 echo "== stage2 -> stage3"
-"$out/stage2/djinnc$ext" djinnc -o "$out/stage3/djinnc$ext" --runtime-dir "$runtime" "${opt_flags[@]}" ${link_flags[@]+"${link_flags[@]}"} --keep-ir
+"$out/stage2/djinnc$ext" djinnc -o "$out/stage3/djinnc$ext" --runtime-dir "$runtime" "${variant[@]}" "${opt_flags[@]}" ${link_flags[@]+"${link_flags[@]}"} --keep-ir
 
 echo "== fixpoint"
 if cmp -s "$out/stage2/djinnc$ext.ll" "$out/stage3/djinnc$ext.ll"; then
@@ -108,7 +112,7 @@ echo "== benchmark (stage2 compiling djinnc, best of 3)"
 best=0
 for run in 1 2 3; do
     start="$(now_ms)"
-    "$out/stage2/djinnc$ext" djinnc --no-link --stats -o "$out/bench_run" >"$out/bench.stats" 2>&1
+    "$out/stage2/djinnc$ext" djinnc --release -O0 --no-link --stats -o "$out/bench_run" >"$out/bench.stats" 2>&1
     elapsed=$(( $(now_ms) - start ))
     if [ "$best" = 0 ] || [ "$elapsed" -lt "$best" ]; then best="$elapsed"; fi
 done

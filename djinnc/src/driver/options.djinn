@@ -33,6 +33,12 @@ struct Options {
     i32 contract_mode;
     i32 obligations;
     bool contract_mode_set;
+    // OverflowDefault of arithmetic without a suffix: --overflow=wrap|checked or 'overflow:' in djinn.proj
+    i32 overflow;
+    bool overflow_set;
+    // --warn-overflow or 'warn-overflow: true' in djinn.proj: report checked arithmetic that can panic
+    bool warn_overflow;
+    bool warn_overflow_set;
     ptr<i8> opt_level;
     ptr<i8> cpu;
     ptr<i8> features;
@@ -54,7 +60,17 @@ struct Options {
     // sanitizers (--sanitize=address,undefined,thread or 'sanitize:' in djinn.proj), a mask of Sanitizer
     i32 sanitize;
     bool sanitize_set;
+    // build variant: --debug (the default) or --release, the last one on the command line wins
+    bool release;
+    // debug information: always in a debug build, in a release build only with -g
     bool debug;
+    bool debug_requested;
+    // the stack frames behind stack traces: always in a debug build, in a release build only with --stack-frames
+    bool stack_frames;
+    // 'optimization:' in djinn.proj set the level, so the variant does not choose it
+    bool project_opt_level;
+    // ProgressMode: --progress=auto|plain|off
+    i32 progress;
     bool emit_tokens;
     bool emit_ast;
     bool emit_ir;
@@ -68,6 +84,8 @@ struct Options {
     bool sections_only;
     bool no_compress;
     PointerList* libraries;
+    // 'test-excludes:' in djinn.proj
+    PointerList* test_excludes;
     ptr<i8> library_dir;
     PointerList* dependencies;
     bool show_version;
@@ -130,6 +148,20 @@ struct Options {
         }
     }
 
+    // What the variant stands for, filled in where neither the command line nor djinn.proj said otherwise.
+    static void apply_variant(Options* options) {
+        if (!options.opt_level_set && !options.project_opt_level) {
+            options.opt_level = "O0";
+            if (options.release) {
+                options.opt_level = "O2";
+            }
+            options.optimize = options.release;
+        }
+        // the tiered JIT recompiles functions and cannot carry debug information: only an explicit -g reaches its error
+        options.debug = options.debug_requested || (!options.release && !options.tiered);
+        options.stack_frames = options.stack_frames || !options.release;
+    }
+
     public static unsafe Options* parse() {
         Options* options = (Options*)Memory.zalloc(sizeof(Options));
         options.output = "a.out";
@@ -141,6 +173,7 @@ struct Options {
         options.inputs = PointerList.create();
         options.dependencies = PointerList.create();
         options.libraries = PointerList.create();
+        options.test_excludes = PointerList.create();
         options.library_dir = "build/libs";
         options.link_args = ByteBuffer.create();
         options.system_libs = PointerList.create();
@@ -213,7 +246,11 @@ struct Options {
             } else if (Strings.same(argument, "--windowed")) {
                 options.windowed = true;
             } else if (Strings.same(argument, "-g")) {
-                options.debug = true;
+                options.debug_requested = true;
+            } else if (Strings.same(argument, "--debug") || Strings.same(argument, "--release")) {
+                options.release = Strings.same(argument, "--release");
+            } else if (Strings.same(argument, "--stack-frames")) {
+                options.stack_frames = true;
             } else if (Strings.same(argument, "-O0") || Strings.same(argument, "-O1") || Strings.same(argument, "-O2")
                 || Strings.same(argument, "-O3") || Strings.same(argument, "-Os") || Strings.same(argument, "-Oz")) {
                 options.opt_level = argument + 1;
@@ -223,7 +260,7 @@ struct Options {
                 options.harden = Linker.parse_harden(argument + 9);
                 options.harden_set = true;
                 if (options.harden == 0) {
-                    logger_error(Log.get(), "djinnc: unknown hardening level '%s' (expected off, basic, standard, strict or on)", argument + 9);
+                    logger_error(Log.get(), "unknown hardening level '%s' (expected off, basic, standard, strict or on)", argument + 9);
                     options.ok = false;
                     return options;
                 }
@@ -241,10 +278,21 @@ struct Options {
                 options.contract_mode = ContractMode.parse(argument + 12);
                 options.contract_mode_set = true;
                 if (options.contract_mode == ContractMode.UNKNOWN) {
-                    logger_error(Log.get(), "djinnc: unknown contracts mode '%s' (expected check, observe or ignore)", argument + 12);
+                    logger_error(Log.get(), "unknown contracts mode '%s' (expected check, observe or ignore)", argument + 12);
                     options.ok = false;
                     return options;
                 }
+            } else if (Strings.starts_with(argument, 0, strlen(argument), "--overflow=")) {
+                options.overflow = OverflowDefault.parse(argument + 11);
+                options.overflow_set = true;
+                if (options.overflow == OverflowDefault.PROJECT) {
+                    logger_error(Log.get(), "unknown overflow setting '%s' (expected wrap or checked)", argument + 11);
+                    options.ok = false;
+                    return options;
+                }
+            } else if (Strings.same(argument, "--warn-overflow")) {
+                options.warn_overflow = true;
+                options.warn_overflow_set = true;
             } else if (Strings.same(argument, "--obligations")) {
                 options.obligations = 1;
             } else if (Strings.same(argument, "--obligations=json")) {
@@ -265,6 +313,13 @@ struct Options {
                 options.async_threads = Strings.parse_integer(argument + 16, (i32)strlen(argument + 16));
                 options.async_threads_set = true;
                 options.async_threads_forced = true;
+            } else if (Strings.starts_with(argument, 0, strlen(argument), "--progress=")) {
+                options.progress = ProgressMode.parse(argument + 11);
+                if (options.progress == ProgressMode.UNKNOWN) {
+                    logger_error(Log.get(), "unknown progress mode '%s' (expected auto, plain or off)", argument + 11);
+                    options.ok = false;
+                    return options;
+                }
             } else if (Strings.same(argument, "--stats")) {
                 options.stats = true;
             } else if (Strings.same(argument, "--verbose") || Strings.same(argument, "-v")) {
@@ -312,7 +367,7 @@ struct Options {
             } else if (Strings.same(argument, "-o") || Strings.same(argument, "--runtime-dir") || Strings.same(argument, "--runtime-lib") || Strings.same(argument, "--link-arg") || Strings.same(argument, "--target") || Strings.same(argument, "--std-dir") || Strings.same(argument, "--lib") || Strings.same(argument, "--lib-dir") || Strings.same(argument, "--cpu") || Strings.same(argument, "--features") || Strings.same(argument, "--inspect-lib")) {
                 i = i + 1;
                 if (i >= count) {
-                    logger_error(Log.get(), "djinnc: missing value for %s", argument);
+                    logger_error(Log.get(), "missing value for %s", argument);
                     options.ok = false;
                     return options;
                 }
@@ -350,7 +405,7 @@ struct Options {
                     options.runtime_dir_set = true;
                 }
             } else if (Strings.starts_with(argument, 0, strlen(argument), "-")) {
-                logger_error(Log.get(), "djinnc: unknown option '%s'", argument);
+                logger_error(Log.get(), "unknown option '%s'", argument);
                 options.ok = false;
                 return options;
             } else {
@@ -375,6 +430,7 @@ struct Options {
             }
         }
 
+        Options.apply_variant(options);
         Options.apply_install_layout(options);
         PointerList* system_libs = options.system_libs;
         for (mut i32 k = 0; k < system_libs.length; k = k + 1) {

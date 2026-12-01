@@ -92,13 +92,13 @@ function libraryLines(libs: string[], libsDir: string | undefined): string[] {
     return [];
   }
   const flags = '--runtime-dir "$RUNTIME_DIR" --runtime-lib "$HOME_DIR/bin/libdjinn_runtime.a"';
-  const fail = (what: string): string => `{ echo "[djinn] could not build ${what} for Linux:"; grep -v -E '^djinnc: (lexed|parsed|generated|compiling|wrote)' "$WORK/lib.log"; exit 1; }`;
+  const fail = (what: string): string => `{ echo "[djinn] could not build ${what} for Linux:"; grep -v -E '^(djinnc: )?(lexed|parsed|generated|compiling|wrote) ' "$WORK/lib.log"; exit 1; }`;
   return [
     `echo "[djinn] building std and ${libs.join(", ")} for Linux"`,
     `rm -rf "$WORK/libs"; mkdir -p "$WORK/libs"`,
     `mapfile -t STD_SOURCES < <(find "$STD_DIR" -name '*.djinn' | sort)`,
-    `"$HOME_DIR/bin/djinnc" "\${STD_SOURCES[@]}" --library -o "$WORK/libs/std.djlib" ${flags} > "$WORK/lib.log" 2>&1 || ${fail("std")}`,
-    ...libs.map((lib) => `"$HOME_DIR/bin/djinnc" ${shellQuote(toolchain.toWslPath(`${libsDir}/${lib}`))} -o "$WORK/libs/${lib}.djlib" --lib-dir "$WORK/libs" --std-dir "$STD_DIR" ${flags} > "$WORK/lib.log" 2>&1 || ${fail(lib)}`),
+    `"$HOME_DIR/bin/djinnc" "\${STD_SOURCES[@]}" --library -o "$WORK/libs/std.djlib" $STD_VARIANT ${flags} > "$WORK/lib.log" 2>&1 || ${fail("std")}`,
+    ...libs.map((lib) => `"$HOME_DIR/bin/djinnc" ${shellQuote(toolchain.toWslPath(`${libsDir}/${lib}`))} -o "$WORK/libs/${lib}.djlib" --lib-dir "$WORK/libs" --std-dir "$STD_DIR" $LIB_VARIANT ${flags} > "$WORK/lib.log" 2>&1 || ${fail(lib)}`),
   ];
 }
 
@@ -122,9 +122,13 @@ export function script(options: ScriptOptions): string {
     `cp -f "$RUNTIME_LIB" "$HOME_DIR/bin/libdjinn_runtime.a"`,
     `chmod +x "$HOME_DIR/bin/djinnc"`,
     `echo "[djinn] compiling for Linux with debug info"`,
+    // The profiled program is a release build with debug info: no stack frames in what is measured. An older djinnc
+    // does not know the build variants and builds it that way without them.
+    `APP_VARIANT=""; LIB_VARIANT=""; STD_VARIANT=""`,
+    `if "$HOME_DIR/bin/djinnc" --help 2>/dev/null | grep -q -- '--overflow='; then APP_VARIANT="--release"; LIB_VARIANT="--release -O0"; STD_VARIANT="--release -O0 --overflow=checked"; fi`,
     ...libraryLines(libs, libsDir),
-    `"$HOME_DIR/bin/djinnc" ${sources.map(shellQuote).join(" ")} -o "$WORK/app" -g -${optimization} ${libs.length > 0 ? '--lib-dir "$WORK/libs" --std-dir "$STD_DIR"' : '--std --std-dir "$STD_DIR"'} --runtime-dir "$RUNTIME_DIR" --runtime-lib "$HOME_DIR/bin/libdjinn_runtime.a" > "$WORK/build.log" 2>&1 && BUILD=0 || BUILD=$?`,
-    `if [ "$BUILD" != 0 ] || [ ! -x "$WORK/app" ]; then echo "[djinn] the Linux build failed (djinnc exit code $BUILD). Compiler: $HOME_DIR/bin/djinnc. Full output:"; grep -v -E '^djinnc: (lexed|parsed|generated)' "$WORK/build.log" || true; echo "[djinn] log: $WORK/build.log"; exit 1; fi`,
+    `"$HOME_DIR/bin/djinnc" ${sources.map(shellQuote).join(" ")} -o "$WORK/app" $APP_VARIANT -g -${optimization} ${libs.length > 0 ? '--lib-dir "$WORK/libs" --std-dir "$STD_DIR"' : '--std --std-dir "$STD_DIR"'} --runtime-dir "$RUNTIME_DIR" --runtime-lib "$HOME_DIR/bin/libdjinn_runtime.a" > "$WORK/build.log" 2>&1 && BUILD=0 || BUILD=$?`,
+    `if [ "$BUILD" != 0 ] || [ ! -x "$WORK/app" ]; then echo "[djinn] the Linux build failed (djinnc exit code $BUILD). Compiler: $HOME_DIR/bin/djinnc. Full output:"; grep -v -E '^(djinnc: )?(lexed|parsed|generated) ' "$WORK/build.log" || true; echo "[djinn] log: $WORK/build.log"; exit 1; fi`,
     `echo "[djinn] recording with perf (${frequency} Hz${stopNote})"`,
     `rm -f "$WORK/perf.data"`,
     ...Object.entries(env).map(([key, value]) => `export ${key}=${shellQuote(value)}`),

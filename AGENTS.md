@@ -15,7 +15,12 @@ detailed one), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `examples/`.
 
 - **Types**: `i8`–`i64`, `u8`–`u64`, `f32`/`f64`, `nint`, `bool`, `str` (trivial view), `string` (owned
   heap text), `arr<T>`, `slice<T>`, pointers (`T*`, `ptr<T>`), `T?` nullable with `??`, `object`, `auto`. Integer overflow
-  modes via literal suffix or type: `w`rapped / `t`rapped / `c`hecked / `s`aturating.
+  modes via literal suffix or type: `w`rapped / `t`rapped / `c`hecked / `s`aturating. Without a suffix the file's
+  default applies: wrap, or checked under `overflow: "checked"` / `--overflow=checked` (`ast/node/overflow_default.djinn`,
+  `Node.runtime_mode()`). The std, the libraries and djinnc itself are written for `checked` and set it in `djinn.proj`. The
+  warnings `E6012` (wraps where `throws(Overflow)` is listed), `E6013` (`--warn-overflow`: can panic) and `E6014`
+  (nothing throws a listed `Overflow`; the type checker sets `FunctionInfo.raises_overflow`, so a new way to throw must
+  set it) are in `semantic/checker/overflow_warnings.djinn`; their editor quick fixes in `djinn-lsp/src/features/overflow_fix.djinn`.
 - **Declarations**: structs (methods, properties, static methods, brace init), `enum`/`union` as tagged unions with
   payloads, interfaces + `impl`, generics with `where` constraints (monomorphized), namespaces/`import`, type aliases,
   `extern "C"` blocks for FFI.
@@ -90,7 +95,7 @@ Related tests: `tests/djinnc/tiering.sh`, `jit_panic.sh`.
 
 `--library` builds a single file with object code plus the Djinn interface source, so macros, attributes, generics,
 constexpr and reflection survive separate compilation; generics dedup across modules (`LinkOnceODR` + COMDAT). `djinn.proj`
-(`library-mode`, `libs`, `sources`, `reflection-mode`, `native-libs`, `entry`, `test-libs`) describes projects. Inspect with
+(`library-mode`, `libs`, `sources`, `reflection-mode`, `native-libs`, `entry`, `test-libs`, `test-excludes`) describes projects. Inspect with
 `djinnc --inspect-lib`.
 
 ### Async

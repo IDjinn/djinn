@@ -42,6 +42,7 @@ i32 scale(Square shape, i32 factor) { ... }
 - `cref` takes `Name`, `Type.member`, `namespace::Name` and `List{T}` (or `List<T>`). Inside `<c>` and `<code>` the text is verbatim; elsewhere write `&lt;` for `<`.
 - A member that implements an interface and has no comment, or has `<inheritdoc/>`, shows the documentation of the interface member.
 - Editing: hover, completion (tags, attributes, `name`, `cref`, the whole comment on an empty `///` line), parameter documentation in signature help, definition/references/rename through `name` and `cref`, folding, and the code action **Add documentation comment**. The request `djinn/docTemplate` (`{textDocument, position}` just after a `///`) returns `{range, snippet}`, or null.
+- Overflow warnings: `E6012` and `E6013` of the compiler have quick fixes that write the overflow suffix on a literal, on a cast or in a cast around the operand; the fix of `E6014` removes `Overflow` from the `throws` clause, and callers that `try` the function then need changing (`features/overflow_fix.djinn`).
 - Findings: `doc-xml`, `doc-unknown-tag`, `doc-param`, `doc-typeparam`, `doc-missing-param` (only when some parameters are described) and `doc-cref`, most with a quick fix; `lint-disable:` in `djinn.editor` turns them off.
 
 The code lives in `src/docs/`. The compiler treats these comments as ordinary ones: it neither checks them nor writes a documentation file.

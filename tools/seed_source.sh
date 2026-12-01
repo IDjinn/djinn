@@ -5,3 +5,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 rm -rf "$dest"
 mkdir -p "$dest"
 tar -C "$root/djinnc" --exclude='*_test.djinn' --exclude=build -cf - djinn.proj src | tar -C "$dest" -xf -
+# 'sources:' of the manifest that live outside djinnc come along, under shared/
+mkdir -p "$dest/shared"
+cp "$root/std/sys/spectre_progress.djinn" "$dest/shared/"
+sed -i 's|\.\./std/sys/|shared/|' "$dest/djinn.proj"

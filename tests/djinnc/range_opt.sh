@@ -7,7 +7,8 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$root/build/unit/range_opt"
 mkdir -p "$out"
 cd "$root"
-flags=(--runtime-dir "$runtime" --runtime-lib "$runtime_lib")
+# the checks whose removal is tested are those of arithmetic without a suffix, which --overflow=checked asks for
+flags=(--runtime-dir "$runtime" --runtime-lib "$runtime_lib" --overflow=checked)
 if [ -n "${DJINN_USE_LLD:-}" ]; then
     flags+=(--lld)
 fi

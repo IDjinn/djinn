@@ -24,7 +24,7 @@ for lines in "${sizes[@]}"; do
     generate "$lines" "$work/bench.djinn"
     best=""
     for run in 1 2 3; do
-        stats="$("$compiler" "$work/bench.djinn" --no-link --stats -o "$work/bench.exe" --runtime-dir "$runtime" 2>&1)"
+        stats="$("$compiler" "$work/bench.djinn" --release -O0 --no-link --stats -o "$work/bench.exe" --runtime-dir "$runtime" 2>&1)"
         total="$(grep -oE 'total [0-9.]+' <<<"$stats" | awk '{print $2}')"
         if [ -z "$best" ] || awk "BEGIN{exit !($total < $best)}"; then
             best="$total"
