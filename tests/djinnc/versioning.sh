@@ -61,6 +61,12 @@ if check; then fail "an unknown feature must be refused"; fi
 grep -q "unknown language feature 'teleport'" "$out/log" || fail "the unknown feature must be named"
 [ "$(grep -c "unknown language feature" "$out/log")" = 1 ] || fail "a bare feature name over several lines must be read"
 check --lang-feature=namespace-externs || fail "--lang-feature must win over the project's features"
+if check --lang=99.0; then fail "--lang with a newer language must be refused"; fi
+grep -q -e "--lang asks for language 99.0" "$out/log" || fail "the --lang refusal must be explained"
+if check --lang=eight; then fail "a malformed --lang must be refused"; fi
+grep -q "unknown language version 'eight'" "$out/log" || fail "a malformed --lang must be explained"
+if check --lang-feature=teleport; then fail "an unknown --lang-feature must be refused"; fi
+grep -q "unknown language feature 'teleport'" "$out/log" || fail "the unknown --lang-feature must be named"
 
 # a std compiled from source keeps the language of its own djinn.proj
 printf 'namespace std;\n\npublic i32 versioned() {\n    return 1;\n}\n' > "$out/std/versioned.djinn"
