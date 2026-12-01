@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- A `.djlib` records the version of the compiler that wrote it, so the version policy (same major.minor) is now enforced. Breaking: libraries built by 0.7.22 or earlier all recorded 0.1.0 and are refused; build them again.
+
 ## [0.7.22] - 2026-11-30
 
 0.7.21 was not published (its release build failed packaging the VS Code extension): this release also carries its changes, listed in their own section of the changelog, breaking ones included.
