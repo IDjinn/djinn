@@ -1,4 +1,3 @@
-import * as fs from "fs";
 import * as path from "path";
 import * as profile from "./profile";
 
@@ -18,8 +17,8 @@ export function levelOf(file: string): string {
   return match ? match[1] : path.basename(file, ".txt").replace(/^profile-/, "");
 }
 
-function load(file: string, projectRoot: string | undefined): Run {
-  const model = profile.parse(fs.readFileSync(file, "utf8"), { projectRoot });
+async function load(file: string, projectRoot: string | undefined): Promise<Run> {
+  const model = await profile.parseFile(file, { projectRoot });
   return { file, label: levelOf(file), model };
 }
 
@@ -31,8 +30,11 @@ function ratio(first: number, last: number): string {
 }
 
 /** A text table of per-function sample counts for profiles recorded at different optimization levels. */
-export function table(files: string[], projectRoot: string | undefined, options: TableOptions = {}): string {
-  const runs = files.map((file) => load(file, projectRoot));
+export async function table(files: string[], projectRoot: string | undefined, options: TableOptions = {}): Promise<string> {
+  const runs: Run[] = [];
+  for (const file of files) {
+    runs.push(await load(file, projectRoot));
+  }
   const names = new Map<string, number>();
   for (const run of runs) {
     for (const entry of run.model.functions) {
