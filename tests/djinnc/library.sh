@@ -51,14 +51,23 @@ grep -q "unsupported library version" "$out/future.log" || { cat "$out/future.lo
 
 # version policy: another major.minor is refused (build it again), another patch is accepted
 cp "$out/mathlib.djlib" "$out/minor.djlib"
-python_patch "$out/mathlib.djlib" "$out/minor.djlib" 29 "02"
+python_patch "$out/mathlib.djlib" "$out/minor.djlib" 28 "000200"  # patch, minor, major: 0.2.0
 python_patch "$out/mathlib.djlib" "$out/minor.djlib" 104 "0000000000000000"  # unseal: this test is about the version policy
 if "$compiler" "$sample/app.djinn" --lib "$out/minor.djlib" -o "$out/minor$exe" "${flags[@]}" > "$out/minor.log" 2>&1; then fail "a library of another compiler version must be rejected"; fi
 grep -q "written by djinnc 0.2.0" "$out/minor.log" || { cat "$out/minor.log"; fail "the version message must name the compiler that wrote the library"; }
 cp "$out/mathlib.djlib" "$out/patch.djlib"
-python_patch "$out/mathlib.djlib" "$out/patch.djlib" 28 "07"
+python_patch "$out/mathlib.djlib" "$out/patch.djlib" 28 "c8"  # patch 200, which no release has
 python_patch "$out/mathlib.djlib" "$out/patch.djlib" 104 "0000000000000000"  # unseal: this test is about the version policy
 "$compiler" "$sample/app.djinn" --lib "$out/patch.djlib" -o "$out/patch$exe" "${flags[@]}" > "$out/patch.log" 2>&1 || { cat "$out/patch.log"; fail "a library of another patch version must be accepted"; }
+# the header records the compiler that wrote the library; releases up to 0.7.22 all recorded 0.1.0 and are refused
+version="$(sed -n 's/.*return "\([0-9][0-9.]*\).*/\1/p' "$root/djinnc/src/support/version.djinn")"
+tr -d '\r' < "$out/mathlib.inspect" | grep -q "written by djinnc $version\$" || { cat "$out/mathlib.inspect"; fail "--inspect-lib must name djinnc $version"; }
+cp "$out/mathlib.djlib" "$out/old.djlib"
+python_patch "$out/mathlib.djlib" "$out/old.djlib" 28 "000100"
+python_patch "$out/mathlib.djlib" "$out/old.djlib" 104 "0000000000000000"  # unseal: this test is about the version policy
+if "$compiler" "$sample/app.djinn" --lib "$out/old.djlib" -o "$out/old$exe" "${flags[@]}" > "$out/old.log" 2>&1; then fail "a library stamped 0.1.0 must be rejected"; fi
+grep -q "written by djinnc 0.1.0" "$out/old.log" || { cat "$out/old.log"; fail "the version message must name 0.1.0"; }
+
 # interface hash: a header that names another interface marks the library stale
 "$compiler" --inspect-lib "$out/mathlib.djlib" --sections-only | grep -q "interface hash:" || fail "--inspect-lib must show the interface hash"
 cp "$out/mathlib.djlib" "$out/stale.djlib"

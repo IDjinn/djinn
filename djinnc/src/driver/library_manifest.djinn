@@ -1,0 +1,115 @@
+namespace djinnc;
+
+// Walks the manifest section of a .djlib. Fields are only ever appended to it, so a library written by an older compiler
+// ends early: once a field does not fit, it and every later one read as absent.
+struct ManifestCursor {
+    ptr<i8> data;
+    i32 at;
+    i32 end;
+    bool ended;
+
+    unsafe u32 number() {
+        if (this.ended || this.at + 4 > this.end) {
+            this.ended = true;
+            return 0u;
+        }
+        u32 value = Library.get_u32(this.data, this.at);
+        this.at = this.at + 4;
+        return value;
+    }
+
+    // The next `u32 length + bytes` field, pointing into the manifest (not NUL terminated); null when absent.
+    unsafe ptr<i8> text(i32* length) {
+        length[0] = 0;
+        i32 size = (i32)this.number();
+        if (this.ended || size < 0 || size > this.end - this.at) {
+            this.ended = true;
+            return null;
+        }
+        ptr<i8> start = this.data + this.at;
+        this.at = this.at + size;
+        length[0] = size;
+        return start;
+    }
+}
+
+// The manifest of a .djlib, read once. The order of the fields here is the order they are written in (Library.write).
+struct LibraryManifest {
+    ptr<i8> name;
+    i32 name_length;
+    ptr<i8> triple;
+    i32 triple_length;
+    // the system libraries the library needs
+    PointerList* links;
+    // the link list names more entries than the manifest holds
+    bool links_truncated;
+    // bits of Target.platform_mask, 0 = any
+    i32 platforms;
+    // "2019", "2008", "1985" or "none"; null in libraries written before the field existed
+    ptr<i8> float_standard;
+    i32 contract_mode;
+    // the symbol name and the effect bits of each function the library compiled
+    PointerList* effect_names;
+    PointerList* effect_bits;
+
+    static unsafe LibraryManifest* read(ptr<i8> data, i32 offset, i32 size) {
+        LibraryManifest* manifest = (LibraryManifest*)Memory.zalloc(sizeof(LibraryManifest));
+        manifest.links = PointerList.create();
+        manifest.effect_names = PointerList.create();
+        manifest.effect_bits = PointerList.create();
+        manifest.contract_mode = ContractMode.CHECK;
+
+        ManifestCursor* cursor = (ManifestCursor*)Memory.zalloc(sizeof(ManifestCursor));
+        cursor.data = data;
+        cursor.at = offset;
+        cursor.end = offset + size;
+
+        manifest.name = cursor.text(&manifest.name_length);
+        manifest.triple = cursor.text(&manifest.triple_length);
+        cursor.number(); // the file count: the interface section lists the files
+        mut i32 links = (i32)cursor.number();
+        while (links > 0) {
+            i32 length = 0;
+            ptr<i8> link = cursor.text(&length);
+            if (link == null) {
+                manifest.links_truncated = true;
+                break;
+            }
+            PointerList* list = manifest.links;
+            list.push((ptr)Strings.duplicate(link, length));
+            links = links - 1;
+        }
+        manifest.platforms = (i32)cursor.number();
+
+        i32 standard_length = 0;
+        ptr<i8> standard = cursor.text(&standard_length);
+        if (standard != null && standard_length > 0) {
+            manifest.float_standard = Strings.duplicate(standard, standard_length);
+        }
+
+        i32 contracts_length = 0;
+        ptr<i8> contracts = cursor.text(&contracts_length);
+        if (contracts != null && contracts_length > 0) {
+            i32 mode = ContractMode.parse(Strings.duplicate(contracts, contracts_length));
+            if (mode != ContractMode.UNKNOWN) {
+                manifest.contract_mode = mode;
+            }
+        }
+
+        mut i32 effects = (i32)cursor.number();
+        while (effects > 0) {
+            i32 length = 0;
+            ptr<i8> symbol = cursor.text(&length);
+            u32 bits = cursor.number();
+            if (cursor.ended) {
+                break;
+            }
+            PointerList* names = manifest.effect_names;
+            names.push((ptr)Strings.duplicate(symbol, length));
+            PointerList* values = manifest.effect_bits;
+            values.push((ptr)(u64)bits);
+            effects = effects - 1;
+        }
+        return manifest;
+    }
+}

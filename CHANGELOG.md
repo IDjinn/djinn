@@ -16,6 +16,8 @@
 - `test-excludes:` in `djinn.proj`: files of `sources:` a test build leaves out because its `test-libs:` already contain them.
 
 ### Changed
+- The externs of `std`, the standard libraries and the core library are `public extern`: with `--strict-externs` they are now visible to your files. Without the flag nothing changes.
+- A `.djlib` records the version of the compiler that wrote it, so the version policy (same major.minor) is now enforced. Breaking: libraries built by 0.7.22 or earlier all recorded 0.1.0 and are refused; build them again.
 - Breaking: integer arithmetic without a suffix now **wraps** on overflow (`+ - * ++ --`, unary `-`, narrowing casts). A project that relies on the checks sets `overflow: "checked"`. The core library and the std stay checked, and libraries built before keep their checks.
 - Breaking: without a variant flag a build is a debug build, so it now has debug information and stack frames; use `--release` for what you ship. `Build.Debug` follows the variant instead of `-g`.
 - On Windows the linker writes a PDB only when the build has debug information. A panic in a release build still reports the failing file and line, but its native stack trace has no function names; `--stack-frames` brings the Djinn one back.

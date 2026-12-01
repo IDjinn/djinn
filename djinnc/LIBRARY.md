@@ -59,7 +59,8 @@ and an application whose `targets` are wider than those of a library it uses (`t
 ## Version policy
 
 A compiler reads libraries written by a compiler of the same major.minor version (offset 28; the patch is ignored) and
-rejects others with a message naming the compiler that wrote them: build the library again. The header also stores a hash of
+rejects others with a message naming the compiler that wrote them: build the library again. Libraries written up to djinnc
+0.7.22 all record 0.1.0, whatever compiler built them, so later compilers refuse them. The header also stores a hash of
 the interface section (offset 96, same hash). The header hash (offset 104) seals the header and the section table, so a flipped version, flag or section offset is refused as `corrupted` before anything else is read; `--inspect-lib` prints `header hash: ok` or `DAMAGED`. A consumer refuses a library whose interface does not match the interface hash (`is stale`), and
 `--inspect-lib` prints it. A hash of 0 (libraries from before the field) is not checked. The format version (offset 8)
 still guards the layout itself.
@@ -74,8 +75,8 @@ still guards the layout itself.
 | 16 | 4 | flags. bit 0: built with `--std`. bit 1: checksums use the text hash (see below); without it they are FNV-1a-64 |
 | 20 | 4 | section count |
 | 24 | 4 | section table offset (128) |
-| 28 | 4 | compiler version, `major<<16 \| minor<<8 \| patch` (256 = 0.1.0), for comparison |
-| 32 | 32 | version label, NUL padded free text (`0.1.0-dev`, `0.2.0-rc.1`, `nightly`...), for display |
+| 28 | 4 | compiler version, `major<<16 \| minor<<8 \| patch` of the compiler that wrote the library (1814 = 0.7.22), for comparison |
+| 32 | 32 | version label, NUL padded text: the full version of that compiler, pre-release suffix included (`0.8.0-preview.1`), for display |
 | 64 | 32 | build id, NUL padded free text (commit hash...) |
 | 96 | 8 | interface hash: checksum of the interface section (0 in libraries written before it existed) |
 | 104 | 8 | header hash: text hash of bytes 0..end of the section table with these 8 bytes zeroed (0 in libraries written before it existed; a reader then skips the check) |
