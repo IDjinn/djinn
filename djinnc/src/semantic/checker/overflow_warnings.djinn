@@ -1,0 +1,305 @@
+namespace djinnc;
+
+// An operation or cast without a suffix whose overflow may not do what the code around it suggests.
+struct OverflowSite {
+    Node* node;
+    FunctionInfo* function;
+}
+
+// W6012: arithmetic that wraps in a function whose 'throws' lists Overflow, so the caller expects to catch it.
+// W6013, only with --warn-overflow: checked arithmetic, or a narrowing cast, that stops the program on overflow.
+// An operation the range analysis proves safe is not reported. The analysis runs for these warnings whatever the
+// optimization level, so every variant reports the same lines; only an optimized build removes checks with it.
+// W6014: a 'throws' that lists Overflow on a function where nothing throws it, so the caller handles an error that
+// never arrives. A function W6012 already speaks about is left to that warning.
+struct OverflowWarnings {
+    PointerList* sites;
+    // the functions that write Overflow in their 'throws', and the declarations where some instance can throw it
+    PointerList* listing;
+    U32Map* raising;
+    u32 overflow_type;
+    bool panics;
+
+    // The candidates of the program's own files: the core library, a std compiled along with it and library
+    // interfaces report nothing.
+    public static unsafe OverflowWarnings* collect(SymbolTable* symbols, bool panics) {
+        OverflowWarnings* warnings = (OverflowWarnings*)Memory.zalloc(sizeof(OverflowWarnings));
+        warnings.sites = PointerList.create();
+        warnings.listing = PointerList.create();
+        warnings.raising = U32Map.create(Memory.arena(), 64);
+        warnings.panics = panics;
+        u32 atom = Ast.intern_base_name("Overflow", 8);
+        StructInfo* overflow = symbols.find_core_struct(atom);
+        if (overflow == null || overflow.is_template) {
+            return warnings;
+        }
+        warnings.overflow_type = overflow.type_id;
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            if (info.is_extern || info.is_template || info.is_disabled || info.node == null) {
+                continue;
+            }
+            Node* declaration = info.node;
+            NodeKind kind = declaration.kind();
+            if ((kind != NodeKind::FUNCTION && kind != NodeKind::LAMBDA) || declaration.first() == null) {
+                continue;
+            }
+            if (!OverflowWarnings.reported(declaration)) {
+                continue;
+            }
+            warnings.walk(declaration.first(), info);
+            if (kind == NodeKind::FUNCTION && info.check_state == 2) {
+                warnings.note_clause(info);
+            }
+        }
+        return warnings;
+    }
+
+    // 'Overflow' as written in the 'throws' of a function, or null: a bare 'throws' and a type parameter do not count.
+    unsafe Node* clause_entry(Node* declaration) {
+        if ((declaration.op() & 16) == 0) {
+            return (Node*)0;
+        }
+        Node* clause = declaration.second();
+        if (clause == null) {
+            return (Node*)0;
+        }
+        u32 atom = Ast.intern_base_name("Overflow", 8);
+        for (mut i32 i = 0; i < clause.count(); i = i + 1) {
+            Node* entry = clause.child(i);
+            TypeRef* written = entry.type();
+            if (written != null && written.name_atom == atom) {
+                return entry;
+            }
+        }
+        return (Node*)0;
+    }
+
+    unsafe void note_clause(FunctionInfo* info) {
+        if (info.throws_any || !info.allows(this.overflow_type) || this.clause_entry(info.node) == null) {
+            return;
+        }
+        Node* declaration = info.node;
+        if (info.raises_overflow) {
+            U32Map* alive = this.raising;
+            alive.put((u32)declaration.token, 1);
+        }
+        PointerList* list = this.listing;
+        list.push((ptr)info);
+    }
+
+    // Code a macro produced is left out: there is no place in the program where a suffix could be written.
+    static unsafe bool reported(Node* node) {
+        TokenList* tokens = TokenList.get();
+        if (tokens.is_synthetic(node.token) || !node.is_program_source()) {
+            return false;
+        }
+        SourceFile* file = Sources.of_token(node.token);
+        return !file.is_dependency;
+    }
+
+    public unsafe bool any() {
+        PointerList* list = this.sites;
+        return list.length > 0;
+    }
+
+    unsafe void walk(Node* node, FunctionInfo* function) {
+        if (node == null) {
+            return;
+        }
+        NodeKind kind = node.kind();
+        // a lambda is a function of its own
+        if (kind == NodeKind::LAMBDA) {
+            return;
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0) {
+                this.walk(Ast.at((i32)stored), function);
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.walk(node.child(i), function);
+            }
+        }
+        // after the operands: a chain is reported from left to right
+        if (node.mode() == OverflowMode::NONE && this.candidate(node, function) && OverflowWarnings.reported(node)) {
+            OverflowSite* site = (OverflowSite*)Memory.zalloc(sizeof(OverflowSite));
+            site.node = node;
+            site.function = function;
+            PointerList* list = this.sites;
+            list.push((ptr)site);
+        }
+    }
+
+    static bool is_number(u32 type) {
+        return Types.is_integer(type) && Types.bits(type) > 1;
+    }
+
+    unsafe bool candidate(Node* node, FunctionInfo* function) {
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::CAST) {
+            return this.panics && node.runtime_mode() == OverflowMode::NONE && OverflowWarnings.narrows(node);
+        }
+        if (kind != NodeKind::BINARY && kind != NodeKind::UNARY) {
+            return false;
+        }
+        if (node.symbol_kind() == SymbolKind.OPERATOR || !OverflowWarnings.is_number(node.value_type())) {
+            return false;
+        }
+        TokenKind op = node.op_kind();
+        if (kind == NodeKind::BINARY) {
+            if (op != TokenKind::PLUS && op != TokenKind::MINUS && op != TokenKind::STAR) {
+                return false;
+            }
+        } else if (op == TokenKind::MINUS) {
+            if (!Types.is_signed(node.value_type()) || node.first().kind() == NodeKind::INT_LITERAL) {
+                return false;
+            }
+        } else if (op != TokenKind::PLUS_PLUS && op != TokenKind::MINUS_MINUS) {
+            return false;
+        }
+        bool catchable = function.has_throws && function.allows(this.overflow_type);
+        if (node.runtime_mode() == OverflowMode::NONE) {
+            return this.panics && !catchable;
+        }
+        // a bare 'throws' says nothing about overflow; on the web 64-bit arithmetic cannot wrap
+        if (Target.is_js() && Types.bits(node.value_type()) == 64) {
+            return false;
+        }
+        return catchable && !function.throws_any;
+    }
+
+    // A cast between integers that drops bits, written with a type that takes a suffix.
+    static unsafe bool narrows(Node* node) {
+        Node* operand = node.first();
+        if (operand == null || node.type() == null) {
+            return false;
+        }
+        u32 from = operand.value_type();
+        u32 target = node.value_type();
+        if (!OverflowWarnings.is_number(from) || !OverflowWarnings.is_number(target)) {
+            return false;
+        }
+        if (Types.is_char(target) || Types.enum_index(target) >= 0 || Types.is_refined(target)) {
+            return false;
+        }
+        return Types.bits(from) > Types.bits(target);
+    }
+
+    // After the range analysis: one warning per place, also for a generic function compiled for several types.
+    public unsafe void report(Diagnostics* diagnostics) {
+        U32Map* seen = U32Map.create(Memory.arena(), 64);
+        // declarations W6012 or W6014 has spoken about
+        U32Map* explained = U32Map.create(Memory.arena(), 64);
+        PointerList* list = this.sites;
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            OverflowSite* site = (OverflowSite*)list.get(i);
+            Node* node = site.node;
+            bool cast = node.kind() == NodeKind::CAST;
+            mut u32 safe = RangeProof.OVERFLOW_FREE;
+            if (cast) {
+                safe = RangeProof.CAST_FITS;
+            }
+            if ((node.proof_flags() & safe) != 0 || seen.contains((u32)node.token)) {
+                continue;
+            }
+            seen.put((u32)node.token, 1);
+            mut i32 code = DiagnosticWarnings.OVERFLOW_PANICS;
+            mut ptr<i8> message = (ptr<i8>)0;
+            if (cast) {
+                message = OverflowWarnings.cast_message();
+            } else if (node.runtime_mode() == OverflowMode::NONE) {
+                message = OverflowWarnings.panic_message(node, site.function);
+            } else {
+                code = DiagnosticWarnings.OVERFLOW_NOT_THROWN;
+                message = OverflowWarnings.wrap_message(node, site.function);
+                FunctionInfo* wrapping = site.function;
+                Node* declared = wrapping.node;
+                explained.put((u32)declared.token, 1);
+            }
+            diagnostics.warning_fix(code, node.file_name(), node.line(), node.column(), node.length(), message,
+                OverflowWarnings.type_name(node.value_type()));
+        }
+        this.report_unthrown(diagnostics, explained);
+    }
+
+    unsafe void report_unthrown(Diagnostics* diagnostics, U32Map* explained) {
+        U32Map* alive = this.raising;
+        PointerList* list = this.listing;
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)list.get(i);
+            Node* declaration = info.node;
+            u32 key = (u32)declaration.token;
+            if (alive.contains(key) || explained.contains(key)) {
+                continue;
+            }
+            explained.put(key, 1);
+            Node* entry = this.clause_entry(declaration);
+            ByteBuffer* out = ByteBuffer.create();
+            out.append("'");
+            out.append(info.name);
+            out.append("' declares 'throws(Overflow)', but nothing in it throws that error: remove it from the clause, or check an operation with the suffix 'c'");
+            diagnostics.warning_fix(DiagnosticWarnings.OVERFLOW_NEVER_THROWN, entry.file_name(), entry.line(), entry.column(), entry.length(), out.cstr(), "");
+        }
+    }
+
+    // 'i32', 'u8', ...: what a quick fix writes before the suffix.
+    static unsafe ptr<i8> type_name(u32 type) {
+        ByteBuffer* name = ByteBuffer.create();
+        if (Types.is_signed(type)) {
+            name.append("i");
+        } else {
+            name.append("u");
+        }
+        name.append_int((i64)Types.bits(type));
+        return name.cstr();
+    }
+
+    static unsafe void append_operation(ByteBuffer* out, Node* node) {
+        TokenKind op = node.op_kind();
+        mut ptr<i8> text = "*";
+        if (op == TokenKind::PLUS) {
+            text = "+";
+        } else if (op == TokenKind::MINUS) {
+            text = "-";
+        } else if (op == TokenKind::PLUS_PLUS) {
+            text = "++";
+        } else if (op == TokenKind::MINUS_MINUS) {
+            text = "--";
+        }
+        out.append("'");
+        out.append(text);
+        out.append("' on '");
+        out.append(OverflowWarnings.type_name(node.value_type()));
+        out.append("'");
+    }
+
+    static unsafe ptr<i8> wrap_message(Node* node, FunctionInfo* function) {
+        ByteBuffer* out = ByteBuffer.create();
+        OverflowWarnings.append_operation(out, node);
+        out.append(" wraps on overflow, so the 'throws(Overflow)' of '");
+        out.append(function.name);
+        out.append("' never sees it: use the suffix 'c' to throw, or 'w' if wrapping is meant");
+        return out.cstr();
+    }
+
+    static unsafe ptr<i8> panic_message(Node* node, FunctionInfo* function) {
+        ByteBuffer* out = ByteBuffer.create();
+        OverflowWarnings.append_operation(out, node);
+        if (function.is_lambda) {
+            out.append(" may overflow and panic, because a lambda does not throw: use the suffix 'w', 's' or 't'");
+            return out.cstr();
+        }
+        out.append(" may overflow and panic, because '");
+        out.append(function.name);
+        out.append("' does not throw 'Overflow': use the suffix 'w', 's' or 't', or add 'throws(Overflow)'");
+        return out.cstr();
+    }
+
+    static ptr<i8> cast_message() {
+        return "this cast panics when the value does not fit: cast with the suffix 'w' to truncate, 's' to clamp or 't' to keep the panic";
+    }
+}

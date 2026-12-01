@@ -83,6 +83,19 @@ interface CompilerInvocation {
   plan: BuildPlan;
 }
 
+const variantSupport = new Map<string, boolean>();
+
+/** True when this djinnc has the build variants (--debug, --release); an older one rejects them. */
+function knowsVariants(compiler: string): boolean {
+  let known = variantSupport.get(compiler);
+  if (known === undefined) {
+    const help = cp.spawnSync(compiler, ["--help"], { env: toolchain.environment(), encoding: "utf8", timeout: 10000 });
+    known = Boolean(help.stdout && help.stdout.includes("--release"));
+    variantSupport.set(compiler, known);
+  }
+  return known;
+}
+
 function invocation(target: string, options: BuildOptions): CompilerInvocation {
   const info = options.info;
   const settings = toolchain.settings();
@@ -128,7 +141,12 @@ function invocation(target: string, options: BuildOptions): CompilerInvocation {
   }
   // "run" builds a real executable (the platform files for the host are picked) and the caller starts it; `--run` would JIT it.
   if (options.mode !== "check") {
-    if (settings.get<boolean>("build.debugInfo") || options.debug) {
+    // A debug session gets the debug variant (debug information and stack frames), anything else a release build.
+    const variants = knowsVariants(compiler);
+    if (variants) {
+      args.push(options.debug ? "--debug" : "--release");
+    }
+    if (options.debug ? !variants : settings.get<boolean>("build.debugInfo")) {
       args.push("-g");
     }
     const level = options.debug ? settings.get<string>("debug.optimization") || "O0" : settings.get<string>("build.optimization") || "O2";
@@ -197,6 +215,9 @@ export async function ensureLibraries(target: string, options: BuildOptions, onO
     }
     onOutput?.(`> building library ${name} (missing from ${libDir})\n`);
     const args = [source, "-o", output, "--lib-dir", libDir];
+    if (knowsVariants(compiler)) {
+      args.push("--release", "-O0");
+    }
     if (std) {
       args.push("--std-dir", std);
     }

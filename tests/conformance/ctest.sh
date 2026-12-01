@@ -17,7 +17,7 @@ if [ -n "${DJINN_USE_LLD:-}" ]; then
 fi
 bash tools/seed_source.sh "$out/seed_src"
 "$seed" "$out/seed_src" -o "$out/djinnc_seeded" "${flags[@]}"
-"$out/djinnc_seeded" djinnc -o "$out/djinnc" "${flags[@]}"
+"$out/djinnc_seeded" djinnc -o "$out/djinnc" --release "${flags[@]}"
 bash tests/conformance/build.sh "$out/djinnc" "$runtime_lib" "$out/runner"
 
 "$out/runner" --compiler "$out/djinnc" --lib-dir "$out/libs" --runtime-lib "$runtime_lib" --runtime-dir "$root/runtime" \

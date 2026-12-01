@@ -421,10 +421,19 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
   with `{}` (zeros) or an array literal of exactly N elements, `.length` is not needed (N is known), and its elements must
   be trivially copyable (`E3081` for `string[4]`). It is copied as a whole, so one type holds at most 4096 values in
   inline arrays (`E3081`); larger buffers belong in `arr<T>` or `List<T>`.
-- Overflow suffix: `w` wrapped, `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating. Without one an
-  overflow is checked: it throws `Overflow` where the function lists it in `throws` and panics otherwise.
+- Overflow suffix: `w` wrapped, `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating. Without one
+  the project decides (`overflow:` in `djinn.proj`, `--overflow=wrap|checked`): by default it **wraps**; with `checked` it is
+  checked, throwing `Overflow` where the function lists it in `throws` and panicking otherwise. The setting covers `+`,
+  `-`, `*`, unary `-`, `++`, `--` and narrowing integer casts of the files it applies to: the core library and the std
+  are always checked, and a library keeps the setting it was built with, its generics included. Whatever the setting,
+  a constant that overflows is a compile error, and division by zero, the minimum divided by `-1`, out of range shifts,
+  float to integer and integer to `bool` casts stay checked. On the web target 64-bit arithmetic without a suffix is
+  checked either way (it cannot wrap).
+  The compiler warns (`E6012`) about arithmetic that wraps in a function whose `throws` lists `Overflow`, and with
+  `--warn-overflow` (`E6013`) about checked arithmetic and casts that can panic, unless the range analysis proves them safe.
+  It also warns (`E6014`) about a `throws` that lists `Overflow` where nothing in the function throws it.
   On a cast the suffix picks the conversion: `(i16w)x` truncates like C, `(i16s)x` clamps to the range of `i16`, and a plain
-  `(i16)x` panics when the value does not fit (R10005).
+  `(i16)x` follows the setting: it truncates, or panics when the value does not fit (R10005).
   `n` marks a non-zero type (`i32n` cannot hold 0), combinable in either order (`i32nw`).
   A suffixed type argument is part of a generic instance: `Box<i32s>` and `Box<i32>` are different types (`E3054`
   between them), and the members of `Box<i32s>` saturate. The mode is that of declarations written as the parameter

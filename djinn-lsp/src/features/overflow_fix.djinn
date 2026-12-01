@@ -1,0 +1,406 @@
+namespace djinnc;
+
+// The edit of one quick fix: the bytes [from, to) become 'text'.
+struct SuffixEdit {
+    i32 from;
+    i32 to;
+    ptr<i8> text;
+    // the part of the new text a title names: "(i32w)", "1w", "i16s"
+    ptr<i8> written;
+}
+
+// textDocument/codeAction for the compiler's overflow warnings: E6012 (the operation wraps where 'throws(Overflow)'
+// suggests it should throw), E6013 (it may panic) and E6014 (nothing throws the 'Overflow' of a 'throws'). The first
+// two write an overflow suffix: on the type of a cast, on a number literal, or in a cast around the right operand,
+// which gives the whole operation its mode. The third removes the error from the clause.
+struct OverflowFix {
+    // How tightly a binary operator binds, as far as an operand of '+', '-' or '*' can contain it.
+    static unsafe bool multiplies(Unit* u, i32 c) {
+        return u.is_punct(c, 42) || u.is_punct(c, 47) || u.is_punct(c, 37);
+    }
+
+    // The token index after the single operand that starts at 'c' (prefix operators, casts, a primary and what
+    // follows it), or -1.
+    static unsafe i32 operand_end(Unit* u, i32 c) {
+        mut i32 at = c;
+        while (u.is_punct(at, 45) || u.is_punct(at, 126) || u.is_punct(at, 33) || u.is_punct(at, 42) || u.is_punct(at, 38)) {
+            at = at + 1;
+        }
+        if (at >= u.code_count) {
+            return 0 - 1;
+        }
+        if (u.is_punct(at, 40)) {
+            i32 close = u.match[at];
+            if (close < 0) {
+                return 0 - 1;
+            }
+            // '(i32)x': the parentheses are a cast when a name or an opening parenthesis follows them
+            if (u.is_name(at + 1) && close == at + 2 && (u.is_name(close + 1) || u.kind_at(close + 1) == Tk.NUMBER || u.is_punct(close + 1, 40))) {
+                return OverflowFix.operand_end(u, close + 1);
+            }
+            at = close + 1;
+        } else {
+            at = at + 1;
+        }
+        while (at < u.code_count) {
+            if ((u.is_member_access(at) || u.is_scope(at)) && at + 1 < u.code_count) {
+                at = at + 2;
+            } else if ((u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
+                at = u.match[at] + 1;
+            } else {
+                break;
+            }
+        }
+        return at;
+    }
+
+    // The token index after the expression that starts at 'c': where the statement or the enclosing list goes on.
+    static unsafe i32 expression_end(Unit* u, i32 c) {
+        mut i32 at = c;
+        while (at < u.code_count) {
+            if (u.is_punct(at, 59) || u.is_punct(at, 44) || u.is_punct(at, 41) || u.is_punct(at, 93) || u.is_punct(at, 125)) {
+                return at;
+            }
+            if ((u.is_punct(at, 40) || u.is_punct(at, 91) || u.is_punct(at, 123)) && u.match[at] >= 0) {
+                at = u.match[at] + 1;
+            } else {
+                at = at + 1;
+            }
+        }
+        return at;
+    }
+
+    // The first token of the name, field or element that ends right before 'c', or -1.
+    static unsafe i32 place_start(Unit* u, i32 c) {
+        mut i32 at = c - 1;
+        while (at >= 0) {
+            if (u.is_punct(at, 93) && u.match[at] >= 0) {
+                at = u.match[at] - 1;
+                continue;
+            }
+            if (!u.is_name(at) && !u.is_word(at, "this")) {
+                return 0 - 1;
+            }
+            if (at > 0 && (u.is_member_access(at - 1) || u.is_scope(at - 1))) {
+                at = at - 2;
+                continue;
+            }
+            return at;
+        }
+        return 0 - 1;
+    }
+
+    // How many tokens the operator 'first second' ('+=', '++') takes at 'c': the lexer may keep it whole or split it.
+    // 0 when it is not there.
+    static unsafe i32 operator_width(Unit* u, i32 c, i32 first, i32 second) {
+        if (u.is_punct2(c, first, second)) {
+            return 1;
+        }
+        if (u.is_punct(c, first) && u.is_punct(c + 1, second) && u.tend[u.code[c]] == u.tstart[u.code[c + 1]]) {
+            return 2;
+        }
+        return 0;
+    }
+
+    static unsafe bool starts_statement(Unit* u, i32 c) {
+        return c < 0 || u.is_punct(c, 59) || u.is_punct(c, 123) || u.is_punct(c, 125) || u.is_punct(c, 41) || u.is_word(c, "else");
+    }
+
+    static unsafe ptr<i8> joined(ptr<i8> first, ptr<i8> second, ptr<i8> third) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append(first);
+        out.append(second);
+        out.append(third);
+        return out.cstr();
+    }
+
+    static unsafe SuffixEdit* edit(i32 from, i32 to, ptr<i8> text, ptr<i8> written) {
+        SuffixEdit* made = (SuffixEdit*)Memory.zalloc(sizeof(SuffixEdit));
+        made.from = from;
+        made.to = to;
+        made.text = text;
+        made.written = written;
+        return made;
+    }
+
+    static unsafe i32 start_of(Unit* u, i32 c) {
+        return u.tstart[u.code[c]];
+    }
+
+    static unsafe i32 end_of(Unit* u, i32 c) {
+        return u.tend[u.code[c]];
+    }
+
+    // A decimal literal with no suffix, which can take one itself; a hexadecimal one cannot take 'c', a digit there.
+    static unsafe bool takes_suffix(Unit* u, i32 c, ptr<i8> suffix) {
+        if (u.kind_at(c) != Tk.NUMBER) {
+            return false;
+        }
+        mut bool hexadecimal = false;
+        for (mut i32 i = OverflowFix.start_of(u, c); i < OverflowFix.end_of(u, c); i = i + 1) {
+            i32 b = (i32)u.text[i];
+            // 'x' or 'X'
+            if (b == 120 || b == 88) {
+                hexadecimal = true;
+            } else if (b == 46 || b == 117 || b == 105 || b == 119 || b == 116 || b == 115) {
+                return false;
+            } else if (!hexadecimal && (b == 99 || b == 101 || b == 69)) {
+                return false;
+            }
+        }
+        return !hexadecimal || suffix[0] != 99;
+    }
+
+    // Gives the operand [from, to) the mode: its literal takes the suffix, anything else is cast.
+    static unsafe SuffixEdit* suffixed_operand(Unit* u, i32 from, i32 to, ptr<i8> type, ptr<i8> suffix) {
+        if (to == from + 1 && OverflowFix.takes_suffix(u, from, suffix)) {
+            ByteBuffer* literal = ByteBuffer.create();
+            literal.append_slice(u.text + OverflowFix.start_of(u, from), OverflowFix.end_of(u, from) - OverflowFix.start_of(u, from));
+            literal.append(suffix);
+            return OverflowFix.edit(OverflowFix.start_of(u, from), OverflowFix.end_of(u, from), literal.cstr(), literal.cstr());
+        }
+        ptr<i8> cast = OverflowFix.joined("(", OverflowFix.joined(type, suffix, ""), ")");
+        i32 start = OverflowFix.start_of(u, from);
+        if (OverflowFix.operand_end(u, from) == to) {
+            return OverflowFix.edit(start, start, cast, cast);
+        }
+        i32 stop = OverflowFix.end_of(u, to - 1);
+        ByteBuffer* wrapped = ByteBuffer.create();
+        wrapped.append(cast);
+        wrapped.append("(");
+        wrapped.append_slice(u.text + start, stop - start);
+        wrapped.append(")");
+        return OverflowFix.edit(start, stop, wrapped.cstr(), cast);
+    }
+
+    // 'x++' used as a statement becomes 'x += 1w'; where its value is used there is no such fix.
+    static unsafe SuffixEdit* suffixed_count(Unit* u, i32 c, i32 width, ptr<i8> suffix) {
+        mut i32 first = OverflowFix.place_start(u, c);
+        mut i32 end = c;
+        mut i32 after = c + width;
+        mut i32 start = first;
+        if (first < 0 || !OverflowFix.starts_statement(u, first - 1)) {
+            // prefix: '++x'
+            first = c + width;
+            end = OverflowFix.operand_end(u, first);
+            if (end < 0 || !OverflowFix.starts_statement(u, c - 1)) {
+                return (SuffixEdit*)0;
+            }
+            after = end;
+            start = c;
+        }
+        // the step of a 'for' ends at its ')'
+        if (!u.is_punct(after, 59) && !(u.is_punct(after, 41) && u.is_punct(start - 1, 59))) {
+            return (SuffixEdit*)0;
+        }
+        mut ptr<i8> step = " += 1";
+        if (u.first_char(c) == 45) {
+            step = " -= 1";
+        }
+        ByteBuffer* out = ByteBuffer.create();
+        out.append_slice(u.text + OverflowFix.start_of(u, first), OverflowFix.end_of(u, end - 1) - OverflowFix.start_of(u, first));
+        out.append(step);
+        out.append(suffix);
+        return OverflowFix.edit(OverflowFix.start_of(u, start), OverflowFix.end_of(u, after - 1), out.cstr(), OverflowFix.joined("1", suffix, ""));
+    }
+
+    // The integer type name of a cast, which takes the suffix itself: 'i16', 'u8n', 'nint'.
+    static unsafe SuffixEdit* suffixed_cast(Unit* u, i32 c, ptr<i8> suffix) {
+        i32 name = c + 1;
+        if (!u.is_name(name) || !u.is_punct(name + 1, 41)) {
+            return (SuffixEdit*)0;
+        }
+        ptr<i8> type = u.word_at(name);
+        i32 length = strlen(type);
+        mut bool integer = Strings.same(type, "nint");
+        if (!integer && length >= 2 && (type[0] == 105 || type[0] == 117)) {
+            mut i32 last = length - 1;
+            if (type[last] == 110) {
+                last = last - 1;
+            }
+            integer = last >= 1;
+            for (mut i32 i = 1; i <= last; i = i + 1) {
+                if (type[i] < 48 || type[i] > 57) {
+                    integer = false;
+                }
+            }
+        }
+        if (!integer) {
+            return (SuffixEdit*)0;
+        }
+        ptr<i8> suffixed = OverflowFix.joined(type, suffix, "");
+        return OverflowFix.edit(OverflowFix.start_of(u, name), OverflowFix.end_of(u, name), suffixed, suffixed);
+    }
+
+    // The fix that gives 'suffix' to the operator or cast whose token starts at 'offset', or null.
+    public static unsafe SuffixEdit* at(Unit* u, i32 offset, ptr<i8> type, ptr<i8> suffix) {
+        mut i32 c = 0;
+        while (c < u.code_count && OverflowFix.start_of(u, c) < offset) {
+            c = c + 1;
+        }
+        if (c >= u.code_count || OverflowFix.start_of(u, c) != offset) {
+            return (SuffixEdit*)0;
+        }
+        if (u.is_punct(c, 40)) {
+            return OverflowFix.suffixed_cast(u, c, suffix);
+        }
+        // '+', '-' or '*', the first character of every operator left
+        i32 first = u.first_char(c);
+        mut i32 counting = 0;
+        if (first == 43 || first == 45) {
+            counting = OverflowFix.operator_width(u, c, first, first);
+        }
+        if (counting != 0) {
+            return OverflowFix.suffixed_count(u, c, counting, suffix);
+        }
+        if (first == 43 || first == 45 || first == 42) {
+            i32 assigning = OverflowFix.operator_width(u, c, first, 61);
+            if (assigning != 0) {
+                i32 end = OverflowFix.expression_end(u, c + assigning);
+                if (end <= c + assigning) {
+                    return (SuffixEdit*)0;
+                }
+                return OverflowFix.suffixed_operand(u, c + assigning, end, type, suffix);
+            }
+        }
+        bool sum = u.is_punct(c, 43) || u.is_punct(c, 45);
+        if (!sum && !u.is_punct(c, 42)) {
+            return (SuffixEdit*)0;
+        }
+        mut i32 end = OverflowFix.operand_end(u, c + 1);
+        if (end < 0) {
+            return (SuffixEdit*)0;
+        }
+        // 'a + b * c': the right operand of '+' is the whole product. A unary '-' takes only its operand.
+        bool binary = c > 0 && (u.is_name(c - 1) || u.is_word(c - 1, "this") || u.kind_at(c - 1) == Tk.NUMBER || u.is_punct(c - 1, 41) || u.is_punct(c - 1, 93));
+        while (sum && binary && OverflowFix.multiplies(u, end)) {
+            end = OverflowFix.operand_end(u, end + 1);
+            if (end < 0) {
+                return (SuffixEdit*)0;
+            }
+        }
+        return OverflowFix.suffixed_operand(u, c + 1, end, type, suffix);
+    }
+
+    // The edit that takes the 'Overflow' written at 'offset' out of its 'throws' clause, the whole clause when it is
+    // the only error. Null when the signature names it again, as in 'task<i32, Overflow>'.
+    public static unsafe SuffixEdit* without_throws(Unit* u, i32 offset) {
+        mut i32 c = 0;
+        while (c < u.code_count && OverflowFix.start_of(u, c) < offset) {
+            c = c + 1;
+        }
+        if (c >= u.code_count || OverflowFix.start_of(u, c) != offset || !u.is_word(c, "Overflow")) {
+            return (SuffixEdit*)0;
+        }
+        mut i32 keyword = c - 1;
+        while (keyword >= 0 && !u.is_word(keyword, "throws")) {
+            keyword = keyword - 1;
+        }
+        if (keyword < 0) {
+            return (SuffixEdit*)0;
+        }
+        for (mut i32 i = keyword - 1; i >= 0 && !u.is_punct(i, 59) && !u.is_punct(i, 123) && !u.is_punct(i, 125); i = i - 1) {
+            if (u.is_word(i, "Overflow")) {
+                return (SuffixEdit*)0;
+            }
+        }
+        if (u.is_punct(c + 1, 44)) {
+            return OverflowFix.edit(offset, OverflowFix.start_of(u, c + 2), "", "");
+        }
+        if (u.is_punct(c - 1, 44)) {
+            return OverflowFix.edit(OverflowFix.end_of(u, c - 2), OverflowFix.end_of(u, c), "", "");
+        }
+        if (c != keyword + 2 || !u.is_punct(c + 1, 41)) {
+            return (SuffixEdit*)0;
+        }
+        mut i32 from = OverflowFix.start_of(u, keyword);
+        // the blanks before 'throws' go with it
+        while (from > 0 && ((i32)u.text[from - 1] == 32 || (i32)u.text[from - 1] == 9)) {
+            from = from - 1;
+        }
+        return OverflowFix.edit(from, OverflowFix.end_of(u, c + 1), "", "");
+    }
+
+    static unsafe CDiag* diagnostic_at(Unit* u, i32 offset, ptr<i8> code) {
+        if (u.diags == null) {
+            return (CDiag*)0;
+        }
+        for (mut i32 i = 0; i < u.diags.length; i = i + 1) {
+            CDiag* diag = (CDiag*)u.diags.get(i);
+            if (diag.fix_type != null && Strings.same(diag.code, code) && Publisher.offset_of(u, diag.line, diag.column) == offset) {
+                return diag;
+            }
+        }
+        return (CDiag*)0;
+    }
+
+    static unsafe void append_action(ByteBuffer* out, i32* count, Unit* u, SuffixEdit* made, ptr<i8> meaning, bool preferred) {
+        if (made == null) {
+            return;
+        }
+        OverflowFix.append_titled(out, count, u, made, OverflowFix.joined(meaning, ": write ", OverflowFix.joined("'", made.written, "'")), preferred);
+    }
+
+    static unsafe void append_titled(ByteBuffer* out, i32* count, Unit* u, SuffixEdit* made, ptr<i8> title, bool preferred) {
+        if (made == null) {
+            return;
+        }
+        if (count[0] > 0) {
+            out.append(",");
+        }
+        count[0] = count[0] + 1;
+        out.append("{\"title\":");
+        out.append_json_string(title);
+        out.append(",\"kind\":\"quickfix\",\"isPreferred\":");
+        if (preferred) {
+            out.append("true");
+        } else {
+            out.append("false");
+        }
+        out.append(",\"edit\":{\"changes\":{");
+        out.append_json_string(u.uri);
+        out.append(":[{\"range\":");
+        Lsp.range(out, u, made.from, made.to);
+        out.append(",\"newText\":");
+        out.append_json_string(made.text);
+        out.append("}]}}}");
+    }
+
+    public static unsafe void append_actions(ByteBuffer* out, i32* count, Unit* u, JsonValue* diagnostics) {
+        for (mut i32 i = 0; i < diagnostics.length(); i = i + 1) {
+            JsonValue* diag = diagnostics.at(i);
+            ptr<i8> code = diag.field_string("code");
+            JsonValue* range = diag.get("range");
+            if (code == null || range == null || range.get("start") == null) {
+                continue;
+            }
+            bool wraps = Strings.same(code, "E6012");
+            bool unthrown = Strings.same(code, "E6014");
+            if (!wraps && !unthrown && !Strings.same(code, "E6013")) {
+                continue;
+            }
+            JsonValue* start = range.get("start");
+            i32 offset = u.offset_of_position((i32)start.field_int("line", 0), (i32)start.field_int("character", 0));
+            CDiag* found = OverflowFix.diagnostic_at(u, offset, code);
+            if (found == null) {
+                continue;
+            }
+            if (unthrown) {
+                // not preferred: a caller that handles the error with 'try' has to change too
+                OverflowFix.append_titled(out, count, u, OverflowFix.without_throws(u, offset),
+                    "Remove 'Overflow' from 'throws' (callers that 'try' it must change too)", false);
+                continue;
+            }
+            ptr<i8> type = found.fix_type;
+            if (wraps) {
+                // the function says the caller hears about an overflow, so throwing is the fix to prefer
+                OverflowFix.append_action(out, count, u, OverflowFix.at(u, offset, type, "c"), "Throw 'Overflow'", true);
+                OverflowFix.append_action(out, count, u, OverflowFix.at(u, offset, type, "w"), "Keep wrapping", false);
+            } else {
+                OverflowFix.append_action(out, count, u, OverflowFix.at(u, offset, type, "w"), "Wrap on overflow", false);
+                OverflowFix.append_action(out, count, u, OverflowFix.at(u, offset, type, "s"), "Saturate on overflow", false);
+                OverflowFix.append_action(out, count, u, OverflowFix.at(u, offset, type, "t"), "Panic on overflow", false);
+            }
+        }
+    }
+}

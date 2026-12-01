@@ -2,9 +2,31 @@
 
 ## [Unreleased]
 
+### Added
+- Build variants: `djinnc --debug` (the default) and `--release`. A release build is `-O2` without debug information, PDB or stack frames; `--stack-frames` and `-g` bring them back.
+- `--overflow=wrap|checked` and `overflow:` in `djinn.proj`: what integer arithmetic without a suffix does on overflow.
+- Warning `E6012`: arithmetic without a suffix that wraps in a function whose `throws` lists `Overflow`, which therefore never sees it.
+- `--warn-overflow` and `warn-overflow: true` in `djinn.proj`: warning `E6013` for checked arithmetic and narrowing casts without a suffix that can panic.
+- Neither warning reports an operation the range analysis proves safe. The analysis runs for them at every optimization level, so debug and release builds report the same lines.
+- `djinn-lsp` offers quick fixes for both warnings, which write the suffix (`c`, `w`, `s` or `t`), and checks a file with the `overflow:` and `warn-overflow:` of its project.
+- Warning `E6014`: a `throws` that lists `Overflow` on a function where nothing throws it (no `c` or checked arithmetic, no `throw`, no call that passes it on). `djinn-lsp` offers to remove it from the clause.
+- The last line of a build shows its variant and overflow setting: `done 'app' (debug, overflow: wrap)`.
+- A progress bar while building and linking on a terminal, with one line per stage elsewhere (`--progress=auto|plain|off`). `std::sys::SpectreProgress` draws it.
+- `--inspect-lib` shows the overflow setting a library was built with.
+- `test-excludes:` in `djinn.proj`: files of `sources:` a test build leaves out because its `test-libs:` already contain them.
+
 ### Changed
 - The externs of `std`, the standard libraries and the core library are `public extern`: with `--strict-externs` they are now visible to your files. Without the flag nothing changes.
 - A `.djlib` records the version of the compiler that wrote it, so the version policy (same major.minor) is now enforced. Breaking: libraries built by 0.7.22 or earlier all recorded 0.1.0 and are refused; build them again.
+- Breaking: integer arithmetic without a suffix now **wraps** on overflow (`+ - * ++ --`, unary `-`, narrowing casts). A project that relies on the checks sets `overflow: "checked"`. The core library and the std stay checked, and libraries built before keep their checks.
+- Breaking: without a variant flag a build is a debug build, so it now has debug information and stack frames; use `--release` for what you ship. `Build.Debug` follows the variant instead of `-g`.
+- On Windows the linker writes a PDB only when the build has debug information. A panic in a release build still reports the failing file and line, but its native stack trace has no function names; `--stack-frames` brings the Djinn one back.
+- The compiler's messages no longer start with `djinnc:`.
+- VS Code extension: Build and Run make release builds, debug sessions debug builds; `djinn.build.debugInfo` is off by default.
+
+### Fixed
+- `--gc-sections` did nothing for console programs linked with `--lld` on Windows.
+- The wasm host could not hydrate the indented page a debug build of the server writes.
 
 ## [0.7.22] - 2026-11-30
 
