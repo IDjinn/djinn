@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- A language version: `language: "0.8"` in `djinn.proj` or `--lang=0.8`, and single features with `language-features:` or `--lang-feature=`. A change that would break existing code applies only to the sources that ask for it; declaring nothing means 0.7. The first feature, `namespace-externs`, changes nothing yet.
+- A project in language 0.8 is warned about keys of `djinn.proj` djinnc does not know.
+- A `.djlib` records the language it was built in (`--inspect-lib` shows it) and keeps it in every consumer.
+- `djinn-lsp` checks a file in the language of its project.
 - Build variants: `djinnc --debug` (the default) and `--release`. A release build is `-O2` without debug information, PDB or stack frames; `--stack-frames` and `-g` bring them back.
 - `--overflow=wrap|checked` and `overflow:` in `djinn.proj`: what integer arithmetic without a suffix does on overflow.
 - Warning `E6012`: arithmetic without a suffix that wraps in a function whose `throws` lists `Overflow`, which therefore never sees it.

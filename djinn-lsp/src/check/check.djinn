@@ -27,6 +27,9 @@ struct CDiag {
 
 unsafe static mut i64 check_stamp = 0;
 unsafe static mut i32 check_counter = 0;
+// the compiler last asked for its version, and whether it has language versions
+unsafe static mut ptr<i8> versioned_compiler = null;
+unsafe static mut bool compiler_has_language = false;
 
 struct Check {
     static unsafe ptr<i8> temp_directory() {
@@ -225,6 +228,65 @@ struct Check {
         return process;
     }
 
+    // Whether the output of --version names djinnc 0.8 or newer, the first with --lang: an older one stops at an
+    // option it does not know.
+    static unsafe bool names_language_compiler(ptr<i8> text, i32 length) {
+        if (length < 10 || !Strings.starts_with(text, 0, length, "djinnc ")) {
+            return false;
+        }
+        mut i32 major = 0;
+        mut i32 at = 7;
+        while (at < length && text[at] >= 48 && text[at] <= 57 && major < 1000) {
+            major = major * 10 + (i32)(text[at] - 48);
+            at = at + 1;
+        }
+        if (at >= length || text[at] != 46) {
+            return false;
+        }
+        at = at + 1;
+        mut i32 minor = 0;
+        while (at < length && text[at] >= 48 && text[at] <= 57 && minor < 1000) {
+            minor = minor * 10 + (i32)(text[at] - 48);
+            at = at + 1;
+        }
+        return major > 0 || minor >= 8;
+    }
+
+    // Sets compiler_has_language for the configured compiler, asking each one once. False when it did not answer.
+    static unsafe bool probe_language(ptr<i8> compiler) {
+        if (versioned_compiler != null && Strings.same(versioned_compiler, compiler)) {
+            return true;
+        }
+        ByteBuffer* command = ByteBuffer.create();
+        Check.quote(command, compiler);
+        command.append(" --version");
+        mut bool completed = false;
+        ptr process = Check.execute(command.cstr(), &completed);
+        if (completed) {
+            compiler_has_language = Check.names_language_compiler(__djinn_process_stdout_data(process), __djinn_process_stdout_length(process));
+            // kept for the life of the server, so not in the arena of the request
+            ptr saved = Heap.enter_persistent();
+            versioned_compiler = Strings.duplicate(compiler, strlen(compiler));
+            Heap.leave(saved);
+        }
+        if (process != null) {
+            __djinn_process_free(process);
+        }
+        return completed;
+    }
+
+    static unsafe void append_language(ByteBuffer* command, ProjectInfo* project) {
+        if (project.language != null) {
+            command.append(" --lang=");
+            Check.quote(command, project.language);
+        }
+        PointerList* features = project.language_features;
+        for (mut i32 i = 0; i < features.length; i = i + 1) {
+            command.append(" --lang-feature=");
+            Check.quote(command, (ptr<i8>)features.get(i));
+        }
+    }
+
     public static unsafe bool run(Unit* doc) {
         Workspace* ws = Workspace.get();
         if (check_stamp == 0) {
@@ -233,6 +295,9 @@ struct Check {
         ProjectInfo* project = ProjectInfo.find(doc.path);
         if (project != null && !Check.libraries_built(project)) {
             return true;
+        }
+        if (project != null && project.declares_language() && !Check.probe_language(ws.compiler)) {
+            return false;
         }
         mut bool use_std = false;
         mut bool library = false;
@@ -275,7 +340,11 @@ struct Check {
             if (ProjectInfo.is_test_file(doc.path)) {
                 Check.append_libs(command, project, project.test_libs);
             }
-            // the files are passed one by one, so what djinn.proj says about overflow goes on the command line
+            // the files are passed one by one, so what djinn.proj says about the language and overflow goes on the
+            // command line
+            if (project.declares_language() && compiler_has_language) {
+                Check.append_language(command, project);
+            }
             if (project.overflow != null) {
                 command.append(" --overflow=");
                 Check.quote(command, project.overflow);

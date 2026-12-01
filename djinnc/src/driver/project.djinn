@@ -7,6 +7,7 @@ struct ProjectList {
     const i32 IGNORED = 3;
     const i32 TARGETS = 4;
     const i32 TEST_EXCLUDES = 5;
+    const i32 FEATURES = 6;
 }
 
 struct Project {
@@ -201,6 +202,10 @@ i32 main() {
             return false;
         }
         Project.read_manifest(options, manifest, directory);
+        LanguageSettings* language = options.language;
+        if (language.version() >= LanguageVersion.V0_8) {
+            ProjectKeys.warn_unknown(manifest, manifest_path.cstr());
+        }
         if (options.include_tests) {
             Project.drop_test_excludes(options);
         }
@@ -257,6 +262,50 @@ i32 main() {
             }
         }
         options.input = (ptr<i8>)inputs.get(0);
+    }
+
+    static unsafe ptr<i8> manifest_of(ptr<i8> directory) {
+        ByteBuffer* path = ByteBuffer.create();
+        path.append(directory);
+        path.append("/djinn.proj");
+        return path.cstr();
+    }
+
+    // The language the djinn.proj of 'directory' declares, for sources compiled along with a program (the std, the web
+    // bindings). A folder without one, or that declares nothing, is in the oldest language; null after an error.
+    public static unsafe LanguageSettings* read_language(ptr<i8> directory) {
+        LanguageSettings* settings = LanguageSettings.create();
+        ptr<i8> path = Project.manifest_of(directory);
+        ptr<i8> manifest = Files.read_all(path);
+        if (manifest == null) {
+            return settings;
+        }
+        // the same two keys as read_manifest, collected into settings of their own
+        Options* read = (Options*)Memory.zalloc(sizeof(Options));
+        read.language = settings;
+        read.ok = true;
+        i32 length = strlen(manifest);
+        mut i32 start = 0;
+        mut i32 open_list = ProjectList.NONE;
+        for (mut i32 i = 0; i <= length; i = i + 1) {
+            if (i == length || manifest[i] == 10) {
+                i32 first = Project.skip_blanks(manifest, start, i);
+                if (open_list != ProjectList.NONE) {
+                    open_list = Project.read_items(read, manifest, first, i, open_list, directory);
+                } else if (Strings.starts_with(manifest, first, i, "language:")) {
+                    if (!settings.declare(Project.read_value(manifest, first + 9, i), path)) {
+                        read.ok = false;
+                    }
+                } else if (Strings.starts_with(manifest, first, i, "language-features:")) {
+                    open_list = Project.read_items(read, manifest, first + 18, i, ProjectList.FEATURES, directory);
+                }
+                start = i + 1;
+            }
+        }
+        if (!read.ok) {
+            return (LanguageSettings*)0;
+        }
+        return settings;
     }
 
     static unsafe void read_manifest(Options* options, ptr<i8> manifest, ptr<i8> directory) {
@@ -319,6 +368,13 @@ i32 main() {
                     } else if (!options.overflow_set) {
                         options.overflow = overflow;
                     }
+                } else if (Strings.starts_with(manifest, first, i, "language:")) {
+                    LanguageSettings* settings = options.language;
+                    if (!options.language_set && !settings.declare(Project.read_value(manifest, first + 9, i), Project.manifest_of(directory))) {
+                        options.ok = false;
+                    }
+                } else if (Strings.starts_with(manifest, first, i, "language-features:")) {
+                    open_list = Project.read_items(options, manifest, first + 18, i, ProjectList.FEATURES, directory);
                 } else if (Strings.starts_with(manifest, first, i, "reflection-mode:")) {
                     if (Strings.same(Project.read_value(manifest, first + 16, i), "all")) {
                         options.reflect_mode = ReflectionMode.ALL;
@@ -426,10 +482,10 @@ i32 main() {
                 }
                 Project.add_item(options, Strings.duplicate(text + item, position - item), list, directory);
                 position = position + 1;
-            } else if (list == ProjectList.TARGETS && c >= 97 && c <= 122) {
-                // platform words may be bare: targets: [windows, linux]
+            } else if ((list == ProjectList.TARGETS || list == ProjectList.FEATURES) && c >= 97 && c <= 122) {
+                // platform words and feature names may be bare: targets: [windows, linux]
                 i32 word = position - 1;
-                while (position < to && (((i32)text[position] >= 97 && (i32)text[position] <= 122) || ((i32)text[position] >= 48 && (i32)text[position] <= 57))) {
+                while (position < to && (((i32)text[position] >= 97 && (i32)text[position] <= 122) || ((i32)text[position] >= 48 && (i32)text[position] <= 57) || (i32)text[position] == 45)) {
                     position = position + 1;
                 }
                 Project.add_item(options, Strings.duplicate(text + word, position - word), list, directory);
@@ -495,6 +551,13 @@ i32 main() {
 
     static unsafe void add_item(Options* options, ptr<i8> item, i32 list, ptr<i8> directory) {
         if (list == ProjectList.IGNORED) {
+            return;
+        }
+        if (list == ProjectList.FEATURES) {
+            LanguageSettings* language = options.language;
+            if (!options.language_features_set && !language.enable(item, strlen(item), Project.manifest_of(directory))) {
+                options.ok = false;
+            }
             return;
         }
         if (list == ProjectList.TARGETS) {

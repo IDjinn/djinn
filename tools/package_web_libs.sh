@@ -11,6 +11,8 @@ for js in libs/*/js; do
     folder="$(dirname "$js")"
     mkdir -p "$dest/$folder"
     cp -r "$js" "$dest/$folder/"
+    # the project says which language the bindings are written in
+    cp "$folder/djinn.proj" "$dest/$folder/"
     [ -f "$js/shared.txt" ] || continue
     tr -d '\r' < "$js/shared.txt" | while IFS= read -r source || [ -n "$source" ]; do
         [ -n "$source" ] || continue

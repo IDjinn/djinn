@@ -829,6 +829,11 @@ struct Library {
             Library.put_u32(manifest, (u32)(u64)effect_bits.get(e));
         }
 
+        // the language of its sources, after the effects: a consumer compiles the interface in it
+        LanguageSettings* language = options.language;
+        Library.put_u32(manifest, (u32)language.version());
+        Library.put_features(manifest, language.features());
+
         mut u32 flags = (u32)Library.FLAG_TEXT_HASH;
         if (options.use_std) {
             flags = flags | (u32)Library.FLAG_STD;
@@ -913,6 +918,48 @@ struct Library {
             return true;
         }
         return Files.write_bytes(options.output, out.data, out.length);
+    }
+
+    // the count and the names of the features in 'features' (names, so that their bits may be renumbered)
+    static unsafe void put_features(ByteBuffer* manifest, u32 features) {
+        mut u32 count = 0u;
+        for (mut i32 feature = 0; feature < LanguageFeature.COUNT; feature = feature + 1) {
+            if ((features & LanguageFeature.bit(feature)) != 0u) {
+                count = count + 1u;
+            }
+        }
+        Library.put_u32(manifest, count);
+        for (mut i32 feature = 0; feature < LanguageFeature.COUNT; feature = feature + 1) {
+            if ((features & LanguageFeature.bit(feature)) != 0u) {
+                ptr<i8> name = LanguageFeature.name(feature);
+                Library.put_text(manifest, name, strlen(name));
+            }
+        }
+    }
+
+    // The language a library was built in: its interface is read as it was written, whatever the program declares.
+    // Null, after saying why, when this compiler does not have it.
+    static unsafe LanguageSettings* language_of(ptr<i8> path, LibraryManifest* manifest) {
+        LanguageSettings* settings = LanguageSettings.create();
+        if (manifest.language > LanguageVersion.current()) {
+            logger_error(Log.get(), "'%s' needs language %s, and this is djinnc %s; use a newer djinnc", path, LanguageVersion.text(manifest.language), Version.text());
+            return (LanguageSettings*)0;
+        }
+        settings.declared = manifest.language;
+        // exactly the features it was built with, not the ones its version turns on here
+        mut u32 features = 0u;
+        PointerList* names = manifest.features;
+        for (mut i32 f = 0; f < names.length; f = f + 1) {
+            ptr<i8> name = (ptr<i8>)names.get(f);
+            i32 feature = LanguageFeature.find(name, strlen(name));
+            if (feature < 0) {
+                logger_error(Log.get(), "'%s' was built with the language feature '%s', which this djinnc does not have; use a newer djinnc", path, name);
+                return (LanguageSettings*)0;
+            }
+            features = features | LanguageFeature.bit(feature);
+        }
+        settings.listed = features;
+        return settings;
     }
 
     static unsafe i32 overflow_of(ptr<i8> data) {
@@ -1355,6 +1402,10 @@ struct Library {
         Library.check_float_standard(options, path, manifest.float_standard);
         i32 library_contracts = manifest.contract_mode;
         Library.check_contract_mode(options, path, library_contracts);
+        LanguageSettings* library_language = Library.language_of(path, manifest);
+        if (library_language == null) {
+            return -1;
+        }
         PointerList* effect_names = manifest.effect_names;
         PointerList* effect_bits = manifest.effect_bits;
         for (mut i32 e = 0; e < effect_names.length; e = e + 1) {
@@ -1367,7 +1418,7 @@ struct Library {
         if (macros_only) {
             Library.macro_objects().push((ptr)(data + object_offset));
             Library.macro_object_sizes().push((ptr)(u64)object_size);
-            return Library.read_packed_files(path, data, interface_offset, interface_size, options, diagnostics_list, true, library_contracts);
+            return Library.read_packed_files(path, data, interface_offset, interface_size, options, diagnostics_list, true, library_contracts, library_language);
         }
 
         if (!Library.link_dependencies(options, path, manifest)) {
@@ -1408,11 +1459,11 @@ struct Library {
         }
 
         library_loaded = 1;
-        return Library.read_packed_files(path, data, interface_offset, interface_size, options, diagnostics_list, false, library_contracts);
+        return Library.read_packed_files(path, data, interface_offset, interface_size, options, diagnostics_list, false, library_contracts, library_language);
     }
 
     // Adds the source files packed in a library's interface, as headers of the program being compiled.
-    static unsafe i32 read_packed_files(ptr<i8> path, ptr<i8> data, i32 interface_offset, i32 interface_size, Options* options, PointerList* diagnostics_list, bool macros_only, i32 contract_mode) {
+    static unsafe i32 read_packed_files(ptr<i8> path, ptr<i8> data, i32 interface_offset, i32 interface_size, Options* options, PointerList* diagnostics_list, bool macros_only, i32 contract_mode, LanguageSettings* language) {
         LibraryInterface* context = (LibraryInterface*)Memory.zalloc(sizeof(LibraryInterface));
         if (!Library.read_interface(data, interface_offset, interface_size, context)) {
             logger_error(Log.get(), "'%s' has an interface this compiler cannot read; build the library again with this djinnc", path);
@@ -1434,6 +1485,8 @@ struct Library {
             file.macros_only = macros_only;
             file.contract_mode = contract_mode;
             file.overflow_default = Library.overflow_of(data);
+            file.language = language.version();
+            file.features = language.listed;
             diagnostics_list.push((ptr)Diagnostics.create(name.cstr()));
             PointerList* dependencies = options.dependencies;
             dependencies.push((ptr)name.cstr());
@@ -1529,6 +1582,17 @@ struct Library {
         Library.field(out, "contracts:  ", contracts_text, strlen(contracts_text));
         ptr<i8> overflow_text = OverflowDefault.name(Library.overflow_of(data));
         Library.field(out, "overflow:   ", overflow_text, strlen(overflow_text));
+        mut i32 language = manifest.language;
+        if (language == 0) {
+            language = LanguageVersion.LEGACY;
+        }
+        ptr<i8> language_text = LanguageVersion.text(language);
+        Library.field(out, "language:   ", language_text, strlen(language_text));
+        PointerList* features = manifest.features;
+        for (mut i32 f = 0; f < features.length; f = f + 1) {
+            ptr<i8> feature = (ptr<i8>)features.get(f);
+            Library.field(out, "feature:    ", feature, strlen(feature));
+        }
         mut ptr<i8> needs_std = "no";
         if ((flags & (u32)Library.FLAG_STD) != 0) {
             needs_std = "yes";
