@@ -54,6 +54,10 @@ for app in hydrate islands; do
     build "$app-native" "tests/web/ui/$app" -o "$out/$app/server$exe" "${native_flags[@]}"
     "$out/$app/server$exe" > "$out/$app/index.html" || fail "the $app server must run"
 done
+# a server without flags is a debug build, which writes the page indented; a release build writes it without. -O0: above
+# it, a program that takes the std from source beside a ui.djlib does not link.
+build hydrate-release tests/web/ui/hydrate -o "$out/hydrate/release$exe" "${native_flags[@]}" --release -O0
+"$out/hydrate/release$exe" > "$out/hydrate/release.html" || fail "the release hydrate server must run"
 
 # the static site: "/" and every page its links reach
 (cd "$out/example" && "./server$exe" --out site --public public > ssg.log 2>&1) || { cat "$out/example/ssg.log"; fail "the static site must be written"; }
@@ -69,6 +73,7 @@ grep -q 'modulepreload' "$out/example/site/index.html" || fail "the page loads t
 
 node tests/web/ui/client.mjs "$out/client/app.wasm" || fail "client"
 node tests/web/ui/hydrate.mjs "$out/hydrate/index.html" "$out/hydrate/app.wasm" hydrate || fail "hydrate"
+node tests/web/ui/hydrate.mjs "$out/hydrate/release.html" "$out/hydrate/app.wasm" hydrate || fail "release hydrate"
 node tests/web/ui/hydrate.mjs "$out/islands/index.html" "$out/islands/app.wasm" islands || fail "islands"
 
 node tests/web/ui/example.mjs "$out/example/site" "$out/example/public/app.js" || fail "example"

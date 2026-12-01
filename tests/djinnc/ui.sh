@@ -26,7 +26,8 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) exe=".exe" ;; esac
 grep -q " 0 failed" "$out/ui_tests.log" || { cat "$out/ui_tests.log"; fail "ui tests must pass"; }
 
 # The showcase consumes both libraries as .djlib files, like an application would.
-"$compiler" examples/ui-showcase -o "$out/showcase$exe" "${flags[@]}" > "$out/showcase.log" 2>&1 || { cat "$out/showcase.log"; fail "the showcase must build"; }
+# a release build writes the smallest page, which expected.html holds
+"$compiler" examples/ui-showcase --release -o "$out/showcase$exe" "${flags[@]}" > "$out/showcase.log" 2>&1 || { cat "$out/showcase.log"; fail "the showcase must build"; }
 "$out/showcase$exe" > "$out/showcase.html" || fail "the showcase must run"
 diff <(tr -d '\r' < examples/ui-showcase/expected.html) <(tr -d '\r' < "$out/showcase.html") || fail "the showcase HTML changed"
 "$compiler" test examples/ui-showcase -o "$out/showcase_tests$exe" "${flags[@]}" > "$out/showcase_tests.log" 2>&1 || { cat "$out/showcase_tests.log"; fail "the showcase tests must pass"; }

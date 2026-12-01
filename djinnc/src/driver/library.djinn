@@ -63,6 +63,8 @@ struct Library {
     const i32 FLAG_STD = 1;
     // section checksums and the interface hash use the vectorizable text hash instead of FNV-1a (older libraries use FNV-1a)
     const i32 FLAG_TEXT_HASH = 2;
+    // arithmetic without a suffix wraps in this library's code; libraries without the flag check it
+    const i32 FLAG_OVERFLOW_WRAP = 4;
 
     public static bool active() {
         return library_loaded != 0;
@@ -771,7 +773,7 @@ struct Library {
         i32 object_length = 0;
         ptr<i8> object = Files.read_bytes(object_path, &object_length);
         if (object == null) {
-            logger_error(Log.get(), "djinnc: cannot read the object '%s'", object_path);
+            logger_error(Log.get(), "cannot read the object '%s'", object_path);
             return false;
         }
 
@@ -788,7 +790,7 @@ struct Library {
         }
         u32 file_count = (u32)chosen.length;
         if (!Library.pack_interface(iface, chosen)) {
-            logger_error(Log.get(), "djinnc: a token of the library has no stable text; the interface cannot be written");
+            logger_error(Log.get(), "a token of the library has no stable text; the interface cannot be written");
             return false;
         }
 
@@ -831,6 +833,9 @@ struct Library {
         mut u32 flags = (u32)Library.FLAG_TEXT_HASH;
         if (options.use_std) {
             flags = flags | (u32)Library.FLAG_STD;
+        }
+        if (options.overflow == OverflowDefault.WRAP) {
+            flags = flags | (u32)Library.FLAG_OVERFLOW_WRAP;
         }
         ptr<i8> bitcode = library_pending_bitcode;
         i32 bitcode_length = (i32)library_pending_bitcode_size;
@@ -905,7 +910,7 @@ struct Library {
         if (Library.same_content(options.output, out.data, out.length)) {
             // nothing changed (interface, object, bitcode and manifest are byte for byte the same): keep the
             // existing file so its timestamp stays and build systems do not rebuild every consumer
-            logger_info(Log.get(), "djinnc: library '%s' is up to date", options.output);
+            logger_info(Log.get(), "library '%s' is up to date", options.output);
             return true;
         }
         return Files.write_bytes(options.output, out.data, out.length);
@@ -1036,11 +1041,18 @@ struct Library {
         }
     }
 
+    static unsafe i32 overflow_of(ptr<i8> data) {
+        if ((Library.get_u32(data, 16) & (u32)Library.FLAG_OVERFLOW_WRAP) != 0) {
+            return OverflowDefault.WRAP;
+        }
+        return OverflowDefault.CHECKED;
+    }
+
     // Each library keeps the contracts mode it was built with; a weaker one than the project's is reported so that a
     // project that checks its contracts knows which of its libraries only observe or ignore theirs.
     static unsafe void check_contract_mode(Options* options, ptr<i8> path, i32 library) {
         if (library > options.contract_mode) {
-            logger_info(Log.get(), "djinnc: library '%s' was built with contracts %s and this project uses %s: its own require/ensure/invariant clauses keep %s", path, ContractMode.name(library), ContractMode.name(options.contract_mode), ContractMode.name(library));
+            logger_info(Log.get(), "library '%s' was built with contracts %s and this project uses %s: its own require/ensure/invariant clauses keep %s", path, ContractMode.name(library), ContractMode.name(options.contract_mode), ContractMode.name(library));
         }
     }
 
@@ -1058,9 +1070,9 @@ struct Library {
             return;
         }
         if (Strings.same(library, "none")) {
-            logger_warn(Log.get(), "djinnc: library '%s' was built with ieee754 none and this project uses %s: a NaN or an infinity passed to it is undefined behavior there, and its results may not be IEEE 754 values", path, mine);
+            logger_warn(Log.get(), "library '%s' was built with ieee754 none and this project uses %s: a NaN or an infinity passed to it is undefined behavior there, and its results may not be IEEE 754 values", path, mine);
         } else if (!Strings.same(mine, "none")) {
-            logger_info(Log.get(), "djinnc: library '%s' was built with ieee754 %s and this project uses %s: results of + - * / agree; only which operations exist (fma, minimum) differs", path, library, mine);
+            logger_info(Log.get(), "library '%s' was built with ieee754 %s and this project uses %s: results of + - * / agree; only which operations exist (fma, minimum) differs", path, library, mine);
         }
     }
 
@@ -1073,13 +1085,13 @@ struct Library {
         ByteBuffer* supported = ByteBuffer.create();
         Target.append_platforms(supported, mask);
         if ((mask & Target.platform_bit()) == 0) {
-            logger_error(Log.get(), "djinnc: library '%s' supports %s; building for %s", path, supported.cstr(), Target.platform_name());
+            logger_error(Log.get(), "library '%s' supports %s; building for %s", path, supported.cstr(), Target.platform_name());
             return false;
         }
         if (options.target_mask != 0 && (options.target_mask & mask) != options.target_mask) {
             ByteBuffer* wanted = ByteBuffer.create();
             Target.append_platforms(wanted, options.target_mask);
-            logger_error(Log.get(), "djinnc: the project supports %s, but library '%s' supports only %s", wanted.cstr(), path, supported.cstr());
+            logger_error(Log.get(), "the project supports %s, but library '%s' supports only %s", wanted.cstr(), path, supported.cstr());
             return false;
         }
         return true;
@@ -1102,7 +1114,7 @@ struct Library {
         // never store what does not decode back to the same bytes: a compressor bug must not damage a library
         ptr<i8> again = (ptr<i8>)Memory.zalloc((u64)length + 1);
         if (!Lz4.decompress(packed.data + 4, packed.length - 4, again, length) || memcmp(again, data, (u64)length) != 0) {
-            logger_warn(Log.get(), "djinnc: compressing a library section failed its round trip check; storing it raw");
+            logger_warn(Log.get(), "compressing a library section failed its round trip check; storing it raw");
             return raw;
         }
         return packed;
@@ -1137,7 +1149,7 @@ struct Library {
             u64 start = Library.get_u64(data, entry + 8);
             u64 span = Library.get_u64(data, entry + 16);
             if (start + span > (u64)length[0]) {
-                logger_error(Log.get(), "djinnc: '%s' is corrupted", path);
+                logger_error(Log.get(), "'%s' is corrupted", path);
                 return null;
             }
             mut ptr<i8> section = data + (i32)start;
@@ -1145,17 +1157,17 @@ struct Library {
             mut u32 plain_kind = kind;
             if (kind == (u32)Library.SECTION_INTERFACE_LZ4 || kind == (u32)Library.SECTION_BITCODE_LZ4) {
                 if (size < 4 || Library.section_checksum(data, section, size) != Library.get_u64(data, entry + 24)) {
-                    logger_error(Log.get(), "djinnc: '%s' is corrupted", path);
+                    logger_error(Log.get(), "'%s' is corrupted", path);
                     return null;
                 }
                 i32 raw_size = (i32)Library.get_u32(section, 0);
                 if (raw_size <= 0 || raw_size > 1073741824) {
-                    logger_error(Log.get(), "djinnc: '%s' is corrupted", path);
+                    logger_error(Log.get(), "'%s' is corrupted", path);
                     return null;
                 }
                 ptr<i8> raw = (ptr<i8>)Memory.zalloc((u64)raw_size + 1);
                 if (!Lz4.decompress(section + 4, size - 4, raw, raw_size)) {
-                    logger_error(Log.get(), "djinnc: '%s' is corrupted (a compressed section does not decode)", path);
+                    logger_error(Log.get(), "'%s' is corrupted (a compressed section does not decode)", path);
                     return null;
                 }
                 section = raw;
@@ -1353,7 +1365,7 @@ struct Library {
         mut i32 cursor = count_at + 4;
         for (mut i32 k = 0; k < count; k = k + 1) {
             if (cursor + 4 > manifest_offset + manifest_size) {
-                logger_error(Log.get(), "djinnc: '%s' is corrupted", path);
+                logger_error(Log.get(), "'%s' is corrupted", path);
                 return false;
             }
             i32 size = (i32)Library.get_u32(data, cursor);
@@ -1371,7 +1383,7 @@ struct Library {
             if (dependency[0] == 45 && dependency[1] == 108 && Linker.is_windows()) {
                 ptr<i8> name = dependency + 2;
                 if (!Library.find_import_library(options, path, name) && !Library.known_system_library(name)) {
-                    logger_warn(Log.get(), "djinnc: '%s' needs the library '%s', which was not found next to it, in the -L directories or in LIB", path, name);
+                    logger_warn(Log.get(), "'%s' needs the library '%s', which was not found next to it, in the -L directories or in LIB", path, name);
                 }
             } else if (dependency[0] != 45) {
                 mut bool has_directory = false;
@@ -1381,7 +1393,7 @@ struct Library {
                     }
                 }
                 if (has_directory && !Library.file_exists(dependency)) {
-                    logger_error(Log.get(), "djinnc: '%s' needs '%s', which does not exist", path, dependency);
+                    logger_error(Log.get(), "'%s' needs '%s', which does not exist", path, dependency);
                     return false;
                 }
             }
@@ -1413,28 +1425,28 @@ struct Library {
         i32 length = 0;
         mut ptr<i8> data = Files.read_bytes(path, &length);
         if (data == null) {
-            logger_error(Log.get(), "djinnc: library '%s' not found (looked in the library directory and in the installed optional packages; see --lib-dir)", path);
+            logger_error(Log.get(), "library '%s' not found (looked in the library directory and in the installed optional packages; see --lib-dir)", path);
             return -1;
         }
         if (length < Library.HEADER_SIZE || memcmp(data, "DJINNLIB", 8) != 0) {
-            logger_error(Log.get(), "djinnc: '%s' is not a djinn library", path);
+            logger_error(Log.get(), "'%s' is not a djinn library", path);
             return -1;
         }
         if ((i32)Library.get_u32(data, 8) != Library.VERSION) {
-            logger_error(Log.get(), "djinnc: '%s' has an unsupported library version", path);
+            logger_error(Log.get(), "'%s' has an unsupported library version", path);
             return -1;
         }
         // Version policy: a library is read only by a compiler of the same major.minor version (the patch does not
         // change the interface or the object conventions). Libraries of other versions must be built again.
         u32 written_by = Library.get_u32(data, 28);
         if ((written_by >> 8) != (Library.COMPILER_VERSION >> 8)) {
-            logger_error(Log.get(), "djinnc: '%s' was written by djinnc %d.%d.%d, this is djinnc %d.%d.%d; build the library again with this compiler", path,
+            logger_error(Log.get(), "'%s' was written by djinnc %d.%d.%d, this is djinnc %d.%d.%d; build the library again with this compiler", path,
                 (i32)(written_by >> 16), (i32)((written_by >> 8) & 255), (i32)(written_by & 255),
                 (i32)(Library.COMPILER_VERSION >> 16), (i32)((Library.COMPILER_VERSION >> 8) & 255), (i32)(Library.COMPILER_VERSION & 255));
             return -1;
         }
         if (!Library.head_intact(data, length)) {
-            logger_error(Log.get(), "djinnc: '%s' is corrupted (its header or section table does not match the recorded hash)", path);
+            logger_error(Log.get(), "'%s' is corrupted (its header or section table does not match the recorded hash)", path);
             return -1;
         }
         data = Library.expand(data, &length, path);
@@ -1451,17 +1463,17 @@ struct Library {
             && Library.section(data, length, Library.SECTION_INTERFACE, &interface_offset, &interface_size)
             && Library.section(data, length, Library.SECTION_OBJECT, &object_offset, &object_size);
         if (!intact) {
-            logger_error(Log.get(), "djinnc: '%s' is corrupted", path);
+            logger_error(Log.get(), "'%s' is corrupted", path);
             return -1;
         }
         // the header names the interface it was built with (0 in libraries written before the field existed)
         u64 interface_hash = Library.get_u64(data, Library.INTERFACE_HASH_OFFSET);
         if (interface_hash != 0 && interface_hash != Library.section_checksum(data, data + interface_offset, interface_size)) {
-            logger_error(Log.get(), "djinnc: '%s' is stale: its interface does not match the one recorded in the header; build the library again", path);
+            logger_error(Log.get(), "'%s' is stale: its interface does not match the one recorded in the header; build the library again", path);
             return -1;
         }
         if ((Library.get_u32(data, 16) & (u32)Library.FLAG_STD) != 0 && !options.use_std && !Target.is_js()) {
-            logger_error(Log.get(), "djinnc: '%s' was built with --std; compile with --std too", path);
+            logger_error(Log.get(), "'%s' was built with --std; compile with --std too", path);
             return -1;
         }
 
@@ -1481,7 +1493,7 @@ struct Library {
         Library.check_contract_mode(options, path, library_contracts);
         Library.read_effects(data, manifest_offset, manifest_size);
         if (!for_target && !macros_only) {
-            logger_error(Log.get(), "djinnc: '%s' targets a different triple than '%s'", path, Target.triple());
+            logger_error(Log.get(), "'%s' targets a different triple than '%s'", path, Target.triple());
             return -1;
         }
         if (macros_only) {
@@ -1517,7 +1529,7 @@ struct Library {
         object_path.append_int(objects.length);
         object_path.append(".obj");
         if (!Files.write_bytes(object_path.cstr(), data + object_offset, object_size)) {
-            logger_error(Log.get(), "djinnc: cannot write '%s'", object_path.cstr());
+            logger_error(Log.get(), "cannot write '%s'", object_path.cstr());
             return -1;
         }
         objects.push((ptr)object_path.cstr());
@@ -1535,7 +1547,7 @@ struct Library {
     static unsafe i32 read_packed_files(ptr<i8> path, ptr<i8> data, i32 interface_offset, i32 interface_size, Options* options, PointerList* diagnostics_list, bool macros_only, i32 contract_mode) {
         LibraryInterface* context = (LibraryInterface*)Memory.zalloc(sizeof(LibraryInterface));
         if (!Library.read_interface(data, interface_offset, interface_size, context)) {
-            logger_error(Log.get(), "djinnc: '%s' has an interface this compiler cannot read; build the library again with this djinnc", path);
+            logger_error(Log.get(), "'%s' has an interface this compiler cannot read; build the library again with this djinnc", path);
             return -1;
         }
         PointerList* packed_files = context.files;
@@ -1553,6 +1565,7 @@ struct Library {
             file.packed_context = (ptr)context;
             file.macros_only = macros_only;
             file.contract_mode = contract_mode;
+            file.overflow_default = Library.overflow_of(data);
             diagnostics_list.push((ptr)Diagnostics.create(name.cstr()));
             PointerList* dependencies = options.dependencies;
             dependencies.push((ptr)name.cstr());
@@ -1648,6 +1661,8 @@ struct Library {
         }
         ptr<i8> contracts_text = ContractMode.name(Library.contract_mode_of(data, manifest_offset, manifest_size));
         Library.field(out, "contracts:  ", contracts_text, strlen(contracts_text));
+        ptr<i8> overflow_text = OverflowDefault.name(Library.overflow_of(data));
+        Library.field(out, "overflow:   ", overflow_text, strlen(overflow_text));
         mut ptr<i8> needs_std = "no";
         if ((flags & (u32)Library.FLAG_STD) != 0) {
             needs_std = "yes";
@@ -1767,7 +1782,7 @@ struct Library {
         i32 length = 0;
         ptr<i8> stored = Files.read_bytes(path, &length);
         if (stored == null || length < Library.HEADER_SIZE || memcmp(stored, "DJINNLIB", 8) != 0) {
-            logger_error(Log.get(), "djinnc: '%s' is not a djinn library", path);
+            logger_error(Log.get(), "'%s' is not a djinn library", path);
             return 1;
         }
         i32 stored_length = length;

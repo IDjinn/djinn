@@ -6,6 +6,7 @@ struct ProjectList {
     const i32 SOURCES = 2;
     const i32 IGNORED = 3;
     const i32 TARGETS = 4;
+    const i32 TEST_EXCLUDES = 5;
 }
 
 struct Project {
@@ -196,10 +197,13 @@ i32 main() {
         manifest_path.append("/djinn.proj");
         ptr<i8> manifest = Files.read_all(manifest_path.cstr());
         if (manifest == null) {
-            logger_error(Log.get(), "djinnc: cannot read '%s'", manifest_path.cstr());
+            logger_error(Log.get(), "cannot read '%s'", manifest_path.cstr());
             return false;
         }
         Project.read_manifest(options, manifest, directory);
+        if (options.include_tests) {
+            Project.drop_test_excludes(options);
+        }
 
         ByteBuffer* source_root = ByteBuffer.create();
         source_root.append(directory);
@@ -210,7 +214,7 @@ i32 main() {
             listing = __djinn_list_files(directory, ".djinn");
         }
         if (listing == null) {
-            logger_error(Log.get(), "djinnc: cannot list '%s'", directory);
+            logger_error(Log.get(), "cannot list '%s'", directory);
             return false;
         }
         Project.add_listed_files(options, listing);
@@ -219,6 +223,21 @@ i32 main() {
             inputs.push((ptr)Project.generated_entry());
         }
         return options.inputs.length > 0;
+    }
+
+    // 'test-excludes:' names files of 'sources:' that a test build gets from its test-libs; compiling them as well
+    // would declare everything in them twice.
+    static unsafe void drop_test_excludes(Options* options) {
+        PointerList* inputs = options.inputs;
+        PointerList* excluded = options.test_excludes;
+        PointerList* kept = PointerList.create();
+        for (mut i32 i = 0; i < inputs.length; i = i + 1) {
+            ptr<i8> path = (ptr<i8>)inputs.get(i);
+            if (!excluded.contains_string(path)) {
+                kept.push((ptr)path);
+            }
+        }
+        options.inputs = kept;
     }
 
     static unsafe void add_listed_files(Options* options, ptr<i8> listing) {
@@ -276,6 +295,8 @@ i32 main() {
                     options.static_cache_set = true;
                 } else if (Strings.starts_with(manifest, first, i, "sources:")) {
                     open_list = Project.read_items(options, manifest, first + 8, i, ProjectList.SOURCES, directory);
+                } else if (Strings.starts_with(manifest, first, i, "test-excludes:")) {
+                    open_list = Project.read_items(options, manifest, first + 14, i, ProjectList.TEST_EXCLUDES, directory);
                 } else if (Strings.starts_with(manifest, first, i, "windowed:")) {
                     options.windowed = Strings.same(Project.read_value(manifest, first + 9, i), "true");
                 } else if (Strings.starts_with(manifest, first, i, "library-mode:")) {
@@ -284,10 +305,19 @@ i32 main() {
                     ptr<i8> contracts_text = Project.read_value(manifest, first + 10, i);
                     i32 contracts_mode = ContractMode.parse(contracts_text);
                     if (contracts_mode == ContractMode.UNKNOWN) {
-                        logger_error(Log.get(), "djinnc: unknown contracts mode '%s' in djinn.proj (expected check, observe or ignore)", contracts_text);
+                        logger_error(Log.get(), "unknown contracts mode '%s' in djinn.proj (expected check, observe or ignore)", contracts_text);
                         options.ok = false;
                     } else if (!options.contract_mode_set) {
                         options.contract_mode = contracts_mode;
+                    }
+                } else if (Strings.starts_with(manifest, first, i, "overflow:")) {
+                    ptr<i8> overflow_text = Project.read_value(manifest, first + 9, i);
+                    i32 overflow = OverflowDefault.parse(overflow_text);
+                    if (overflow == OverflowDefault.PROJECT) {
+                        logger_error(Log.get(), "unknown overflow setting '%s' in djinn.proj (expected wrap or checked)", overflow_text);
+                        options.ok = false;
+                    } else if (!options.overflow_set) {
+                        options.overflow = overflow;
                     }
                 } else if (Strings.starts_with(manifest, first, i, "reflection-mode:")) {
                     if (Strings.same(Project.read_value(manifest, first + 16, i), "all")) {
@@ -305,8 +335,11 @@ i32 main() {
                     }
                 } else if (Strings.starts_with(manifest, first, i, "optimization:")) {
                     ptr<i8> level_text = Project.read_value(manifest, first + 13, i);
-                    if (!options.opt_level_set && !Project.apply_opt_level(options, level_text)) {
-                        options.ok = false;
+                    if (!options.opt_level_set) {
+                        options.project_opt_level = Project.apply_opt_level(options, level_text);
+                        if (!options.project_opt_level) {
+                            options.ok = false;
+                        }
                     }
                 } else if (Strings.starts_with(manifest, first, i, "cpu:")) {
                     if (!options.cpu_set) {
@@ -315,6 +348,10 @@ i32 main() {
                 } else if (Strings.starts_with(manifest, first, i, "features:")) {
                     if (!options.features_set) {
                         options.features = Project.read_value(manifest, first + 9, i);
+                    }
+                } else if (Strings.starts_with(manifest, first, i, "warn-overflow:")) {
+                    if (!options.warn_overflow_set) {
+                        options.warn_overflow = Strings.same(Project.read_value(manifest, first + 14, i), "true");
                     }
                 } else if (Strings.starts_with(manifest, first, i, "range-opt:")) {
                     if (!options.range_opt_set) {
@@ -325,7 +362,7 @@ i32 main() {
                         ptr<i8> harden_text = Project.read_value(manifest, first + 7, i);
                         options.harden = Linker.parse_harden(harden_text);
                         if (options.harden == 0) {
-                            logger_error(Log.get(), "djinnc: unknown harden value '%s' in djinn.proj (expected off, basic, standard, strict or on)", harden_text);
+                            logger_error(Log.get(), "unknown harden value '%s' in djinn.proj (expected off, basic, standard, strict or on)", harden_text);
                             options.ok = false;
                         }
                     }
@@ -463,7 +500,7 @@ i32 main() {
         if (list == ProjectList.TARGETS) {
             i32 mask = Target.platform_mask(item, strlen(item));
             if (mask == 0) {
-                logger_error(Log.get(), "djinnc: unknown platform '%s' in targets (windows, linux, macos, android, ios, web, desktop, mobile, native)", item);
+                logger_error(Log.get(), "unknown platform '%s' in targets (windows, linux, macos, android, ios, web, desktop, mobile, native)", item);
                 options.ok = false;
                 return;
             }
@@ -483,8 +520,11 @@ i32 main() {
         path.append(directory);
         path.append("/");
         path.append(item);
-        PointerList* inputs = options.inputs;
-        inputs.push((ptr)path.cstr());
+        mut PointerList* files = options.inputs;
+        if (list == ProjectList.TEST_EXCLUDES) {
+            files = options.test_excludes;
+        }
+        files.push((ptr)path.cstr());
     }
 
     // 'optimization: "O2"' in the compiler: section: the same levels as -O0 ... -Oz (a leading '-' is accepted).
@@ -499,7 +539,7 @@ i32 main() {
             options.optimize = !Strings.same(level, "O0");
             return true;
         }
-        logger_error(Log.get(), "djinnc: unknown optimization level '%s' in djinn.proj (expected O0, O1, O2, O3, Os or Oz)", text);
+        logger_error(Log.get(), "unknown optimization level '%s' in djinn.proj (expected O0, O1, O2, O3, Os or Oz)", text);
         return false;
     }
 

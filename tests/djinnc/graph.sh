@@ -18,6 +18,8 @@ fail() { echo "FAIL graph: $1"; exit 1; }
 
 bash "$root/tools/build_std.sh" "$compiler" "$out/libs/std.djlib" --runtime-dir "$runtime" --runtime-lib "$runtime_lib" ${DJINN_USE_LLD:+--lld}
 "$compiler" libs/testing -o "$out/libs/testing.djlib" "${flags[@]}"
+# the lines djinnc reports its progress with when its output is not a terminal
+progress_lines='^(compiling|lexed|parsed|generated|wrote|linking|done) '
 
 # Invalid graphs are rejected before any test runs.
 check_invalid() {
@@ -140,7 +142,7 @@ mkdir -p "$out/compilations"
 compiler_path="$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")"
 lld_flag=""
 [ -n "${DJINN_USE_LLD:-}" ] && lld_flag="1"
-COMPILATION_DIR="$out/compilations" COMPILATION_COMPILER="$compiler_path" COMPILATION_RUNTIME_LIB="$runtime_lib" COMPILATION_RUNTIME_DIR="$runtime" COMPILATION_LLD="$lld_flag"     "$compiler" test tests/compilation -o "$out/compilation_tests$exe" "${flags[@]}" > "$out/compilation.log" 2>&1 || { grep -v "^djinnc:" "$out/compilation.log" | head -30; fail "compilation: every check must pass"; }
+COMPILATION_DIR="$out/compilations" COMPILATION_COMPILER="$compiler_path" COMPILATION_RUNTIME_LIB="$runtime_lib" COMPILATION_RUNTIME_DIR="$runtime" COMPILATION_LLD="$lld_flag"     "$compiler" test tests/compilation -o "$out/compilation_tests$exe" "${flags[@]}" > "$out/compilation.log" 2>&1 || { grep -v -E "$progress_lines" "$out/compilation.log" | head -30; fail "compilation: every check must pass"; }
 summary "$out/compilation.log" | grep -Eq "^6 passed, 0 failed, 6 total" || { cat "$out/compilation.log"; fail "compilation: 6 nodes expected"; }
 [ "$(grep -c "^PASS Hello.seven" "$out/compilation.log")" = 1 ] || fail "compilation: the source must be compiled once for its three checks"
 grep -q "^PASS Hello.exits_with_seven" "$out/compilation.log" || fail "compilation: the run check must pass"
@@ -148,7 +150,7 @@ grep -q "^PASS Hello.exits_with_seven" "$out/compilation.log" || fail "compilati
 # Phase 5: [Skip], [Resource], [Teardown], --junit and --seed.
 export FEATURES_TEARDOWN="$out/features_teardown.log" FEATURES_LOCK="$out/features.lock"
 rm -f "$FEATURES_TEARDOWN" "$FEATURES_LOCK"
-"$compiler" test tests/features -o "$out/features_tests$exe" "${flags[@]}" -- --junit "$out/features.xml" > "$out/features.log" 2>&1 || { grep -v "^djinnc:" "$out/features.log" | head -30; fail "features: the run must pass"; }
+"$compiler" test tests/features -o "$out/features_tests$exe" "${flags[@]}" -- --junit "$out/features.xml" > "$out/features.log" 2>&1 || { grep -v -E "$progress_lines" "$out/features.log" | head -30; fail "features: the run must pass"; }
 expect_line "$out/features.log" "^11 passed, 0 failed, 3 skipped, 14 total" "features: the summary must count 3 skipped"
 expect_line "$out/features.log" "^SKIP Skipping.later: not written yet" "features: [Skip] must carry its reason"
 expect_line "$out/features.log" "^SKIP Skipping.needs_base: skipped with Skipping.base_value" "features: a dependent of a skipped test must be skipped"
@@ -166,7 +168,7 @@ order() { grep -E "^(PASS|SKIP) " "$1" | sed -E 's/^(PASS|SKIP) ([^ :]*).*//'; 
 expect_line "$out/features_seed_a.log" "^seed: 5" "seed: the seed must be printed"
 
 # Phase 6: [Bench] runs alone, in series, after preparing its inputs through the graph.
-"$compiler" test tests/bench -o "$out/bench_tests$exe" "${flags[@]}" > "$out/bench_tests.log" 2>&1 || { grep -v "^djinnc:" "$out/bench_tests.log" | head -20; fail "bench: the normal run must pass"; }
+"$compiler" test tests/bench -o "$out/bench_tests$exe" "${flags[@]}" > "$out/bench_tests.log" 2>&1 || { grep -v -E "$progress_lines" "$out/bench_tests.log" | head -20; fail "bench: the normal run must pass"; }
 expect_line "$out/bench_tests.log" "^2 passed, 0 failed, 2 total" "bench: a normal run must skip the benchmarks"
 grep -q "^BENCH " "$out/bench_tests.log" && fail "bench: a normal run must not measure"
 bench_exe="$out/bench_tests$exe"

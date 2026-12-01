@@ -83,7 +83,9 @@ Every option can be set in a launch configuration (F5 / Run and Debug), so nothi
 
 The snippets "Djinn: Profile CPU", "Profile allocations", "Compare optimization levels" and "Profile on a Linux host" create these configurations.
 
-## Debug builds
+## Debug and release builds
+
+Build and Run make release builds (`--release`, `djinn.build.optimization`, default `O2`) without stack frames; turn on `djinn.build.debugInfo` to give them debug information too. A debug session builds the debug variant (`--debug`: debug information and the stack frames behind panic reports). Profiling builds a release build with debug information, so no stack frame code is in what it measures.
 
 Debug builds use `-O0` (`djinn.debug.optimization`) and, when available, a `std.djlib` built with debug info in a `debug/` folder next to the normal one, so locals and struct members are visible and breakpoints work in the standard library too.
 

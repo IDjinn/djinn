@@ -55,22 +55,24 @@ native_libs="$out/native_libs"
 mkdir -p "$native_libs"
 cp "$libs/ui_macros.djlib" "$native_libs/"
 "$compiler" libs/ui -o "$native_libs/ui.djlib" --lib-dir "$native_libs" "${flags[@]}" > "$out/ui_native.log" 2>&1     || { cat "$out/ui_native.log"; fail "libs/ui must build natively"; }
+# The servers are release builds, which write the smallest page. -O0: above it, a program that takes the std from
+# source beside a ui.djlib does not link.
 # [Client] island props: the native build writes them in data-props, the web build builds the islands from them
-"$compiler" tests/web/js/island_props -o "$out/props_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/props_server.log" 2>&1     || { cat "$out/props_server.log"; fail "the island props server must build"; }
+"$compiler" tests/web/js/island_props --release -O0 -o "$out/props_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/props_server.log" 2>&1     || { cat "$out/props_server.log"; fail "the island props server must build"; }
 "$compiler" tests/web/js/island_props --target web -o "$out/props" --lib-dir "$libs" "${flags[@]}" > "$out/props.log" 2>&1     || { cat "$out/props.log"; fail "the island props app must build for the web"; }
 "$out/props_server$exe" > "$out/props.html" || fail "the island props server must run"
 node tests/web/js/props.mjs "$out/props.js" "$out/props.html" || fail "island props"
 # a page the server rendered is adopted by the web build: no element created, [Server] code not shipped
-"$compiler" tests/web/js/island_page -o "$out/page_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/page_server.log" 2>&1     || { cat "$out/page_server.log"; fail "the island page server must build"; }
+"$compiler" tests/web/js/island_page --release -O0 -o "$out/page_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/page_server.log" 2>&1     || { cat "$out/page_server.log"; fail "the island page server must build"; }
 "$compiler" tests/web/js/island_page --target web -o "$out/page" --lib-dir "$libs" "${flags[@]}" > "$out/page.log" 2>&1     || { cat "$out/page.log"; fail "the island page must build for the web"; }
 "$out/page_server$exe" > "$out/page.html" || fail "the island page server must run"
 node tests/web/js/adopt.mjs "$out/page.js" "$out/page.html" || fail "page adoption"
-# a debug build (-g) writes the page indented, and the web build adopts it just the same
-"$compiler" tests/web/js/island_page -g -o "$out/page_debug_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/page_debug_server.log" 2>&1     || { cat "$out/page_debug_server.log"; fail "the island page server must build with -g"; }
+# a debug build (the default) writes the page indented, and the web build adopts it just the same
+"$compiler" tests/web/js/island_page --debug -o "$out/page_debug_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/page_debug_server.log" 2>&1     || { cat "$out/page_debug_server.log"; fail "the island page server must build with --debug"; }
 "$out/page_debug_server$exe" > "$out/page_debug.html" || fail "the debug island page server must run"
 node tests/web/js/adopt.mjs "$out/page.js" "$out/page_debug.html" debug || fail "debug page adoption"
 # when each island is taken over: load, visible (the default), idle, interaction
-"$compiler" tests/web/js/island_load -o "$out/load_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/load_server.log" 2>&1     || { cat "$out/load_server.log"; fail "the island load page server must build"; }
+"$compiler" tests/web/js/island_load --release -O0 -o "$out/load_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/load_server.log" 2>&1     || { cat "$out/load_server.log"; fail "the island load page server must build"; }
 "$compiler" tests/web/js/island_load --target web -o "$out/load" --lib-dir "$libs" "${flags[@]}" > "$out/load.log" 2>&1     || { cat "$out/load.log"; fail "the island load page must build for the web"; }
 "$out/load_server$exe" > "$out/load.html" || fail "the island load page server must run"
 node tests/web/js/load.mjs "$out/load.js" "$out/load.html" || fail "island load strategies"
@@ -82,7 +84,7 @@ grep -q '<script type="module">' "$out/page_tags.html" && grep -q '^import "/dji
 ! grep -q 'data-wasm\|app\.js\|src="/page\.js"' "$out/page_tags.html" || fail "and neither the WebAssembly host nor a second request for the program is asked for"
 "$out/load_server$exe" --program load.js --public "$out" > "$out/load_tags.html" || fail "the page with a larger program must render"
 grep -q '<script type="module" src="/load\.js"></script>' "$out/load_tags.html" || fail "a larger program is a <script src>"
-"$compiler" tests/web/js/island_none -o "$out/none_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/none.log" 2>&1     || { cat "$out/none.log"; fail "the page without islands must build"; }
+"$compiler" tests/web/js/island_none --release -O0 -o "$out/none_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/none.log" 2>&1     || { cat "$out/none.log"; fail "the page without islands must build"; }
 "$out/none_server$exe" --program page.js --public "$out" > "$out/none.html" || fail "the page without islands must render"
 ! grep -q '<script\|modulepreload' "$out/none.html" || fail "a page without islands loads no script"
 # the runtime is kept for a year (--cache changes it, 0 turns it off) in a release build and never in a debug one

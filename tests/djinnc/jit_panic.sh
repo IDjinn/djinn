@@ -7,7 +7,8 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$root/build/unit/jit_panic"
 mkdir -p "$out"
 cd "$root"
-flags=(--runtime-dir "$runtime" --runtime-lib "$runtime_lib")
+# the panic comes from a narrowing cast, which is checked only under --overflow=checked
+flags=(--runtime-dir "$runtime" --runtime-lib "$runtime_lib" --overflow=checked)
 if [ -n "${DJINN_USE_LLD:-}" ]; then
     flags+=(--lld)
 fi

@@ -23,5 +23,9 @@ struct ThemeCss {
 }
 '
 } > "$here/theme_css.djinn"
+# an optimized build, from a compiler that knows the build variants
+if "$djinnc" --help 2>/dev/null | grep -q -- '--release'; then
+    extra+=(--release)
+fi
 "$djinnc" "$here" -o "$out" --runtime-dir "$runtime" --runtime-lib "$runtime_lib" "${extra[@]}"
 echo "built $out"

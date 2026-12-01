@@ -21,7 +21,8 @@ Rebuilding a library whose manifest, interface, object and bitcode are byte for 
 
 A `djinn.proj` builds a library with `library-mode: true`. `libs:` lists what the project uses: `std`, or a name that resolves
 to `<lib dir>/<name>.djlib`, where the directory comes from `--lib-dir` (default `build/libs`). `sources:` adds files outside
-`src/`, relative to the project. `reflection-mode: all` is the same as `--reflect-all`.
+`src/`, relative to the project; `test-excludes:` names those a test build (`djinnc test`, `--tests`) leaves out
+because its `test-libs:` already contain them. `reflection-mode: all` is the same as `--reflect-all`.
 
 ```
 compiler:

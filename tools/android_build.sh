@@ -73,13 +73,15 @@ fi
 cd "$root"
 flags=(--lib-dir "$libs" --std-dir "$root/std" --runtime-dir "$root/runtime" --runtime-lib "$host_runtime")
 if [ "$prebuilt" = 0 ]; then
+    # the libraries are build products: no debug information or stack frames
+    lib_variant=(--release -O0)
     for lib in ui_macros spirv; do
-        "$djinnc" "libs/$lib" -o "$libs/$lib.djlib" "${flags[@]}" > "$out/host-$lib.log" 2>&1 || { cat "$out/host-$lib.log"; exit 1; }
+        "$djinnc" "libs/$lib" -o "$libs/$lib.djlib" "${flags[@]}" "${lib_variant[@]}" > "$out/host-$lib.log" 2>&1 || { cat "$out/host-$lib.log"; exit 1; }
     done
     # spirv is built for the target after vulkan: while vulkan expands spirv!, the host build of it must be the one found
     rm -f "$libs/$triple/spirv.djlib"
     for lib in ui vulkan spirv android; do
-        "$djinnc" "libs/$lib" -o "$libs/$triple/$lib.djlib" "${flags[@]}" --target "$triple" > "$out/$lib.log" 2>&1 || { cat "$out/$lib.log"; exit 1; }
+        "$djinnc" "libs/$lib" -o "$libs/$triple/$lib.djlib" "${flags[@]}" "${lib_variant[@]}" --target "$triple" > "$out/$lib.log" 2>&1 || { cat "$out/$lib.log"; exit 1; }
     done
 fi
 if [ "$libs_only" = 1 ]; then
@@ -88,9 +90,12 @@ if [ "$libs_only" = 1 ]; then
 fi
 name="$(basename "$app")"
 so="$out/lib$name.so"
-debug_flags=()
-[ "$debug" = 1 ] && debug_flags=(-g -O0)
-"$djinnc" "$app" -o "$so" "${flags[@]}" --target "$triple" ${debug_flags[@]+"${debug_flags[@]}"} > "$out/app.log" 2>&1 || { cat "$out/app.log"; exit 1; }
+# A release app stays at -O0 unless its djinn.proj sets a level: above it, a program that takes the std from source
+# beside the libraries built here does not link.
+variant=(--release)
+grep -q -E '^[[:space:]]*optimization:' "$app/djinn.proj" 2>/dev/null || variant+=(-O0)
+[ "$debug" = 1 ] && variant=(--debug -O0)
+"$djinnc" "$app" -o "$so" "${flags[@]}" --target "$triple" "${variant[@]}" > "$out/app.log" 2>&1 || { cat "$out/app.log"; exit 1; }
 echo "$so"
 if [ "$apk" = 1 ]; then
     bash "$root/tools/android_apk.sh" --lib "$so" --abi "$abi" --out "$out/$name-$abi.apk" --package "$package" --label "$label" --min-api "$api" $([ "$debug" = 1 ] && echo --debuggable)

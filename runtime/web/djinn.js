@@ -567,8 +567,16 @@ export class DomHost {
 
     // ── Hydration: a cursor walks the HTML the server sent, in step with the program's tree ──
 
+    // A debug build writes the page indented: a line break with its indentation is not part of the program's tree.
+    skipIndentation(node, text) {
+        let next = node;
+        while (next && next.nodeType === 3 && next.data !== text && next.data.includes("\n") && next.data.trim() === "") next = next.nextSibling;
+        return next;
+    }
+
     claimNext(kind, text) {
         const frame = this.frames[this.frames.length - 1];
+        if (frame) frame.next = this.skipIndentation(frame.next, kind === KIND.TEXT ? text : null);
         // Islands come in document order whether the page around them is adopted (hydrate) or not (server pages).
         if (kind === KIND.ISLAND) {
             if (!this.islands) this.islands = Array.from(this.doc.querySelectorAll("dj-island"));
@@ -634,7 +642,7 @@ export class DomHost {
         const frame = this.frames.pop();
         if (!frame) return;
         if (frame.kind === KIND.FRAGMENT) {
-            let end = frame.next;
+            let end = this.skipIndentation(frame.next, null);
             if (!(end && end.nodeType === 8 && end.data === "]")) {
                 this.mismatches++;
                 end = this.doc.createComment("]");

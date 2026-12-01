@@ -136,7 +136,8 @@ constexpr i32 BUFFER = 64 * 1024;
 
 - **Types**: `i8`..`i64`, `u8`..`u64`, `f32`/`f64`, `nint`, `bool`, `char` (Unicode scalar), `str`
   (view), `string` (owned), `arr<T>`, `slice<T>`, pointers (`T*`, `ptr<T>`), `object`, `auto`; integer overflow modes
-  (`w`rapped / `t`rapped / `c`hecked / `s`aturating) and non-zero types (`i32n`)
+  (`w`rapped / `t`rapped / `c`hecked / `s`aturating; without a suffix the project chooses `wrap`, the default, or
+  `checked`) and non-zero types (`i32n`)
 - **Control flow**: if/else, while, do-while, for (classic, range, each), `switch` statement and expression, break/continue
 - **Ranges**: `for (i32 i in 0..10)`, `..=` inclusive, bracket bounds `[0..10)`
 - **Structs**: brace init, constructors, `new`, methods (block / `=>`), static methods, properties, `impl` blocks,
@@ -194,7 +195,8 @@ Requirements: LLVM 21 with the C API (`LLVM-C.dll` / `libLLVM-C.so` on `PATH`), 
 bash tools/bootstrap.sh --seed <path to djinnc> --runtime-dir runtime     # seed -> stage1 -> stage2 -> stage3, fixpoint, samples
 bash tools/build_runtime.sh --out build/runtime                           # prebuilt runtime library
 
-djinnc hello.djinn -o hello --runtime-dir runtime && ./hello              # compile and link
+djinnc hello.djinn -o hello --runtime-dir runtime && ./hello              # compile and link (debug build)
+djinnc hello.djinn -o hello --runtime-dir runtime --release               # optimized, no debug info or stack frames
 djinnc hello.djinn --run --runtime-lib build/runtime/djinn_runtime.lib    # JIT
 djinnc test libs/testing                                                  # run a project's tests
 ```

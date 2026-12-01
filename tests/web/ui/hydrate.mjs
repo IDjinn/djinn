@@ -36,7 +36,7 @@ if (kind === "islands") {
     input.value = "page";
     document.fire("input", input);
     check(byId("echo").textContent === "hello page!", "the adopted field binds its signal");
-    check(byId("report") && byId("report").textContent === "Report Q4", "the [Server] part keeps the server's HTML");
+    check(byId("report") && byId("report").textContent.trim() === "Report Q4", "the [Server] part keeps the server's HTML");
     check(byId("tasks").childNodes.filter((node) => node.nodeType === 1).length === 2, "the list is adopted");
     console.log("PASS hydrate");
 }
