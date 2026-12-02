@@ -555,28 +555,44 @@ track pages.
 Limits: the sampler is nearest (a picture is decoded near the size it is drawn at, so it is not visibly blocky, but
 `object-fit` scaling is not filtered), no animated WebP or GIF, no CMYK JPEG, no color profiles.
 
-## Media store (Android)
+## Media (photos and videos, every platform)
 
-`libs/android` gives a program the device's photos and videos (`MediaStore`) through `Media`, over a JNI shim
-(`runtime/android/android_media.c`) and `dev.djinn.DjinnMedia`. List the permissions in `djinn.proj`
-(`android: permissions: ["android.permission.READ_MEDIA_IMAGES", ...]`, passed to the manifest by `tools/android_build.sh`).
+`Media` is one interface on every platform: the app calls the same functions and the platform installs its backend
+(`Media.use<T>`, `T : MediaBackend`), as `Video`, `Clipboard` and the fonts do. What a platform cannot do it says in
+`Media.can(...)` (and the call does nothing), so an app asks for a capability instead of asking which platform it runs on.
+
+| | library (`BROWSE`) | `PICK` | `DELETE` | `SHARE` | `PERMISSIONS` | `OBSERVE` | video player |
+|---|---|---|---|---|---|---|---|
+| Android (`libs/android`: MediaStore, `dev.djinn.DjinnMedia`) | yes | document picker | system confirmation | share sheet | yes | yes | `MediaPlayer` |
+| Windows (`libs/win32`: `WinMedia`) | Pictures and Videos folders, or `DJINN_MEDIA_DIRS` | file dialog | recycle bin, system confirmation | no | none needed | no | none yet (the poster is drawn) |
+| Web (`--target web`) | no (a browser cannot list one) | file input (camera roll on a phone) | no | `navigator.share`, when there is one | none needed | no | the `<video>` of the DOM |
+| iOS | not written yet: PhotoKit fits the same interface (`PHAsset`, `PHPicker`) | | | | | | |
 
 ```
-Media.request_permissions(Media.IMAGES | Media.VIDEO);   // the system dialog; the answer bumps Media.version()
+if (Media.can(Media.PERMISSIONS)) { Media.request_permissions(Media.IMAGES | Media.VIDEO); }   // the answer bumps Media.version()
 MediaPage page = Media.query(Media.IMAGES, 0, 60, 0, true);  // kinds, offset, limit, bucket (0: all), newest first
 MediaItem item = { ... };
 while (page.next(&item)) { /* id, uri, mime, size, width, height, taken_ms, duration_ms, bucket, orientation */ }
 page.release();
-<img src={Media.thumbnail(item.uri, 256)}/>               // the system thumbnail, decoded off the app thread
-Media.observe(true);                                      // a ContentObserver: every change bumps Media.version()
-Media.delete(uris, request);                              // MediaStore.createDeleteRequest: the system asks the user once
-Media.share(uris, "image/*");                             // the share sheet
+<img src={Media.thumbnail(item.uri, 256)}/>               // the platform's thumbnail where it has one, else the picture itself
+Media.pick(Media.IMAGES | Media.VIDEO, true, 7);           // the user chooses; Media.picked(7) has the uris (newline separated)
+Media.observe(true);                                      // changes of the media bump Media.version()
+Media.delete(uris, request);  Media.result(request);      // DONE (-1) or CANCELED (0)
+Media.share(uris, "image/*");
 ```
 
-`Media.version()` is a reactive value: an `effect` that reads it re-runs after a permission answer, a delete result or a
-change of the media. `content://` uris also work as the `src` of `<img>`/`Images.acquire` (the loader reads them through the
-media store). `Media.open(uri)` returns a file descriptor the caller closes. `examples/android-media` runs all of it;
-`tests/djinnc/android.sh` builds it and, with an emulator, checks that it lists a picture.
+`Media.version()` is a reactive value: an `effect` that reads it re-runs after a permission answer, a delete or pick result or
+a change of the media. A backend delivers what the system answers later with `Media.deliver(kind, a, b)`. An item's `uri`
+works as the `src` of `<img>` and `<video>` and in `Images.acquire`/`Media.open` on the platform that made it (`content://` on
+Android, a path on Windows, an object URL on the web). Without a backend the library is empty.
+
+On the web (`libs/ui/js`) `Media` has the calls that need no library: `can`, `features`, `has`, `permissions`, `version`, `pick`,
+`picked`, `result`, `thumbnail` and `share`; `query`, `count` and `delete` are not there, so a page that wants them checks
+`Media.can(Media.BROWSE)` natively and uses the picker on the web. On Android, list the permissions in `djinn.proj`
+(`android: permissions: [...]`, passed to the manifest by `tools/android_build.sh`).
+
+`examples/android-media` and `examples/desktop-media` run the same gallery; `tests/web/js/media_app` is the web page.
+`tests/djinnc/android.sh` (with an emulator), `media_desktop.sh` and `web.sh` check them.
 
 ## Video
 
