@@ -52,6 +52,32 @@ the output is deterministic.
 The runtime (the `.c` files in `runtime/`) is compiled together with the program unless you pass a prebuilt library.
 `--runtime-dir` is the directory that holds those two files (normally the repository `runtime/` directory).
 
+## Language version
+
+A change that would break existing code applies only to sources that declare the language version that introduced it.
+Declare it in the `compiler:` section of `djinn.proj`:
+
+```
+compiler:
+  language: "0.8"
+  language-features: ['namespace-externs']   # optional: single features, on an older version too
+```
+
+- `language:` is `major.minor`, optionally with a patch. A source that declares nothing, or an older version, is in
+  **0.7**. A version newer than the compiler is an error.
+- `language-features:` turns features on by name without moving the version. Unknown names are errors.
+- `--lang=0.8` and `--lang-feature=a,b` say the same on the command line and win over the project. Loose files need them,
+  because they have no `djinn.proj`.
+- From 0.8 on, djinnc warns about keys of `djinn.proj` it does not know (what is nested under `android:` is not checked).
+  Older versions skip them in silence.
+- The setting belongs to the sources, not to the build: the core library is in the compiler's version, a std or web
+  bindings compiled from source are in the version of their own `djinn.proj`, and a `.djlib` keeps the one it was built
+  in (`--inspect-lib` shows it). A project can raise its version before its dependencies do.
+
+| Feature | On from | What changes |
+|---|---|---|
+| `namespace-externs` | 0.8 | Reserved for the visibility of `extern` declarations without `public`; it changes nothing yet. |
+
 ## Options
 
 What the optimization levels, `--cpu`, the float settings and the link step do, and what can surprise you, is
@@ -65,6 +91,8 @@ explained in the docs page "Optimization & Build Flags" (`docs/content/docs/adva
 | `--link-arg <arg>` | Extra linker argument; repeatable. |
 | `--debug` / `--release` | Build variant (default `--debug`; the last one wins). Debug: `-O0`, debug information (on Windows also the PDB) and the stack frames behind panic reports and `Error.stackTrace`; `Build.Debug` is true. Release: `-O2`, no debug information, no PDB, no stack frames; `Build.Release` is true. |
 | `--stack-frames` | With `--release`: keep the stack frames (a debug build always has them). |
+| `--lang=<major.minor>` | Language version of the sources (`language:` in `djinn.proj`; 0.7 when not declared), see [Language version](#language-version). |
+| `--lang-feature=<name,...>` | Language features turned on by name (`language-features:`). |
 | `-g` | With `--release`: debug information, on Windows also the PDB (a debug build always has it). |
 | `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz` | Optimization level: runs `default<ON>` through `LLVMRunPasses` and sets the backend codegen level. It wins over `optimization:` in `djinn.proj`, which wins over the level of the build variant. |
 | `--warn-overflow` | Warning `E6013` for arithmetic and narrowing casts without a suffix that can panic on overflow (`warn-overflow: true` in `djinn.proj`). Warning `E6012` needs no flag: arithmetic that wraps in a function whose `throws` lists `Overflow`. Neither reports what the range analysis proves safe, at any optimization level. Warning `E6014` needs no flag either: a `throws` that lists `Overflow` on a function where nothing throws it. |

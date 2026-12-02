@@ -42,6 +42,14 @@ compiler:
 A library can be built on another one. A `.djlib` has no dependency list, so the final program lists all of them.
 Import a library after `namespace`: an `import` above it does not expose the names.
 
+## Language version
+
+A library is written in the language its project declares (`language:` and `language-features:`, or `--lang` and
+`--lang-feature`; see USAGE.md). The manifest records the version and the names of the features that are on, after the
+effects of its functions, and the interface a consumer compiles keeps them, whatever the consumer declares. `--inspect-lib`
+prints `language:` and one `feature:` line each. A library without the fields is in 0.7. A library that needs a newer
+language, or a feature this compiler does not have, is refused.
+
 ## Compression
 
 The interface and bitcode sections are stored as LZ4 blocks (`djinnc/src/support/text/lz4.djinn`, standard LZ4 block format) when that is smaller, under the kinds 5 and 6, which readers that do not know them ignore. On std this is about 43% smaller for the interface and 51% for the bitcode. The object stays raw, because the linker needs it extracted on disk. Section checksums and the interface hash are the std text hash (`djinnc/src/support/text/text_hash.djinn`, eight independent lanes that LLVM vectorizes; FNV-1a is a serial chain and cannot be), announced by header flag bit 1; libraries without the flag are still read with FNV-1a. Checksums cover the stored bytes, a section that does not decode is reported as corrupted, and the compiler expands the sections in memory when it loads the library, so the interface hash and everything else see the raw bytes. The writer decodes what it compressed and compares it with the original; on a mismatch it warns and stores the section raw. `--no-compress` writes the sections raw. `--inspect-lib` shows the raw size and, on a second line, the stored size.
