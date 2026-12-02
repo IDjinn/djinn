@@ -589,8 +589,7 @@ Android, a path on Windows, an object URL on the web). Without a backend the lib
 Lifetimes: the texts of an item (`uri`, `name`, `mime`, `bucket`) are views into the page and die at `page.release()`; copy what you
 keep (`toCString`). The text `Media.thumbnail` returns is a view into a buffer of the backend that the next call overwrites
 (`Images.acquire` and `<img src>` copy it when they take it), so a per-item cache copies it too. Several items go in one
-`Media.delete` or `Media.share`: their uris joined with `
-`; the system asks once and `Media.result(request)` is for the whole
+`Media.delete` or `Media.share`: their uris separated by a newline character; the system asks once and `Media.result(request)` is for the whole
 request (only the latest request is remembered: read it when `Media.version()` moves).
 
 On the web (`libs/ui/js`) `Media` has the calls that need no library: `can`, `features`, `has`, `permissions`, `version`, `pick`,
