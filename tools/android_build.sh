@@ -12,7 +12,7 @@
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-app="" out="" abi="arm64-v8a" api=26 apk=0 debug=0 libs_only=0 package="dev.djinn.app" label="Djinn app"
+app="" out="" abi="arm64-v8a" api=26 apk=0 debug=0 libs_only=0 package="dev.djinn.app" label="Djinn app" permissions=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out="$2"; shift 2 ;;
@@ -23,13 +23,20 @@ while [ $# -gt 0 ]; do
         --libs-only) libs_only=1; shift ;;
         --package) package="$2"; shift 2 ;;
         --label) label="$2"; shift 2 ;;
+        --permission) permissions+=(--permission "$2"); shift 2 ;;
         -*) echo "android_build: unknown option $1"; exit 2 ;;
         *) app="$1"; shift ;;
     esac
 done
 if [ -z "$out" ] || { [ -z "$app" ] && [ "$libs_only" = 0 ]; }; then
-    echo "usage: android_build.sh <app dir> --out <dir> [--abi arm64-v8a|x86_64] [--api 26] [--apk] [--debug] [--package id] [--label name]"
+    echo "usage: android_build.sh <app dir> --out <dir> [--abi arm64-v8a|x86_64] [--api 26] [--apk] [--debug] [--package id] [--label name] [--permission android.permission.X]"
     exit 2
+fi
+# the permissions the app declares in djinn.proj ("android:" section, permissions: ["android.permission.X", ...]) go in the manifest
+if [ -n "$app" ] && [ -f "$app/djinn.proj" ]; then
+    for declared in $(sed -n 's/^ *permissions: *\[\(.*\)\].*/\1/p' "$app/djinn.proj" | tr -d '"' | tr ',' ' '); do
+        permissions+=(--permission "$declared")
+    done
 fi
 # the build runs from the root of the tools: keep the app path usable
 [ -z "$app" ] || app="$(cd "$app" && pwd)"
@@ -98,5 +105,5 @@ grep -q -E '^[[:space:]]*optimization:' "$app/djinn.proj" 2>/dev/null || variant
 "$djinnc" "$app" -o "$so" "${flags[@]}" --target "$triple" "${variant[@]}" > "$out/app.log" 2>&1 || { cat "$out/app.log"; exit 1; }
 echo "$so"
 if [ "$apk" = 1 ]; then
-    bash "$root/tools/android_apk.sh" --lib "$so" --abi "$abi" --out "$out/$name-$abi.apk" --package "$package" --label "$label" --min-api "$api" $([ "$debug" = 1 ] && echo --debuggable)
+    bash "$root/tools/android_apk.sh" --lib "$so" --abi "$abi" --out "$out/$name-$abi.apk" --package "$package" --label "$label" --min-api "$api" ${permissions[@]+"${permissions[@]}"} $([ "$debug" = 1 ] && echo --debuggable)
 fi

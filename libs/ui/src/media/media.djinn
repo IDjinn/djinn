@@ -1,0 +1,421 @@
+import std::types;
+import std::libc;
+
+namespace ui;
+
+unsafe static mut ptr media_system = null;
+
+// One photo or video of the platform's media library (or one the user picked). The strings point into the page the item
+// came from: they live until MediaPage.release.
+struct MediaItem {
+    i64 id;
+    i32 kind;
+    i64 size;
+    i32 width;
+    i32 height;
+    i64 taken_ms;
+    i64 added_s;
+    i64 duration_ms;
+    i32 orientation;
+    i64 bucket_id;
+    str mime;
+    str name;
+    str bucket;
+    str uri;
+
+    public bool is_video() {
+        return this.kind == Media.KIND_VIDEO;
+    }
+}
+
+// The contract of a platform's media library, the same on every platform. Android implements it with MediaStore, a
+// desktop host with the user's Pictures and Videos folders, a web host with the file picker of the browser, and iOS would
+// with PhotoKit. What a platform cannot do it reports in 'features' (and the call does nothing), so an app asks
+// Media.can(...) instead of asking which platform it runs on.
+//
+// A query answers with one block of bytes (the 'page'): a count (i32), then per item: id i64, kind i32, size i64, width
+// i32, height i32, taken ms i64, added s i64, duration ms i64, orientation i32, bucket id i64, and four strings (mime,
+// name, bucket, uri) each as an i32 length and its UTF-8 bytes, all little-endian. MediaPage reads it.
+interface MediaBackend {
+    // Media.BROWSE, DELETE, SHARE, PICK, PERMISSIONS and OBSERVE: what this platform can do.
+    i32 features();
+    // The permissions held now: a mask of Media.IMAGES, VIDEO and LOCATION.
+    i32 permissions();
+    // Asks the user for them; the answer arrives with Media.deliver(Media.EVENT_PERMISSIONS, mask, 0).
+    void request_permissions(i32 mask);
+    i32 count(i32 kinds, i64 bucket);
+    // Returns a page (see above) with its size in 'length', or null. The caller gives it back with 'release'.
+    u8* query(i32 kinds, i32 offset, i32 limit, i64 bucket, i32 newest, i32* length);
+    void release(u8* page);
+    // What Images.acquire takes to show a thumbnail of the item that fits size x size (the pointer lives until the next call).
+    i8* thumbnail(i8* uri, i32 size);
+    // A file descriptor for the item's bytes, -1 when it cannot be opened.
+    i32 open(i8* uri);
+    // Starts or stops the notifications of changes: Media.deliver(Media.EVENT_CHANGED, 0, 0).
+    void observe(i32 on);
+    // Asks the user to delete the items (uris separated by a newline); the answer is Media.deliver(Media.EVENT_REQUEST, request, DONE or CANCELED).
+    void remove(i8* uris, i32 request);
+    void share(i8* uris, i8* mime);
+    // Lets the user choose items (a system picker, or a file dialog); the uris (newline separated, owned by the backend until the
+    // next pick) come back with Media.deliver(Media.EVENT_PICKED, request, count) and Media.picked.
+    void pick(i32 kinds, i32 multiple, i32 request);
+    i8* picked(i32 request);
+}
+
+struct MediaProvider {
+    fn() -> i32 features;
+    fn() -> i32 permissions;
+    fn(i32) -> void request_permissions;
+    fn(i32, i64) -> i32 count;
+    fn(i32, i32, i32, i64, i32, i32*) -> u8* query;
+    fn(u8*) -> void release;
+    fn(i8*, i32) -> i8* thumbnail;
+    fn(i8*) -> i32 open;
+    fn(i32) -> void observe;
+    fn(i8*, i32) -> void remove;
+    fn(i8*, i8*) -> void share;
+    fn(i32, i32, i32) -> void pick;
+    fn(i32) -> i8* picked;
+}
+
+struct mut MediaSystem {
+    bool active;
+    MediaProvider provider;
+    u32 signal_id;
+    i32 granted;
+    i32 request;
+    i32 result;
+    i32 answered;
+    bool repaint;
+}
+
+// A page of query results (Media.query): read the items in order with next, release the page when done.
+struct mut MediaPage {
+    u8* data;
+    i32 size;
+    i32 count;
+    i32 cursor;
+    i32 read;
+
+    public unsafe bool valid() {
+        return this.data != (u8*)0;
+    }
+
+    unsafe i32 take32(i32 at) {
+        mut i32 value = 0;
+        memcpy((void*)&value, (void*)(this.data + at), (size_long)4);
+        return value;
+    }
+
+    unsafe i64 take64(i32 at) {
+        mut i64 value = 0;
+        memcpy((void*)&value, (void*)(this.data + at), (size_long)8);
+        return value;
+    }
+
+    // A length-prefixed UTF-8 string at 'at'; moves 'at' past it.
+    unsafe str text(i32* at) {
+        i32 length = this.take32(*at);
+        str result = str.view((i8*)(this.data + *at + 4), (size)length);
+        *at = *at + 4 + length;
+        return result;
+    }
+
+    // Reads the next item. False at the end of the page.
+    // Fills 'item'. Its texts (mime, name, bucket, uri) are views into the page: they are valid until release() (or until the
+    // MediaPage goes away); copy what must outlive it (toCString).
+    public unsafe bool next(MediaItem* item) {
+        if (this.data == (u8*)0 || this.read >= this.count) {
+            return false;
+        }
+        mut i32 at = this.cursor;
+        item.id = this.take64(at);
+        item.kind = this.take32(at + 8);
+        item.size = this.take64(at + 12);
+        item.width = this.take32(at + 20);
+        item.height = this.take32(at + 24);
+        item.taken_ms = this.take64(at + 28);
+        item.added_s = this.take64(at + 36);
+        item.duration_ms = this.take64(at + 44);
+        item.orientation = this.take32(at + 52);
+        item.bucket_id = this.take64(at + 56);
+        at = at + 64;
+        item.mime = this.text(&at);
+        item.name = this.text(&at);
+        item.bucket = this.text(&at);
+        item.uri = this.text(&at);
+        this.cursor = at;
+        this.read = this.read + 1;
+        return true;
+    }
+
+    public unsafe void release() {
+        if (this.data != (u8*)0) {
+            Media.release_page(this.data);
+        }
+        this.data = (u8*)0;
+        this.count = 0;
+    }
+}
+
+// The photos and videos of the platform: permissions, paged queries, thumbnails, change notifications, deleting, sharing and
+// picking. The same calls on every platform; the platform installs its MediaBackend (Media.use<T>) and says in Media.can(...)
+// what it supports. Some answers come later (the permission dialog, a delete confirmation, a picker, a change of the media): the
+// host passes them to Media.deliver, and Media.version() is a reactive value that changes each time one arrives, so a view or an
+// effect that reads it follows the media. Without a backend the library is empty and nothing can be done.
+struct Media {
+    public const i32 IMAGES = 1;
+    public const i32 VIDEO = 2;
+    public const i32 LOCATION = 4;
+    public const i32 KIND_IMAGE = 1;
+    public const i32 KIND_VIDEO = 3;
+    public const i32 CANCELED = 0;
+    public const i32 DONE = -1;
+    // features
+    public const i32 BROWSE = 1;
+    public const i32 DELETE = 2;
+    public const i32 SHARE = 4;
+    public const i32 PICK = 8;
+    public const i32 PERMISSIONS = 16;
+    public const i32 OBSERVE = 32;
+    // events a backend delivers
+    public const i32 EVENT_PERMISSIONS = 1;
+    public const i32 EVENT_CHANGED = 2;
+    public const i32 EVENT_REQUEST = 3;
+    public const i32 EVENT_PICKED = 4;
+
+    static unsafe MediaSystem* system() {
+        if (media_system == null) {
+            media_system = (ptr)__djinn_alloc_zeroed((size_long)sizeof(MediaSystem));
+        }
+        return (MediaSystem*)media_system;
+    }
+
+    public static unsafe void install(MediaProvider provider) {
+        MediaSystem* s = Media.system();
+        s.provider = provider;
+        s.active = true;
+        // the version signal is made here, outside any effect: one made inside an effect belongs to it and dies when it runs again
+        Media.signal_of();
+    }
+
+    // Installs a platform backend; every platform goes through the same MediaBackend interface.
+    public static unsafe void use<T>(T backend) where T : MediaBackend {
+        MediaProvider provider = {
+            .features = () => backend.features(),
+            .permissions = () => backend.permissions(),
+            .request_permissions = (i32 mask) => backend.request_permissions(mask),
+            .count = (i32 kinds, i64 bucket) => backend.count(kinds, bucket),
+            .query = (i32 kinds, i32 offset, i32 limit, i64 bucket, i32 newest, i32* length) => backend.query(kinds, offset, limit, bucket, newest, length),
+            .release = (u8* page) => backend.release(page),
+            .thumbnail = (i8* uri, i32 size) => backend.thumbnail(uri, size),
+            .open = (i8* uri) => backend.open(uri),
+            .observe = (i32 on) => backend.observe(on),
+            .remove = (i8* uris, i32 request) => backend.remove(uris, request),
+            .share = (i8* uris, i8* mime) => backend.share(uris, mime),
+            .pick = (i32 kinds, i32 multiple, i32 request) => backend.pick(kinds, multiple, request),
+            .picked = (i32 request) => backend.picked(request)
+        };
+        Media.install(provider);
+    }
+
+    public static unsafe bool available() {
+        return Media.system().active;
+    }
+
+    static unsafe signal<u32> signal_of() {
+        MediaSystem* s = Media.system();
+        if (s.signal_id == 0u) {
+            signal<u32> created = state<u32>(0);
+            s.signal_id = created.id;
+        }
+        signal<u32> found = { .id = s.signal_id };
+        return found;
+    }
+
+    // Changes (and so redraws a reader) when a permission answer, a delete or pick result or a change of the media arrived.
+    public static unsafe u32 version() {
+        return Media.signal_of().get();
+    }
+
+    // What this platform supports: a mask of BROWSE (query the library), DELETE, SHARE, PICK (let the user choose items),
+    // PERMISSIONS (needs the user's consent first) and OBSERVE (tells when the media changes).
+    public static unsafe i32 features() {
+        MediaSystem* s = Media.system();
+        if (!s.active) {
+            return 0;
+        }
+        return s.provider.features();
+    }
+
+    public static unsafe bool can(i32 feature) {
+        return (Media.features() & feature) == feature;
+    }
+
+    // The permissions held right now (a mask of IMAGES, VIDEO and LOCATION). A platform that asks for none holds them all.
+    public static unsafe i32 permissions() {
+        MediaSystem* s = Media.system();
+        if (!s.active) {
+            return 0;
+        }
+        return s.provider.permissions();
+    }
+
+    // True when all of 'mask' is granted.
+    public static unsafe bool has(i32 mask) {
+        return (Media.permissions() & mask) == mask;
+    }
+
+    // Shows the system permission dialog for 'mask'. The answer arrives through deliver: version() changes and granted() holds the mask the user gave.
+    public static unsafe void request_permissions(i32 mask) {
+        MediaSystem* s = Media.system();
+        if (s.active) {
+            s.provider.request_permissions(mask);
+        }
+    }
+
+    // The permissions as of the last answer to request_permissions (permissions() asks the system again).
+    public static unsafe i32 granted() {
+        return Media.system().granted;
+    }
+
+    // How many items match (kinds: IMAGES, VIDEO or both; bucket 0 for all albums).
+    public static unsafe i32 count(i32 kinds, i64 bucket) {
+        MediaSystem* s = Media.system();
+        if (!s.active) {
+            return 0;
+        }
+        return s.provider.count(kinds, bucket);
+    }
+
+    // One page of 'limit' items from 'offset', newest first or oldest first, in one album (bucket id) or all (0). Release the page.
+    public static unsafe MediaPage query(i32 kinds, i32 offset, i32 limit, i64 bucket, bool newest) {
+        mut MediaPage page = { .data = (u8*)0, .size = 0, .count = 0, .cursor = 4, .read = 0 };
+        MediaSystem* s = Media.system();
+        if (!s.active) {
+            return page;
+        }
+        mut i32 length = 0;
+        u8* data = s.provider.query(kinds, offset, limit, bucket, newest ? 1 : 0, &length);
+        if (data != (u8*)0 && length >= 4) {
+            page.data = data;
+            page.size = length;
+            memcpy((void*)&page.count, (void*)data, (size_long)4);
+        } else if (data != (u8*)0) {
+            s.provider.release(data);
+        }
+        return page;
+    }
+
+    static unsafe void release_page(u8* data) {
+        MediaSystem* s = Media.system();
+        if (s.active) {
+            s.provider.release(data);
+        }
+    }
+
+    // What to give Images.acquire to show a thumbnail of the item that fits size x size (the platform's own thumbnail where it has
+    // one; the item itself where it does not). The full picture is Images.acquire(item.uri, ...).
+    // Lifetime: the text is a view into a buffer of the backend that the next call of Media.thumbnail overwrites (on Android, one
+    // buffer per thread). Images.acquire copies the name it is given, so passing the result straight to it (or to an <img src>
+    // that is set at once) is fine; an app that keeps the text for later (a cache per item) must copy it (toCString).
+    // Without a backend it is 'uri' itself.
+    public static unsafe str thumbnail(str uri, i32 size) {
+        MediaSystem* s = Media.system();
+        if (!s.active) {
+            return uri;
+        }
+        i8* name = uri.toCString();
+        i8* source = s.provider.thumbnail(name, size);
+        return str.view(source, (size)strlen(source));
+    }
+
+    // A file descriptor for the item's bytes that the caller closes (-1 when it cannot be opened).
+    public static unsafe i32 open(str uri) {
+        MediaSystem* s = Media.system();
+        if (!s.active) {
+            return -1;
+        }
+        i8* name = uri.toCString();
+        return s.provider.open(name);
+    }
+
+    // Starts or stops the notifications for changes of the media: version() changes for each one (OBSERVE).
+    public static unsafe void observe(bool on) {
+        MediaSystem* s = Media.system();
+        if (s.active) {
+            s.provider.observe(on ? 1 : 0);
+        }
+    }
+
+    // Asks the user to delete the items (uris separated by a newline). The platform shows its own confirmation (DELETE).
+    // 'request' is an id of your choice: result(request) says what happened once it is answered.
+    public static unsafe void delete(str uris, i32 request) {
+        MediaSystem* s = Media.system();
+        if (s.active) {
+            i8* list = uris.toCString();
+            s.provider.remove(list, request);
+        }
+    }
+
+    // What happened to a request: DONE (-1), CANCELED (0), or 1 while it is not answered. Only the latest request is remembered
+    // (a newer delete/pick replaces the answer of an older one), so read the result when the event arrives (an effect on
+    // Media.version()). Several items go in one request: the uris separated by a newline character, the
+    // system asks once for all of them and the answer is for the whole request.
+    public static unsafe i32 result(i32 request) {
+        MediaSystem* s = Media.system();
+        if (s.request == request && s.answered != 0) {
+            return s.result;
+        }
+        return 1;
+    }
+
+    // The share sheet of the platform for the items (uris separated by a newline); mime is the type they have in common (SHARE).
+    public static unsafe void share(str uris, str mime) {
+        MediaSystem* s = Media.system();
+        if (s.active) {
+            i8* list = uris.toCString();
+            i8* kind = mime.toCString();
+            s.provider.share(list, kind);
+        }
+    }
+
+    // Lets the user choose photos and videos (PICK): the system picker on a phone, a file dialog on a desktop, the file input of
+    // the browser. When they are chosen version() changes and picked(request) has their uris (newline separated), which work
+    // in Images.acquire, Video and Media.open like the ones of query.
+    public static unsafe void pick(i32 kinds, bool multiple, i32 request) {
+        MediaSystem* s = Media.system();
+        if (s.active) {
+            s.provider.pick(kinds, multiple ? 1 : 0, request);
+        }
+    }
+
+    // The uris of a finished pick (empty text while it is open or when it was canceled).
+    public static unsafe str picked(i32 request) {
+        MediaSystem* s = Media.system();
+        if (!s.active || s.request != request || s.answered == 0) {
+            return "";
+        }
+        i8* list = s.provider.picked(request);
+        if (list == (i8*)0) {
+            return "";
+        }
+        return str.view(list, (size)strlen(list));
+    }
+
+    // What a backend (or its host) calls when the platform answered something later: see the EVENT_ constants. Returns true when
+    // a frame has to be drawn.
+    public static unsafe bool deliver(i32 kind, i32 a, i32 b) {
+        MediaSystem* s = Media.system();
+        if (kind == Media.EVENT_PERMISSIONS) {
+            s.granted = a;
+        } else if (kind == Media.EVENT_REQUEST || kind == Media.EVENT_PICKED) {
+            s.request = a;
+            s.result = b;
+            s.answered = 1;
+        }
+        signal<u32> version = Media.signal_of();
+        version.set(version.peek() + 1u);
+        return true;
+    }
+}

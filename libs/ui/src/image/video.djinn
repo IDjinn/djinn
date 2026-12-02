@@ -1,0 +1,379 @@
+import std::types;
+import std::libc;
+
+namespace ui;
+
+unsafe static mut ptr video_system = null;
+
+// The contract of a platform video player, the same on every platform (Android: MediaPlayer). A player is a small integer
+// handle (0: none). It decodes into frames of RGBA8 pixels that fit inside max_width x max_height and keep the video's
+// aspect ratio; 'frame' copies the newest one out. Times are milliseconds, the volume is 0..100.
+interface VideoBackend {
+    i32 open(i8* source, i32 max_width, i32 max_height);
+    void close(i32 handle);
+    void play(i32 handle);
+    void pause(i32 handle);
+    void seek(i32 handle, i32 position);
+    i32 position(i32 handle);
+    i32 duration(i32 handle);
+    // Video.PREPARING, READY, PLAYING, PAUSED, ENDED or FAILED
+    i32 state(i32 handle);
+    void set_loop(i32 handle, i32 on);
+    void set_volume(i32 handle, i32 volume);
+    // Copies the newest frame into 'pixels' (capacity bytes) and returns its serial number (it grows with every new frame),
+    // or 0 when there is none yet. 'serial' is the one the caller already has: when it is the newest, nothing is copied.
+    i32 frame(i32 handle, u8* pixels, i32 capacity, i32* width, i32* height, i32 serial);
+}
+
+struct VideoProvider {
+    fn(i8*, i32, i32) -> i32 open;
+    fn(i32) -> void close;
+    fn(i32) -> void play;
+    fn(i32) -> void pause;
+    fn(i32, i32) -> void seek;
+    fn(i32) -> i32 position;
+    fn(i32) -> i32 duration;
+    fn(i32) -> i32 state;
+    fn(i32, i32) -> void set_loop;
+    fn(i32, i32) -> void set_volume;
+    fn(i32, u8*, i32, i32*, i32*, i32) -> i32 frame;
+}
+
+// One <video> element and the player that feeds it.
+struct mut VideoSlot {
+    u32 element;
+    i32 handle;
+    i32 serial;
+    u32 width;
+    u32 height;
+    u64 seen;
+    bool started;
+}
+
+struct mut VideoSystem {
+    bool active;
+    VideoProvider provider;
+    VideoSlot* slots;
+    u8* scratch;
+    i32 scratch_size;
+    u64 frame;
+    bool repaint;
+}
+
+// <video> in the display list: each element that is drawn gets a player (opened by its 'src', a file path or a content://
+// uri), the newest frame goes into the image atlas and is drawn like a picture, with 'object-fit' and rounded corners.
+// Attributes: src, poster (a picture shown until the first frame), autoplay, loop, muted. The app controls playback with
+// Video.play/pause/seek on the element's handle (Video.of, Video.by_id); the element gets 'loadedmetadata', 'ended' and
+// 'error' events. A player whose element was not drawn for a while is closed.
+struct Video {
+    public const i32 PREPARING = 0;
+    public const i32 READY = 1;
+    public const i32 PLAYING = 2;
+    public const i32 PAUSED = 3;
+    public const i32 ENDED = 4;
+    public const i32 FAILED = 5;
+    const u32 SLOTS = 16;
+    const u64 IDLE_FRAMES = 240;
+    // a frame lives in the image atlas, which takes pictures up to Images.LIMIT (1022) on a side: bigger boxes get a smaller frame
+    // that the renderer scales up
+    const i32 LONGEST_SIDE = 1022;
+
+    static unsafe VideoSystem* system() {
+        if (video_system == null) {
+            video_system = (ptr)__djinn_alloc_zeroed((size_long)sizeof(VideoSystem));
+            VideoSystem* created = (VideoSystem*)video_system;
+            created.slots = (VideoSlot*)__djinn_alloc_zeroed((size_long)(Video.SLOTS * sizeof(VideoSlot)));
+        }
+        return (VideoSystem*)video_system;
+    }
+
+    public static unsafe void install(VideoProvider provider) {
+        VideoSystem* s = Video.system();
+        s.provider = provider;
+        s.active = true;
+    }
+
+    // Installs a platform backend; every platform goes through the same VideoBackend interface.
+    public static unsafe void use<T>(T backend) where T : VideoBackend {
+        VideoProvider provider = {
+            .open = (i8* source, i32 w, i32 h) => backend.open(source, w, h),
+            .close = (i32 handle) => backend.close(handle),
+            .play = (i32 handle) => backend.play(handle),
+            .pause = (i32 handle) => backend.pause(handle),
+            .seek = (i32 handle, i32 position) => backend.seek(handle, position),
+            .position = (i32 handle) => backend.position(handle),
+            .duration = (i32 handle) => backend.duration(handle),
+            .state = (i32 handle) => backend.state(handle),
+            .set_loop = (i32 handle, i32 on) => backend.set_loop(handle, on),
+            .set_volume = (i32 handle, i32 volume) => backend.set_volume(handle, volume),
+            .frame = (i32 handle, u8* pixels, i32 capacity, i32* w, i32* h, i32 serial) => backend.frame(handle, pixels, capacity, w, h, serial)
+        };
+        Video.install(provider);
+    }
+
+    public static unsafe bool available() {
+        return Video.system().active;
+    }
+
+    static unsafe VideoSlot* slot_of(u32 element) {
+        VideoSystem* s = Video.system();
+        for (mut u32 i = 0; i < Video.SLOTS; i = i + 1) {
+            if (s.slots[i].handle != 0 && s.slots[i].element == element) {
+                return &s.slots[i];
+            }
+        }
+        return (VideoSlot*)0;
+    }
+
+    // The player of an element (0 when it has none: it was not drawn yet).
+    public static unsafe i32 of(u32 element) {
+        VideoSlot* slot = Video.slot_of(element);
+        if (slot == (VideoSlot*)0) {
+            return 0;
+        }
+        return slot.handle;
+    }
+
+    // The player of the element whose 'id' attribute is 'name'.
+    public static unsafe i32 by_id(str name) {
+        return Video.of(Dom.find(Dom.document(), name));
+    }
+
+    static unsafe void release(VideoSystem* s, VideoSlot* slot) {
+        if (slot.handle != 0) {
+            s.provider.close(slot.handle);
+        }
+        slot.handle = 0;
+        slot.element = 0;
+        slot.serial = 0;
+    }
+
+    // Counts a frame and closes the players whose element has not been drawn for a while.
+    public static unsafe void begin_frame() {
+        VideoSystem* s = Video.system();
+        s.frame = s.frame + 1;
+        if (!s.active) {
+            return;
+        }
+        for (mut u32 i = 0; i < Video.SLOTS; i = i + 1) {
+            VideoSlot* slot = &s.slots[i];
+            if (slot.handle != 0 && s.frame > slot.seen + Video.IDLE_FRAMES) {
+                Video.release(s, slot);
+            }
+        }
+    }
+
+    // The player of the element, opened on the first call: the element is being drawn in a box of width x height px.
+    static unsafe VideoSlot* attach(u32 element, str source, f32 width, f32 height) {
+        VideoSystem* s = Video.system();
+        if (!s.active || source.length == 0) {
+            return (VideoSlot*)0;
+        }
+        VideoSlot* found = Video.slot_of(element);
+        if (found != (VideoSlot*)0) {
+            found.seen = s.frame;
+            return found;
+        }
+        mut VideoSlot* free = (VideoSlot*)0;
+        for (mut u32 i = 0; i < Video.SLOTS; i = i + 1) {
+            if (s.slots[i].handle == 0) {
+                free = &s.slots[i];
+                break;
+            }
+        }
+        if (free == (VideoSlot*)0) {
+            return (VideoSlot*)0;
+        }
+        i8* name = source.toCString();
+        mut i32 w = (i32)(width + (f32)0.5);
+        mut i32 h = (i32)(height + (f32)0.5);
+        if (w > Video.LONGEST_SIDE) {
+            w = Video.LONGEST_SIDE;
+        }
+        if (h > Video.LONGEST_SIDE) {
+            h = Video.LONGEST_SIDE;
+        }
+        i32 handle = s.provider.open(name, w, h);
+        if (handle == 0) {
+            return (VideoSlot*)0;
+        }
+        free.handle = handle;
+        free.element = element;
+        free.serial = 0;
+        free.seen = s.frame;
+        free.started = false;
+        if (Dom.has_attr(element, "loop")) {
+            s.provider.set_loop(handle, 1);
+        }
+        if (Dom.has_attr(element, "muted")) {
+            s.provider.set_volume(handle, 0);
+        }
+        return free;
+    }
+
+    static unsafe str key_of(i32 handle) {
+        // "video:" and the handle: the name of the picture in the atlas
+        i8* text = (i8*)__djinn_alloc_zeroed((size_long)24);
+        str prefix = "video:";
+        memcpy((void*)text, (void*)prefix.data, (size_long)6);
+        mut i32 value = handle;
+        mut i32 digits = 0;
+        i8* reversed = (i8*)__djinn_alloc_zeroed((size_long)12);
+        while (value > 0) {
+            reversed[digits] = (i8)(48 + value % 10);
+            digits = digits + 1;
+            value = value / 10;
+        }
+        for (mut i32 i = 0; i < digits; i = i + 1) {
+            text[6 + i] = reversed[digits - 1 - i];
+        }
+        __djinn_free((void*)reversed);
+        return str.view(text, (size)(6 + digits));
+    }
+
+    // The atlas picture of the newest frame of an element's player (0 until the first frame). Called by the painter.
+    static unsafe u32 picture(VideoSlot* slot) {
+        VideoSystem* s = Video.system();
+        mut i32 w = 0;
+        mut i32 h = 0;
+        str key = Video.key_of(slot.handle);
+        mut u32 found = 0;
+        if (s.scratch == (u8*)0) {
+            s.scratch_size = Video.LONGEST_SIDE * Video.LONGEST_SIDE * 4;
+            s.scratch = (u8*)__djinn_alloc_zeroed((size_long)s.scratch_size);
+        }
+        i32 serial = s.provider.frame(slot.handle, s.scratch, s.scratch_size, &w, &h, slot.serial);
+        if (serial != 0 && serial != slot.serial && w > 0 && h > 0) {
+            slot.serial = serial;
+            slot.width = (u32)w;
+            slot.height = (u32)h;
+            found = Images.acquire_pixels(key, s.scratch, (u32)w, (u32)h);
+        } else if (slot.serial != 0) {
+            found = Images.acquire_pixels(key, (u8*)0, slot.width, slot.height);
+            if (found == 0) {
+                // evicted from the atlas: ask for the frame again
+                slot.serial = 0;
+            }
+        }
+        __djinn_free((void*)key.data);
+        return found;
+    }
+
+    // Starts a player that has 'autoplay' once it can play. Called by the painter every frame it draws the element.
+    static unsafe void autoplay(VideoSlot* slot) {
+        VideoSystem* s = Video.system();
+        if (slot.started || !Dom.has_attr(slot.element, "autoplay")) {
+            return;
+        }
+        i32 state = s.provider.state(slot.handle);
+        if (state != Video.PREPARING) {
+            slot.started = true;
+            s.provider.play(slot.handle);
+        }
+    }
+
+    public static unsafe void play(i32 handle) {
+        VideoSystem* s = Video.system();
+        if (s.active && handle != 0) {
+            s.provider.play(handle);
+        }
+    }
+
+    public static unsafe void pause(i32 handle) {
+        VideoSystem* s = Video.system();
+        if (s.active && handle != 0) {
+            s.provider.pause(handle);
+        }
+    }
+
+    public static unsafe void seek(i32 handle, i32 position) {
+        VideoSystem* s = Video.system();
+        if (s.active && handle != 0) {
+            s.provider.seek(handle, position);
+            s.repaint = true;
+        }
+    }
+
+    public static unsafe i32 position(i32 handle) {
+        VideoSystem* s = Video.system();
+        if (!s.active || handle == 0) {
+            return 0;
+        }
+        return s.provider.position(handle);
+    }
+
+    public static unsafe i32 duration(i32 handle) {
+        VideoSystem* s = Video.system();
+        if (!s.active || handle == 0) {
+            return 0;
+        }
+        return s.provider.duration(handle);
+    }
+
+    public static unsafe i32 state(i32 handle) {
+        VideoSystem* s = Video.system();
+        if (!s.active || handle == 0) {
+            return Video.FAILED;
+        }
+        return s.provider.state(handle);
+    }
+
+    public static unsafe void set_volume(i32 handle, i32 volume) {
+        VideoSystem* s = Video.system();
+        if (s.active && handle != 0) {
+            s.provider.set_volume(handle, volume);
+        }
+    }
+
+    public static unsafe void set_loop(i32 handle, bool on) {
+        VideoSystem* s = Video.system();
+        if (s.active && handle != 0) {
+            s.provider.set_loop(handle, on ? 1 : 0);
+        }
+    }
+
+    // A platform tells the program that something happened to a player: kind 1 the video is ready (its size is known),
+    // 2 it played to the end, 3 it failed. The element of the player gets the event.
+    public static unsafe void notify(i32 handle, i32 kind) {
+        VideoSystem* s = Video.system();
+        for (mut u32 i = 0; i < Video.SLOTS; i = i + 1) {
+            VideoSlot* slot = &s.slots[i];
+            if (slot.handle == handle && handle != 0) {
+                if (kind == 1) {
+                    Dom.dispatch(slot.element, "loadedmetadata");
+                } else if (kind == 2) {
+                    Dom.dispatch(slot.element, "ended");
+                } else if (kind == 3) {
+                    Dom.dispatch(slot.element, "error");
+                }
+            }
+        }
+        s.repaint = true;
+    }
+
+    // Something about a player changed (a new frame): true once, for the host to draw a frame.
+    public static unsafe bool take_repaint() {
+        VideoSystem* s = Video.system();
+        bool pending = s.repaint;
+        s.repaint = false;
+        return pending;
+    }
+
+    // True while a player runs: the host keeps a frame loop going.
+    public static unsafe bool playing() {
+        VideoSystem* s = Video.system();
+        if (!s.active) {
+            return false;
+        }
+        for (mut u32 i = 0; i < Video.SLOTS; i = i + 1) {
+            if (s.slots[i].handle != 0 && s.provider.state(s.slots[i].handle) == Video.PLAYING) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static unsafe void mark(bool on) {
+        Video.system().repaint = on;
+    }
+}

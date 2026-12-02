@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Packs a NativeActivity app into a signed APK without Gradle: aapt2 (manifest), zip (the library), zipalign, apksigner.
-# usage: android_apk.sh --lib <libname.so> --abi <arm64-v8a|x86_64> --out <app.apk> [--package <id>] [--label <name>] [--min-api 26] [--debuggable]
+# usage: android_apk.sh --lib <libname.so> --abi <arm64-v8a|x86_64> --out <app.apk> [--package <id>] [--label <name>] [--min-api 26] [--debuggable] [--permission android.permission.X]...
 # environment: ANDROID_HOME (the SDK), JAVA_HOME or keytool on PATH (a debug keystore is created once in ~/.android).
 set -eu
 
@@ -8,6 +8,7 @@ package="dev.djinn.app"
 label="Djinn app"
 min_api=26
 debuggable=false
+permissions=""
 lib="" abi="" out=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
         --label) label="$2"; shift 2 ;;
         --min-api) min_api="$2"; shift 2 ;;
         --debuggable) debuggable=true; shift ;;
+        --permission) permissions="$permissions $2"; shift 2 ;;
         *) echo "android_apk: unknown argument $1"; exit 2 ;;
     esac
 done
@@ -45,10 +47,15 @@ rm -rf "$work"
 mkdir -p "$work/lib/$abi"
 cp "$lib" "$work/lib/$abi/lib$name.so"
 
+uses_permissions=""
+for permission in $permissions; do
+    uses_permissions="$uses_permissions
+    <uses-permission android:name=\"$permission\"/>"
+done
 cat > "$work/AndroidManifest.xml" <<MANIFEST
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$package">
-    <uses-sdk android:minSdkVersion="$min_api" android:targetSdkVersion="34"/>
+    <uses-sdk android:minSdkVersion="$min_api" android:targetSdkVersion="34"/>$uses_permissions
     <application android:label="$label" android:hasCode="true" android:debuggable="$debuggable" android:theme="@style/DjinnTheme">
         <activity android:name="dev.djinn.DjinnActivity" android:exported="true"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|density|uiMode|smallestScreenSize"
@@ -67,7 +74,7 @@ MANIFEST
 # Compiled here with the JDK's javac and the SDK's d8, so an app never needs Gradle.
 java_src="$(cd "$(dirname "$0")/.." && pwd)/runtime/android/java"
 mkdir -p "$work/java-classes" "$work/dex"
-javac --release 11 -classpath "$platform/android.jar" -d "$work/java-classes" "$java_src/dev/djinn/DjinnActivity.java" 2>&1 | grep -v "^warning\|^Note" || true
+javac --release 11 -classpath "$platform/android.jar" -d "$work/java-classes" "$java_src/dev/djinn/DjinnActivity.java" "$java_src/dev/djinn/DjinnMedia.java" "$java_src/dev/djinn/DjinnVideo.java" 2>&1 | grep -v "^warning\|^Note" || true
 (cd "$work/java-classes" && find . -name '*.class' | sed 's#^\./##') > "$work/classes.list"
 [ -s "$work/classes.list" ] || { echo "android_apk: javac failed (needs a JDK)"; exit 1; }
 (cd "$work/java-classes" && "$build_tools/d8$bat" --lib "$platform/android.jar" --min-api "$min_api" --output "$work/dex" $(cat "$work/classes.list")) 2>&1 | grep -v "^WARNING" || true

@@ -42,10 +42,15 @@ struct mut Glyph {
     bool drawable;
 }
 
-// The glyph atlas: one 8-bit coverage image shared by every glyph. The pixel block at (0, 0) is solid, so a plain
-// rectangle samples it and goes through the same pipeline as text. 'version' grows with every upload.
+// The atlas: one RGBA8 image (4 bytes per pixel) shared by glyphs and pictures, drawn as 'vertex color * texel'. A glyph is
+// white with its coverage as alpha, so text tints it; a picture keeps its colors and is drawn with a white vertex color.
+// The rows above Fonts.GLYPH_ROWS hold the glyphs, the rows below them the pictures (see Images). The pixel block at (0, 0)
+// is solid white, so a plain rectangle samples it and goes through the same pipeline. 'version' grows with every change
+// and 'dirty_top'..'dirty_bottom' are the rows that changed since a renderer last uploaded them (0, 0 when none).
 struct mut Atlas {
     u8* pixels;
+    u32 dirty_top;
+    u32 dirty_bottom;
     u32 width;
     u32 height;
     u32 version;
@@ -65,7 +70,8 @@ struct mut FontSystem {
 
 struct Fonts {
     const u32 TABLE = 16384;
-    const u32 ATLAS = 1024;
+    const u32 ATLAS = 2048;
+    const u32 GLYPH_ROWS = 1024;
 
     static unsafe FontSystem* system() {
         if (font_system == null) {
@@ -75,7 +81,7 @@ struct Fonts {
             created.table = (Glyph*)__djinn_alloc_zeroed((size_long)(Fonts.TABLE * sizeof(Glyph)));
             created.atlas.width = Fonts.ATLAS;
             created.atlas.height = Fonts.ATLAS;
-            created.atlas.pixels = (u8*)__djinn_alloc_zeroed((size_long)(Fonts.ATLAS * Fonts.ATLAS));
+            created.atlas.pixels = (u8*)__djinn_alloc_zeroed((size_long)(Fonts.ATLAS * Fonts.ATLAS * 4));
             Fonts.reset_atlas(created);
         }
         return (FontSystem*)font_system;
@@ -83,15 +89,15 @@ struct Fonts {
 
     static unsafe void reset_atlas(FontSystem* system) {
         Atlas* atlas = &system.atlas;
-        memset((void*)atlas.pixels, 0, (size_long)(atlas.width * atlas.height));
+        memset((void*)atlas.pixels, 0, (size_long)(atlas.width * Fonts.GLYPH_ROWS * 4));
         // the solid block that rectangles sample
-        memset((void*)atlas.pixels, 255, 2);
-        memset((void*)(atlas.pixels + (size_long)atlas.width), 255, 2);
+        memset((void*)atlas.pixels, 255, 8);
+        memset((void*)(atlas.pixels + (size_long)(atlas.width * 4)), 255, 8);
+        Fonts.mark(atlas, 0, Fonts.GLYPH_ROWS);
         atlas.cursor_x = 3;
         atlas.cursor_y = 0;
         atlas.shelf = 0;
         atlas.glyphs = 0;
-        atlas.version = atlas.version + 1;
         memset((void*)system.table, 0, (size_long)(system.table_size * sizeof(Glyph)));
     }
 
@@ -228,24 +234,48 @@ struct Fonts {
         Atlas* atlas = &system.atlas;
         for (mut i32 row = 0; row < bitmap.height; row = row + 1) {
             u8* from = bitmap.pixels + (size_long)(row * bitmap.width);
-            u8* to = atlas.pixels + (size_long)((u32)(glyph.atlas_y + row) * atlas.width + (u32)glyph.atlas_x);
-            memcpy((void*)to, (void*)from, (size_long)bitmap.width);
+            u8* to = atlas.pixels + (size_long)(((u32)(glyph.atlas_y + row) * atlas.width + (u32)glyph.atlas_x) * 4);
+            for (mut i32 column = 0; column < bitmap.width; column = column + 1) {
+                to[column * 4] = (u8)255;
+                to[column * 4 + 1] = (u8)255;
+                to[column * 4 + 2] = (u8)255;
+                to[column * 4 + 3] = from[column];
+            }
         }
+        Fonts.mark(atlas, (u32)glyph.atlas_y, (u32)(glyph.atlas_y + bitmap.height));
         glyph.width = bitmap.width;
         glyph.height = bitmap.height;
         glyph.bearing_x = bitmap.bearing_x;
         glyph.bearing_y = bitmap.bearing_y;
         glyph.drawable = true;
         atlas.glyphs = atlas.glyphs + 1;
-        atlas.version = atlas.version + 1;
         return glyph;
+    }
+
+    // Records that the rows top..bottom (exclusive) changed, for the renderers that upload only what moved.
+    public static unsafe void mark(Atlas* atlas, u32 top, u32 bottom) {
+        if (atlas.dirty_bottom == 0) {
+            atlas.dirty_top = top;
+            atlas.dirty_bottom = bottom;
+        } else {
+            if (top < atlas.dirty_top) {
+                atlas.dirty_top = top;
+            }
+            if (bottom > atlas.dirty_bottom) {
+                atlas.dirty_bottom = bottom;
+            }
+        }
+        if (atlas.dirty_bottom > atlas.height) {
+            atlas.dirty_bottom = atlas.height;
+        }
+        atlas.version = atlas.version + 1;
     }
 
     // Shelf packing with a one pixel gutter, so linear sampling never bleeds a neighbour in.
     static unsafe bool place(Atlas* atlas, u32 width, u32 height, Glyph* glyph) {
         u32 w = width + 1;
         u32 h = height + 1;
-        if (w > atlas.width || h > atlas.height) {
+        if (w > atlas.width || h > Fonts.GLYPH_ROWS) {
             return false;
         }
         if (atlas.cursor_x + w > atlas.width) {
@@ -253,7 +283,7 @@ struct Fonts {
             atlas.cursor_x = 0;
             atlas.shelf = 0;
         }
-        if (atlas.cursor_y + h > atlas.height) {
+        if (atlas.cursor_y + h > Fonts.GLYPH_ROWS) {
             return false;
         }
         glyph.atlas_x = (i32)atlas.cursor_x;

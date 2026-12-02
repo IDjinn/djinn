@@ -1,0 +1,195 @@
+import std::types;
+import std::libc;
+import ui;
+import testing;
+
+namespace ui;
+
+unsafe static mut i32 fake_opened = 0;
+unsafe static mut i32 fake_closed = 0;
+unsafe static mut i32 fake_plays = 0;
+unsafe static mut i32 fake_pauses = 0;
+unsafe static mut i32 fake_seeked = -1;
+unsafe static mut u32 fake_color = 0;
+unsafe static mut i32 fake_serial = 0;
+unsafe static mut i32 fake_state = 1;
+unsafe static mut i32 fake_max_width = 0;
+unsafe static mut i32 fake_max_height = 0;
+
+// A player that decodes nothing: every frame is a 4 x 2 picture of one color the test sets, and the calls it gets are counted.
+struct FakeVideo : VideoBackend {
+    i32 unused;
+
+    public unsafe i32 open(i8* source, i32 max_width, i32 max_height) {
+        fake_opened = fake_opened + 1;
+        fake_max_width = max_width;
+        fake_max_height = max_height;
+        return 7;
+    }
+
+    public unsafe void close(i32 handle) {
+        fake_closed = fake_closed + 1;
+    }
+
+    public unsafe void play(i32 handle) {
+        fake_plays = fake_plays + 1;
+        fake_state = Video.PLAYING;
+    }
+
+    public unsafe void pause(i32 handle) {
+        fake_pauses = fake_pauses + 1;
+        fake_state = Video.PAUSED;
+    }
+
+    public unsafe void seek(i32 handle, i32 position) {
+        fake_seeked = position;
+    }
+
+    public unsafe i32 position(i32 handle) {
+        return 1500;
+    }
+
+    public unsafe i32 duration(i32 handle) {
+        return 9000;
+    }
+
+    public unsafe i32 state(i32 handle) {
+        return fake_state;
+    }
+
+    public unsafe void set_loop(i32 handle, i32 on) {
+    }
+
+    public unsafe void set_volume(i32 handle, i32 volume) {
+    }
+
+    public unsafe i32 frame(i32 handle, u8* pixels, i32 capacity, i32* width, i32* height, i32 serial) {
+        if (fake_serial == 0) {
+            return 0;
+        }
+        *width = 4;
+        *height = 2;
+        if (serial == fake_serial) {
+            return serial;
+        }
+        for (mut i32 i = 0; i < 8; i = i + 1) {
+            memcpy((void*)(pixels + (size_long)(i * 4)), (void*)&fake_color, (size_long)4);
+        }
+        return fake_serial;
+    }
+}
+
+struct VideoTests {
+    static unsafe void install() {
+        FakeVideo backend = { .unused = 0 };
+        Video.use<FakeVideo>(backend);
+        fake_opened = 0;
+        fake_closed = 0;
+        fake_plays = 0;
+        fake_pauses = 0;
+        fake_seeked = -1;
+        fake_serial = 0;
+        fake_state = Video.READY;
+    }
+
+    static unsafe Canvas draw(Node root, u32 width, u32 height) {
+        Images.begin_frame();
+        return Shot.take(root, width, height);
+    }
+
+    [Test]
+    unsafe void a_video_draws_the_newest_frame_of_its_player() {
+        Images.clear();
+        VideoTests.install();
+        // red then blue: the pixels are RGBA bytes in memory order, so as a little-endian word the red is 0xFF0000FF and the blue 0xFFFF0000
+        fake_color = (u32)0xFF0000FF;
+        fake_serial = 1;
+        Node clip = Node.element("video").attr("src", "clip.mp4").attr("width", "16").attr("height", "8");
+        mut Canvas first = VideoTests.draw(clip, 20, 20);
+        Expect.equal(1, (i64)fake_opened, "the element opened one player");
+        Expect.equal(0xFF0000FF, (i64)first.at(8, 4), "the first frame is drawn");
+        first.release();
+        fake_color = (u32)0xFFFF0000;
+        fake_serial = 2;
+        mut Canvas second = VideoTests.draw(clip, 20, 20);
+        Expect.equal(1, (i64)fake_opened, "the same player is kept");
+        Expect.equal(0x0000FFFF, (i64)second.at(8, 4), "the next frame replaces it");
+        Expect.equal(0xFFFFFFFF, (i64)second.at(8, 12), "below the video is the page");
+        second.release();
+        Images.clear();
+    }
+
+    [Test]
+    unsafe void a_big_box_asks_for_a_frame_the_atlas_can_hold() {
+        Images.clear();
+        VideoTests.install();
+        // a phone screen is ~1040 x 1260 device px: frames over Images.LIMIT on a side cannot be stored (the video stayed black)
+        Node clip = Node.element("video").attr("src", "clip.mp4").attr("width", "1500").attr("height", "1300");
+        mut Canvas shot = VideoTests.draw(clip, 1600, 1400);
+        Expect.equal(1, (i64)fake_opened, "the element opened one player");
+        Expect.is_true(fake_max_width <= 1022, "the frame is not wider than the atlas takes");
+        Expect.is_true(fake_max_height <= 1022, "the frame is not taller than the atlas takes");
+        shot.release();
+        Images.clear();
+    }
+
+    [Test]
+    unsafe void a_video_is_letterboxed_unless_object_fit_says_otherwise() {
+        Images.clear();
+        VideoTests.install();
+        fake_color = (u32)0xFF00FF00;
+        fake_serial = 1;
+        Styles.add(".vbox { width: 16px; height: 16px; }");
+        Node clip = Node.element("video").attr("src", "clip.mp4").attr("class", "vbox");
+        mut Canvas shot = VideoTests.draw(clip, 20, 20);
+        Expect.equal(0xFFFFFFFF, (i64)shot.at(8, 1), "the band above the 2:1 frame");
+        Expect.equal(0x00FF00FF, (i64)shot.at(8, 8), "the frame in the middle");
+        Expect.equal(0xFFFFFFFF, (i64)shot.at(8, 14), "the band below it");
+        shot.release();
+        Images.clear();
+    }
+
+    [Test]
+    unsafe void the_app_controls_the_player_of_an_element() {
+        Images.clear();
+        VideoTests.install();
+        fake_color = (u32)0xFF0000FF;
+        fake_serial = 1;
+        Node clip = Node.element("video").attr("src", "clip.mp4").attr("id", "clip").attr("width", "8").attr("height", "4");
+        Node page = Node.element("div").child(clip);
+        mut Canvas shot = VideoTests.draw(page, 20, 20);
+        shot.release();
+        i32 handle = Video.of(clip.id);
+        Expect.equal(7, (i64)handle, "the element has a player");
+        Video.play(handle);
+        Video.pause(handle);
+        Video.seek(handle, 4000);
+        Expect.equal(1, (i64)fake_plays, "play reached the player");
+        Expect.equal(1, (i64)fake_pauses, "pause reached the player");
+        Expect.equal(4000, (i64)fake_seeked, "seek reached the player");
+        Expect.equal(1500, (i64)Video.position(handle), "the position");
+        Expect.equal(9000, (i64)Video.duration(handle), "the duration");
+        Images.clear();
+    }
+
+    [Test]
+    unsafe void autoplay_starts_the_player_once_and_idle_players_are_closed() {
+        Images.clear();
+        VideoTests.install();
+        fake_color = (u32)0xFF0000FF;
+        fake_serial = 1;
+        Node clip = Node.element("video").attr("src", "clip.mp4").attr("autoplay", "").attr("width", "8").attr("height", "4");
+        mut Canvas first = VideoTests.draw(clip, 20, 20);
+        first.release();
+        mut Canvas second = VideoTests.draw(clip, 20, 20);
+        second.release();
+        Expect.equal(1, (i64)fake_plays, "autoplay started it once");
+        // frames pass without the element being drawn
+        for (mut u32 i = 0; i < 300; i = i + 1) {
+            Video.begin_frame();
+        }
+        Expect.equal(1, (i64)fake_closed, "the player of an element that is no longer drawn is closed");
+        Expect.equal(0, (i64)Video.of(clip.id), "and the element has none");
+        Images.clear();
+    }
+}

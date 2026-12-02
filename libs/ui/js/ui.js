@@ -495,6 +495,45 @@ const $theme = {
   toggle() { $theme.set($theme.isDark() ? 1 : 2); },
 };
 
+// Media: the browser has no library to list, so a page picks files (the file dialog or the camera roll of a phone's browser),
+// gets object URLs that work in <img> and <video> like any other src, and can hand them to the share sheet. The same Media API
+// as the native hosts (features say what is there): version() is a signal, an answer to pick() changes it.
+const $picks = {
+  version: $signal(0),
+  request: -1, answered: false, count: 0, uris: "", files: new Map(),
+  features() {
+    return 8 | ((typeof navigator !== "undefined" && typeof navigator.share === "function") ? 4 : 0);
+  },
+  pick(kinds, multiple, request) {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = !!multiple;
+    const types = [];
+    if (kinds & 1) types.push("image/*");
+    if (kinds & 2) types.push("video/*");
+    input.accept = types.join(",");
+    const finish = (files) => {
+      const urls = [];
+      for (const file of files) {
+        const url = URL.createObjectURL(file);
+        $picks.files.set(url, file);
+        urls.push(url);
+      }
+      $picks.request = request; $picks.answered = true; $picks.count = urls.length; $picks.uris = urls.join("\n");
+      $set($picks.version, $peek($picks.version) + 1);
+    };
+    input.addEventListener("change", () => finish(Array.from(input.files || [])));
+    input.addEventListener("cancel", () => finish([]));
+    input.click();
+  },
+  picked(request) { return $picks.answered && $picks.request === request ? $picks.uris : ""; },
+  result(request) { return $picks.answered && $picks.request === request ? (-1) : 1; },
+  share(uris, mime) {
+    const files = uris.split("\n").map((u) => $picks.files.get(u)).filter(Boolean);
+    if (files.length && navigator.canShare && navigator.canShare({ files })) navigator.share({ files });
+  },
+};
+
 // Router: the path is a signal, links are handled without reloading and the back button works. matches and param
 // follow the native rules: '/'-separated segments, ':name' matches any segment, a trailing '*' the rest; the query
 // string and the fragment are ignored.
