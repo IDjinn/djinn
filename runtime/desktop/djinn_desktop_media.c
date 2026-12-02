@@ -5,6 +5,8 @@
 // Roots: Pictures and Videos of the home folder (Movies too on macOS), or the folders of DJINN_MEDIA_DIRS (separated by ';'
 // on Windows, ':' elsewhere) when it is set. Pictures: jpg, jpeg, png, webp, gif, bmp. Videos: mp4, m4v, mov, mkv, webm, avi, 3gp.
 
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #define _CRT_SECURE_NO_WARNINGS
 #define _CRT_NONSTDC_NO_WARNINGS
 #include <stdint.h>
