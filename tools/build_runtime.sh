@@ -107,7 +107,7 @@ webp_dir="$root/runtime/third_party/libwebp"
 for source in "$jpeg_dir"/*.c; do
     base="$(basename "$source" .c)"
     case "$base" in jdcolext|jdmrgext|jstdhuff|jdcol565|jdmrg565) continue ;; esac
-    "$clang" "${flags[@]}" -w -DBITS_IN_JSAMPLE=8 -I "$jpeg_dir" "$source" -o "$image_dir/jpeg_$base.o"
+    "$clang" "${flags[@]}" -w -D_GNU_SOURCE -DBITS_IN_JSAMPLE=8 -I "$jpeg_dir" "$source" -o "$image_dir/jpeg_$base.o"
     image_objects+=("$image_dir/jpeg_$base.o")
 done
 case "${android:-$(uname -m)}" in
@@ -126,7 +126,7 @@ for source in "$webp_dir"/src/dec/*.c "$webp_dir"/src/dsp/*.c "$webp_dir"/src/ut
         *_sse41) extra=(-msse4.1) ;;
         lossless_avx2) extra=(-mavx2 -mfma) ;;
     esac
-    "$clang" "${flags[@]}" -w ${extra[@]+"${extra[@]}"} -I "$webp_dir" "$source" -o "$image_dir/webp_$base.o"
+    "$clang" "${flags[@]}" -w -D_GNU_SOURCE ${extra[@]+"${extra[@]}"} -I "$webp_dir" "$source" -o "$image_dir/webp_$base.o"
     image_objects+=("$image_dir/webp_$base.o")
 done
 "$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/image/djinn_image.c" -o "$image_dir/djinn_image.o"
