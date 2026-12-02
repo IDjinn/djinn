@@ -4,211 +4,69 @@ import ui;
 
 namespace android;
 
-// One photo or video of the device's media store. The strings point into the page the item came from: they live until
-// MediaPage.release.
-struct MediaItem {
-    i64 id;
-    i32 kind;
-    i64 size;
-    i32 width;
-    i32 height;
-    i64 taken_ms;
-    i64 added_s;
-    i64 duration_ms;
-    i32 orientation;
-    i64 bucket_id;
-    str mime;
-    str name;
-    str bucket;
-    str uri;
+// The media backend of the ui library on Android: MediaStore through the runtime shim (dev.djinn.DjinnMedia). The app uses the
+// portable Media of the ui library; the host installs this one (AndroidMedia.install, Media.use<AndroidMedia>) and collects the system's late answers
+// (the permission dialog, a delete confirmation, the picker, a change of the media) with AndroidMedia.pump.
+struct AndroidMedia : MediaBackend {
+    i32 unused;
 
-    public bool is_video() {
-        return this.kind == Media.KIND_VIDEO;
-    }
-}
-
-// A page of query results (Media.query): read the items in order with next, release the page when done.
-struct mut MediaPage {
-    u8* data;
-    i32 size;
-    i32 count;
-    i32 cursor;
-    i32 read;
-
-    public unsafe bool valid() {
-        return this.data != (u8*)0;
+    public unsafe i32 features() {
+        return Media.BROWSE | Media.DELETE | Media.SHARE | Media.PICK | Media.PERMISSIONS | Media.OBSERVE;
     }
 
-    unsafe i32 take32(i32 at) {
-        mut i32 value = 0;
-        memcpy((void*)&value, (void*)(this.data + at), (size_long)4);
-        return value;
-    }
-
-    unsafe i64 take64(i32 at) {
-        mut i64 value = 0;
-        memcpy((void*)&value, (void*)(this.data + at), (size_long)8);
-        return value;
-    }
-
-    // A length-prefixed UTF-8 string at 'at'; moves 'at' past it.
-    unsafe str text(i32* at) {
-        i32 length = this.take32(*at);
-        str result = str.view((i8*)(this.data + *at + 4), (size)length);
-        *at = *at + 4 + length;
-        return result;
-    }
-
-    // Reads the next item. False at the end of the page.
-    public unsafe bool next(MediaItem* item) {
-        if (this.data == (u8*)0 || this.read >= this.count) {
-            return false;
-        }
-        mut i32 at = this.cursor;
-        item.id = this.take64(at);
-        item.kind = this.take32(at + 8);
-        item.size = this.take64(at + 12);
-        item.width = this.take32(at + 20);
-        item.height = this.take32(at + 24);
-        item.taken_ms = this.take64(at + 28);
-        item.added_s = this.take64(at + 36);
-        item.duration_ms = this.take64(at + 44);
-        item.orientation = this.take32(at + 52);
-        item.bucket_id = this.take64(at + 56);
-        at = at + 64;
-        item.mime = this.text(&at);
-        item.name = this.text(&at);
-        item.bucket = this.text(&at);
-        item.uri = this.text(&at);
-        this.cursor = at;
-        this.read = this.read + 1;
-        return true;
-    }
-
-    public unsafe void release() {
-        if (this.data != (u8*)0) {
-            djinn_media_free(this.data);
-        }
-        this.data = (u8*)0;
-        this.count = 0;
-    }
-}
-
-unsafe static mut u32 media_signal = 0;
-unsafe static mut i32 media_granted = 0;
-unsafe static mut i32 media_results = 0;
-unsafe static mut i32 media_last_request = 0;
-unsafe static mut i32 media_last_result = 0;
-
-// The device's photos and videos (MediaStore): permissions, paged queries, thumbnails, change notifications, deleting and
-// sharing. The system answers some of these later (the permission dialog, the delete confirmation, a change of the media):
-// the host collects those in Media.pump, and Media.version() is a reactive value that changes each time one arrives, so a
-// view or an effect that reads it follows the media.
-struct Media {
-    public const i32 IMAGES = 1;
-    public const i32 VIDEO = 2;
-    public const i32 LOCATION = 4;
-    public const i32 KIND_IMAGE = 1;
-    public const i32 KIND_VIDEO = 3;
-    public const i32 CANCELED = 0;
-    public const i32 DONE = -1;
-
-    static unsafe signal<u32> signal_of() {
-        if (media_signal == 0u) {
-            signal<u32> created = state<u32>(0);
-            media_signal = created.id;
-        }
-        signal<u32> found = { .id = media_signal };
-        return found;
-    }
-
-    // Changes (and so redraws a reader) when a permission answer, a delete result or a change of the media arrived.
-    public static unsafe u32 version() {
-        return Media.signal_of().get();
-    }
-
-    // The media permissions the app holds right now (a mask of IMAGES, VIDEO and LOCATION).
-    public static unsafe i32 permissions() {
+    public unsafe i32 permissions() {
         return djinn_media_permissions();
     }
 
-    // True when all of 'mask' is granted.
-    public static unsafe bool has(i32 mask) {
-        return (djinn_media_permissions() & mask) == mask;
-    }
-
-    // Shows the system permission dialog for 'mask' (READ_MEDIA_IMAGES, READ_MEDIA_VIDEO and ACCESS_MEDIA_LOCATION on API 33
-    // and later, READ_EXTERNAL_STORAGE before). The app's manifest has to declare them (--permission). The answer arrives
-    // through pump: version() changes and Media.granted() holds the mask the user gave.
-    public static unsafe void request_permissions(i32 mask) {
+    // READ_MEDIA_IMAGES, READ_MEDIA_VIDEO and ACCESS_MEDIA_LOCATION on API 33 and later, READ_EXTERNAL_STORAGE before. The
+    // app's manifest has to declare them (--permission, or 'permissions' in djinn.proj).
+    public unsafe void request_permissions(i32 mask) {
         djinn_media_request_permissions(mask);
     }
 
-    // The permissions as of the last answer to request_permissions (permissions() asks the system again).
-    public static unsafe i32 granted() {
-        return media_granted;
-    }
-
-    // How many items match (kinds: IMAGES, VIDEO or both; bucket 0 for all albums).
-    public static unsafe i32 count(i32 kinds, i64 bucket) {
+    public unsafe i32 count(i32 kinds, i64 bucket) {
         return djinn_media_count(kinds, bucket);
     }
 
-    // One page of 'limit' items from 'offset', newest first or oldest first, in one album (bucket id) or all (0). Release the page.
-    public static unsafe MediaPage query(i32 kinds, i32 offset, i32 limit, i64 bucket, bool newest) {
-        mut i32 length = 0;
-        u8* data = djinn_media_query(kinds, offset, limit, bucket, newest ? 1 : 0, &length);
-        mut MediaPage page = { .data = data, .size = length, .count = 0, .cursor = 4, .read = 0 };
-        if (data != (u8*)0 && length >= 4) {
-            memcpy((void*)&page.count, (void*)data, (size_long)4);
-        } else {
-            page.data = (u8*)0;
-        }
-        return page;
+    public unsafe u8* query(i32 kinds, i32 offset, i32 limit, i64 bucket, i32 newest, i32* length) {
+        return djinn_media_query(kinds, offset, limit, bucket, newest, length);
     }
 
-    // What to give Images.acquire to show a thumbnail of the item that fits size x size (the system's own thumbnail: it
-    // decodes off the app thread like any picture). The full picture is Images.acquire(item.uri, ...).
-    public static unsafe str thumbnail(str uri, i32 size) {
-        i8* name = uri.toCString();
-        i8* source = djinn_media_thumb_source(name, size);
-        return str.view(source, (size)strlen(source));
+    public unsafe void release(u8* page) {
+        djinn_media_free(page);
     }
 
-    // A file descriptor for the item's bytes that the caller closes (-1 when it cannot be opened).
-    public static unsafe i32 open(str uri) {
-        i8* name = uri.toCString();
-        return djinn_media_open_fd(name);
+    // The system's own thumbnail: it decodes off the app thread like any picture.
+    public unsafe i8* thumbnail(i8* uri, i32 size) {
+        return djinn_media_thumb_source(uri, size);
     }
 
-    // Starts or stops the notifications for changes of the media: version() changes for each one.
-    public static unsafe void observe(bool on) {
-        djinn_media_observe(on ? 1 : 0);
+    public unsafe i32 open(i8* uri) {
+        return djinn_media_open_fd(uri);
     }
 
-    // Asks the user to delete the items (uris separated by a newline). On API 30 and later the system shows one
-    // confirmation for all of them. 'request' is an id of your choice: result(request) says what happened once it is answered.
-    public static unsafe void delete(str uris, i32 request) {
-        i8* list = uris.toCString();
-        djinn_media_delete(list, request);
+    public unsafe void observe(i32 on) {
+        djinn_media_observe(on);
     }
 
-    // What happened to a request: DONE (-1), CANCELED (0), or 1 while it is not answered.
-    public static unsafe i32 result(i32 request) {
-        if (media_last_request == request && media_results != 0) {
-            return media_last_result;
-        }
-        return 1;
+    // On API 30 and later the system shows one confirmation for all of the items.
+    public unsafe void remove(i8* uris, i32 request) {
+        djinn_media_delete(uris, request);
     }
 
-    // The system share sheet for the items (uris separated by a newline); mime is the type they have in common.
-    public static unsafe void share(str uris, str mime) {
-        i8* list = uris.toCString();
-        i8* kind = mime.toCString();
-        djinn_media_share(list, kind);
+    public unsafe void share(i8* uris, i8* mime) {
+        djinn_media_share(uris, mime);
     }
 
-    // Lets pictures come from the media store: content:// uris and Media.thumbnail sources work in Images.acquire from here on.
+    public unsafe void pick(i32 kinds, i32 multiple, i32 request) {
+        djinn_media_pick(kinds, multiple, request);
+    }
+
+    public unsafe i8* picked(i32 request) {
+        return djinn_media_picked();
+    }
+
+    // Lets pictures come from the media store: content:// uris and thumbnail sources work in Images.acquire from here on.
     public static unsafe void install() {
         djinn_media_install();
     }
@@ -219,7 +77,6 @@ struct Media {
         mut i32 kind = 0;
         mut i32 a = 0;
         mut i32 b = 0;
-        mut bool changed = false;
         mut bool repaint = false;
         while (djinn_media_next_event(&kind, &a, &b) != 0) {
             repaint = true;
@@ -229,19 +86,8 @@ struct Media {
             } else if (kind >= 11 && kind <= 13) {
                 Video.notify(a, kind - 10);
             } else {
-                changed = true;
-                if (kind == 1) {
-                    media_granted = a;
-                } else if (kind == 3) {
-                    media_last_request = a;
-                    media_last_result = b;
-                    media_results = 1;
-                }
+                Media.deliver(kind, a, b);
             }
-        }
-        if (changed) {
-            signal<u32> version = Media.signal_of();
-            version.set(version.peek() + 1u);
         }
         return repaint;
     }

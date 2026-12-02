@@ -133,7 +133,7 @@ public class DjinnActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
-        DjinnMedia.onActivityResult(request, result);
+        DjinnMedia.onActivityResult(request, result, data);
     }
 
     /** Called from the native side. */

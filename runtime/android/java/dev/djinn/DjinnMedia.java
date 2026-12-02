@@ -35,6 +35,7 @@ import java.util.ArrayList;
  */
 public final class DjinnMedia {
     static native void nativeMediaChanged();
+    static native void nativePicked(int request, String uris);
 
     static native void nativePermissionResult(int granted);
 
@@ -352,8 +353,51 @@ public final class DjinnMedia {
     }
 
     /** Called by the activity when a system dialog started by requestDelete is answered. */
-    public static void onActivityResult(int request, int result) {
+    public static void onActivityResult(int request, int result, Intent data) {
+        if (request == pickRequest) {
+            pickRequest = -1;
+            StringBuilder joined = new StringBuilder();
+            if (result == Activity.RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    ClipData clip = data.getClipData();
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        if (joined.length() > 0) joined.append('\n');
+                        joined.append(clip.getItemAt(i).getUri().toString());
+                    }
+                } else if (data.getData() != null) {
+                    joined.append(data.getData().toString());
+                }
+            }
+            nativePicked(request, joined.toString());
+            return;
+        }
         nativeRequestResult(request, result);
+    }
+
+    private static volatile int pickRequest = -1;
+
+    /** The system document picker for photos and videos (kinds: 1 images, 2 video); the answer goes to nativePicked. */
+    public static void pick(final Activity activity, final int kinds, final boolean multiple, final int request) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                open.addCategory(Intent.CATEGORY_OPENABLE);
+                open.setType("*/*");
+                ArrayList<String> types = new ArrayList<String>();
+                if ((kinds & 1) != 0) types.add("image/*");
+                if ((kinds & 2) != 0) types.add("video/*");
+                open.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                open.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
+                pickRequest = request;
+                try {
+                    activity.startActivityForResult(open, request);
+                } catch (Exception error) {
+                    pickRequest = -1;
+                    nativePicked(request, "");
+                }
+            }
+        });
     }
 
     /** The system share sheet for the items (one or several), 'mime' being the common type (image&#47;*, video&#47;*, *&#47;*). */

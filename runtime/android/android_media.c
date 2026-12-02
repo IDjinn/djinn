@@ -145,6 +145,27 @@ JNIEXPORT void JNICALL Java_dev_djinn_DjinnMedia_nativeRequestResult(JNIEnv* e, 
     post(3, (int)request, (int)result);
 }
 
+// The uris of the last pick (newline separated), kept until the next one.
+static char* picked_text = NULL;
+
+JNIEXPORT void JNICALL Java_dev_djinn_DjinnMedia_nativePicked(JNIEnv* e, jclass type, jint request, jstring uris)
+{
+    (void)type;
+    const char* chars = uris ? (*e)->GetStringUTFChars(e, uris, NULL) : NULL;
+    int count = 0;
+    pthread_mutex_lock(&media_lock);
+    free(picked_text);
+    picked_text = chars ? strdup(chars) : strdup("");
+    if (picked_text != NULL && picked_text[0] != 0)
+    {
+        count = 1;
+        for (const char* c = picked_text; *c; c++) if (*c == '\n') count++;
+    }
+    pthread_mutex_unlock(&media_lock);
+    if (chars) (*e)->ReleaseStringUTFChars(e, uris, chars);
+    post(4, (int)request, count);
+}
+
 // ---- calls ----------------------------------------------------------------------------------------------------------
 
 // The media permissions the app holds: 1 images, 2 video, 4 locations of the media.
@@ -318,6 +339,25 @@ void djinn_media_share(const char* uris, const char* mime)
     (*e)->DeleteLocalRef(e, list);
     (*e)->DeleteLocalRef(e, kind);
     failed(e);
+}
+
+// Opens the system picker for photos and videos (kinds: 1 images, 2 video); the answer is an event of kind 4.
+void djinn_media_pick(int kinds, int multiple, int request)
+{
+    JNIEnv* e = env();
+    jobject activity = djinn_android_activity();
+    jclass type = e ? media_class(e) : NULL;
+    if (!type || !activity) return;
+    jmethodID call = method(e, type, "pick", "(Landroid/app/Activity;IZI)V");
+    if (!call) return;
+    (*e)->CallStaticVoidMethod(e, type, call, activity, (jint)kinds, (jboolean)(multiple != 0), (jint)request);
+    failed(e);
+}
+
+// The uris of the last pick, newline separated (valid until the next pick).
+const char* djinn_media_picked(void)
+{
+    return picked_text ? picked_text : "";
 }
 
 // ---- video (dev.djinn.DjinnVideo) -------------------------------------------------------------------------------------
