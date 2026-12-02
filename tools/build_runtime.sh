@@ -133,6 +133,11 @@ done
 image_objects+=("$image_dir/djinn_image.o")
 "$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/image/djinn_image_loader.c" -o "$image_dir/djinn_image_loader.o"
 image_objects+=("$image_dir/djinn_image_loader.o")
+if [ -z "$android" ]; then
+    # the photos and videos of a desktop's Pictures and Videos folders (libs/win32: WinMedia)
+    "$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/desktop/djinn_desktop_media.c" -o "$image_dir/djinn_desktop_media.o"
+    image_objects+=("$image_dir/djinn_desktop_media.o")
+fi
 android_objects=()
 if [ -n "$android" ]; then
     # the UI host shim (looper, window, touch, fonts) and the NDK's native_app_glue, which defines ANativeActivity_onCreate
