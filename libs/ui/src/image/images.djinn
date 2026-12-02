@@ -1,0 +1,601 @@
+import std::types;
+import std::libc;
+
+namespace ui;
+
+public extern "C" {
+    u64 djinn_image_request_file(i8* path, i32 max_width, i32 max_height);
+    u64 djinn_image_request_probe(i8* path);
+    u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height);
+    void djinn_image_cancel(u64 ticket);
+    u64 djinn_image_poll(i32* status, i32* width, i32* height, i32* stored_width, i32* stored_height, u8** pixels);
+    void djinn_image_free(u8* pixels);
+}
+
+unsafe static mut ptr images_system = null;
+
+// A row of pictures in the image area of the atlas: pictures of about the same height share a shelf side by side.
+struct mut ImageShelf {
+    u32 y;
+    u32 height;
+    u32 cursor;
+    u32 live;
+}
+
+// One requested picture: where it is (loading, in the atlas, or failed), its sizes and the nodes waiting for it.
+struct mut ImageEntry {
+    u32 state;
+    u32 hash;
+    i8* key;
+    u32 key_length;
+    u32 want_width;
+    u32 want_height;
+    u64 ticket;
+    u32 width;
+    u32 height;
+    u32 stored_width;
+    u32 stored_height;
+    u32 atlas_x;
+    u32 atlas_y;
+    i32 shelf;
+    u64 used;
+    u32* waiters;
+    u32 waiter_count;
+    u32 waiter_capacity;
+}
+
+struct mut ImageSystem {
+    ImageEntry* entries;
+    ImageShelf* shelves;
+    u32 shelf_count;
+    u32 next_y;
+    u64 frame;
+    u32 version;
+    u32 pending;
+}
+
+// Pictures in the display list. A picture is decoded on a worker thread (PNG, JPEG, WebP, already reduced to the size the
+// element needs and turned upright by its EXIF orientation), copied into the image area of the atlas and drawn as a
+// textured rectangle through the same pipeline as text. The area holds as many pictures as fit; when it is full the
+// least recently drawn ones are dropped (and decoded again when they come back). A picture is asked for by 'acquire' on
+// every frame it is drawn, which also keeps it from being dropped during that frame.
+struct Images {
+    const u32 EMPTY = 0;
+    const u32 LOADING = 1;
+    const u32 READY = 2;
+    const u32 FAILED = 3;
+    const u32 CAPACITY = 512;
+    const u32 SHELVES = 64;
+    const u32 GUTTER = 1;
+    const u32 LIMIT = 1022;
+    const u32 PROBE = 65535;
+
+    static unsafe ImageSystem* system() {
+        if (images_system == null) {
+            images_system = (ptr)__djinn_alloc_zeroed((size_long)sizeof(ImageSystem));
+            ImageSystem* created = (ImageSystem*)images_system;
+            created.entries = (ImageEntry*)__djinn_alloc_zeroed((size_long)(Images.CAPACITY * sizeof(ImageEntry)));
+            created.shelves = (ImageShelf*)__djinn_alloc_zeroed((size_long)(Images.SHELVES * sizeof(ImageShelf)));
+            created.next_y = Fonts.GLYPH_ROWS;
+            created.frame = 1;
+        }
+        return (ImageSystem*)images_system;
+    }
+
+    // Changes with every picture that arrived or was dropped; a host repaints when it moves.
+    public static unsafe u32 version() {
+        return Images.system().version;
+    }
+
+    // How many pictures are still being decoded: a host that sleeps between events wakes up soon while this is above 0.
+    public static unsafe u32 pending() {
+        return Images.system().pending;
+    }
+
+    // Marks the start of a frame: pictures asked for from now on are the ones the frame draws.
+    public static unsafe void begin_frame() {
+        ImageSystem* s = Images.system();
+        s.frame = s.frame + 1;
+    }
+
+    static unsafe u32 hash_of(i8* data, u32 length, u32 width, u32 height) {
+        mut u32w h = 2166136261w;
+        for (mut u32 i = 0; i < length; i = i + 1) {
+            h = (h ^ (u32w)(u8)data[i]) * 16777619w;
+        }
+        h = (h ^ (u32w)width) * 16777619w;
+        h = (h ^ (u32w)height) * 16777619w;
+        return (u32)h;
+    }
+
+    // Sizes are asked for in steps of 64 px, so a small change of the box reuses the same decode.
+    static u32 bucket(u32 value) {
+        mut u32 v = value;
+        if (v > Images.LIMIT) {
+            v = Images.LIMIT;
+        }
+        if (v == 0) {
+            return 0;
+        }
+        return ((v + 63) / 64) * 64;
+    }
+
+    static unsafe u32 find(ImageSystem* s, i8* key, u32 length, u32 width, u32 height) {
+        u32 hash = Images.hash_of(key, length, width, height);
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.state != Images.EMPTY && e.hash == hash && e.want_width == width && e.want_height == height
+                && Texts.same_bytes(e.key, e.key_length, key, length)) {
+                return i + 1;
+            }
+        }
+        return 0;
+    }
+
+    static unsafe u32 free_slot(ImageSystem* s) {
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            if (s.entries[i].state == Images.EMPTY) {
+                return i + 1;
+            }
+        }
+        if (Images.evict(s)) {
+            return Images.free_slot(s);
+        }
+        return 0;
+    }
+
+    // Asks for the picture at a file path (or the key of bytes given to 'acquire_bytes') sized for a box of width x height
+    // px: 0 x 0 keeps the stored size. Returns a handle (never 0 unless the cache is full of pictures drawn this frame).
+    public static unsafe u32 acquire(str source, u32 width, u32 height) {
+        return Images.acquire_from(source, (u8*)0, 0, width, height);
+    }
+
+    // The same for bytes the caller has already (a thumbnail from the media store, a download); 'key' names them.
+    public static unsafe u32 acquire_bytes(str key, u8* data, u32 length, u32 width, u32 height) {
+        return Images.acquire_from(key, data, length, width, height);
+    }
+
+    static unsafe u32 acquire_from(str source, u8* data, u32 length, u32 width, u32 height) {
+        ImageSystem* s = Images.system();
+        u32 w = Images.bucket(width);
+        u32 h = Images.bucket(height);
+        u32 found = Images.find(s, source.data, source.length, w, h);
+        if (found != 0) {
+            s.entries[found - 1].used = s.frame;
+            return found;
+        }
+        u32 slot = Images.free_slot(s);
+        if (slot == 0) {
+            return 0;
+        }
+        ImageEntry* e = &s.entries[slot - 1];
+        e.state = Images.LOADING;
+        e.hash = Images.hash_of(source.data, source.length, w, h);
+        e.key = Texts.copy(source.data, source.length);
+        e.key_length = source.length;
+        e.want_width = w;
+        e.want_height = h;
+        e.used = s.frame;
+        e.shelf = -1;
+        e.waiter_count = 0;
+        mut i32 ask_w = 0;
+        mut i32 ask_h = 0;
+        if (w > 0 && h > 0) {
+            ask_w = (i32)w;
+            ask_h = (i32)h;
+        }
+        e.ticket = 0;
+        if (data != (u8*)0) {
+            e.ticket = djinn_image_request_bytes(data, (size_long)length, ask_w, ask_h);
+        } else {
+            e.ticket = djinn_image_request_file(e.key, ask_w, ask_h);
+        }
+        if (e.ticket == 0) {
+            e.state = Images.FAILED;
+            s.version = s.version + 1;
+        } else {
+            s.pending = s.pending + 1;
+        }
+        return slot;
+    }
+
+    // A picture the program makes itself (a video frame, a canvas): RGBA8 pixels, width x height, named by 'key'. The first
+    // call puts it in the atlas; later calls with pixels replace them in place (same size), so a changing picture costs
+    // one copy. With null pixels it only looks the picture up (0 when it is not in the atlas, e.g. evicted).
+    public static unsafe u32 acquire_pixels(str key, u8* pixels, u32 width, u32 height) {
+        ImageSystem* s = Images.system();
+        if (width == 0 || height == 0 || width > Images.LIMIT || height > Images.LIMIT) {
+            return 0;
+        }
+        u32 found = Images.find(s, key.data, key.length, width, height);
+        if (found != 0) {
+            ImageEntry* e = &s.entries[found - 1];
+            e.used = s.frame;
+            if (pixels != (u8*)0 && e.state == Images.READY) {
+                Images.store(Fonts.atlas(), pixels, width, height, e.atlas_x, e.atlas_y);
+                s.version = s.version + 1;
+            }
+            return found;
+        }
+        if (pixels == (u8*)0) {
+            return 0;
+        }
+        u32 slot = Images.free_slot(s);
+        if (slot == 0) {
+            return 0;
+        }
+        mut u32 x = 0;
+        mut u32 y = 0;
+        mut i32 shelf = Images.place(s, width + 2, height + 2, &x, &y);
+        while (shelf < 0 && Images.evict(s)) {
+            shelf = Images.place(s, width + 2, height + 2, &x, &y);
+        }
+        if (shelf < 0) {
+            return 0;
+        }
+        ImageEntry* e = &s.entries[slot - 1];
+        e.hash = Images.hash_of(key.data, key.length, width, height);
+        e.key = Texts.copy(key.data, key.length);
+        e.key_length = key.length;
+        e.want_width = width;
+        e.want_height = height;
+        e.used = s.frame;
+        e.waiter_count = 0;
+        e.ticket = 0;
+        e.width = width;
+        e.height = height;
+        e.stored_width = width;
+        e.stored_height = height;
+        e.atlas_x = x;
+        e.atlas_y = y;
+        e.shelf = shelf;
+        Images.store(Fonts.atlas(), pixels, width, height, x, y);
+        e.state = Images.READY;
+        s.version = s.version + 1;
+        return slot;
+    }
+
+    // The size a picture is shown at by default (its own size, after the EXIF orientation), for layout. False while it is not
+    // known: the first call reads just the header on a worker, and 'node' is told (it restyles) when the size arrived.
+    public static unsafe bool natural(str source, u32 node, u32* width, u32* height) {
+        ImageSystem* s = Images.system();
+        mut u32 found = Images.find(s, source.data, source.length, Images.PROBE, Images.PROBE);
+        if (found == 0) {
+            u32 slot = Images.free_slot(s);
+            if (slot == 0) {
+                return false;
+            }
+            ImageEntry* e = &s.entries[slot - 1];
+            e.state = Images.LOADING;
+            e.hash = Images.hash_of(source.data, source.length, Images.PROBE, Images.PROBE);
+            e.key = Texts.copy(source.data, source.length);
+            e.key_length = source.length;
+            e.want_width = Images.PROBE;
+            e.want_height = Images.PROBE;
+            e.used = s.frame;
+            e.shelf = -1;
+            e.waiter_count = 0;
+            e.ticket = djinn_image_request_probe(e.key);
+            if (e.ticket == 0) {
+                e.state = Images.FAILED;
+            } else {
+                s.pending = s.pending + 1;
+            }
+            found = slot;
+        }
+        ImageEntry* entry = &s.entries[found - 1];
+        entry.used = s.frame;
+        if (entry.state == Images.READY) {
+            *width = entry.stored_width;
+            *height = entry.stored_height;
+            return true;
+        }
+        Images.watch(found, node);
+        return false;
+    }
+
+    public static unsafe bool is_ready(u32 handle) {
+        return handle != 0 && Images.system().entries[handle - 1].state == Images.READY;
+    }
+
+    public static unsafe bool is_loading(u32 handle) {
+        return handle != 0 && Images.system().entries[handle - 1].state == Images.LOADING;
+    }
+
+    public static unsafe bool is_failed(u32 handle) {
+        return handle == 0 || Images.system().entries[handle - 1].state == Images.FAILED;
+    }
+
+    // The size of the picture itself (known once it was decoded), 0 before.
+    public static unsafe u32 stored_width(u32 handle) {
+        if (handle == 0) {
+            return 0;
+        }
+        return Images.system().entries[handle - 1].stored_width;
+    }
+
+    public static unsafe u32 stored_height(u32 handle) {
+        if (handle == 0) {
+            return 0;
+        }
+        return Images.system().entries[handle - 1].stored_height;
+    }
+
+    // The size of the decoded pixels in the atlas.
+    public static unsafe u32 width(u32 handle) {
+        if (handle == 0) {
+            return 0;
+        }
+        return Images.system().entries[handle - 1].width;
+    }
+
+    public static unsafe u32 height(u32 handle) {
+        if (handle == 0) {
+            return 0;
+        }
+        return Images.system().entries[handle - 1].height;
+    }
+
+    // The atlas rectangle of a ready picture as texture coordinates: left, top, right, bottom (0..1).
+    public static unsafe void uv(u32 handle, f32* left, f32* top, f32* right, f32* bottom) {
+        ImageEntry* e = &Images.system().entries[handle - 1];
+        f32 atlas = (f32)Fonts.ATLAS;
+        *left = (f32)(e.atlas_x + Images.GUTTER) / atlas;
+        *top = (f32)(e.atlas_y + Images.GUTTER) / atlas;
+        *right = (f32)(e.atlas_x + Images.GUTTER + e.width) / atlas;
+        *bottom = (f32)(e.atlas_y + Images.GUTTER + e.height) / atlas;
+    }
+
+    // Asks to be told (the 'load' or 'error' event on 'node', and a repaint) when the picture arrives.
+    public static unsafe void watch(u32 handle, u32 node) {
+        if (handle == 0) {
+            return;
+        }
+        ImageEntry* e = &Images.system().entries[handle - 1];
+        if (e.state != Images.LOADING) {
+            return;
+        }
+        for (mut u32 i = 0; i < e.waiter_count; i = i + 1) {
+            if (e.waiters[i] == node) {
+                return;
+            }
+        }
+        if (e.waiter_count == e.waiter_capacity) {
+            mut u32 grown = e.waiter_capacity * 2;
+            if (grown < 4) {
+                grown = 4;
+            }
+            e.waiters = (u32*)__djinn_realloc((void*)e.waiters, (size_long)(grown * 4));
+            e.waiter_capacity = grown;
+        }
+        e.waiters[e.waiter_count] = node;
+        e.waiter_count = e.waiter_count + 1;
+    }
+
+    static unsafe void drop_entry(ImageSystem* s, ImageEntry* e) {
+        if (e.state == Images.LOADING) {
+            djinn_image_cancel(e.ticket);
+            if (s.pending > 0) {
+                s.pending = s.pending - 1;
+            }
+        }
+        if (e.shelf >= 0) {
+            ImageShelf* shelf = &s.shelves[e.shelf];
+            if (shelf.live > 0) {
+                shelf.live = shelf.live - 1;
+            }
+            Images.trim(s);
+        }
+        __djinn_free((void*)e.key);
+        __djinn_free((void*)e.waiters);
+        e.key = (i8*)0;
+        e.waiters = (u32*)0;
+        e.waiter_count = 0;
+        e.waiter_capacity = 0;
+        e.state = Images.EMPTY;
+        e.shelf = -1;
+        s.version = s.version + 1;
+    }
+
+    // Drops the least recently drawn picture that the current frame did not ask for. False when there is none.
+    static unsafe bool evict(ImageSystem* s) {
+        mut u32 victim = 0;
+        mut u64 oldest = s.frame;
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.state != Images.EMPTY && e.used < oldest) {
+                oldest = e.used;
+                victim = i + 1;
+            }
+        }
+        if (victim == 0) {
+            return false;
+        }
+        Images.drop_entry(s, &s.entries[victim - 1]);
+        return true;
+    }
+
+    // Empty shelves at the end of the area go back to the free space below it.
+    static unsafe void trim(ImageSystem* s) {
+        while (s.shelf_count > 0 && s.shelves[s.shelf_count - 1].live == 0) {
+            s.next_y = s.shelves[s.shelf_count - 1].y;
+            s.shelf_count = s.shelf_count - 1;
+        }
+    }
+
+    // A spot of width x height px (gutter included) in the image area: the shelf index, and the corner in x and y.
+    static unsafe i32 place(ImageSystem* s, u32 width, u32 height, u32* x, u32* y) {
+        Atlas* atlas = Fonts.atlas();
+        if (width > atlas.width || height > atlas.height - Fonts.GLYPH_ROWS) {
+            return -1;
+        }
+        for (mut u32 i = 0; i < s.shelf_count; i = i + 1) {
+            ImageShelf* shelf = &s.shelves[i];
+            if (shelf.live == 0) {
+                shelf.cursor = 0;
+            }
+            if (shelf.height >= height && shelf.height <= height * 2 && shelf.cursor + width <= atlas.width) {
+                *x = shelf.cursor;
+                *y = shelf.y;
+                shelf.cursor = shelf.cursor + width;
+                shelf.live = shelf.live + 1;
+                return (i32)i;
+            }
+        }
+        if (s.shelf_count < Images.SHELVES && s.next_y + height <= atlas.height) {
+            ImageShelf* shelf = &s.shelves[s.shelf_count];
+            shelf.y = s.next_y;
+            shelf.height = height;
+            shelf.cursor = width;
+            shelf.live = 1;
+            *x = 0;
+            *y = shelf.y;
+            s.next_y = s.next_y + height;
+            s.shelf_count = s.shelf_count + 1;
+            return (i32)(s.shelf_count - 1);
+        }
+        return -1;
+    }
+
+    // Copies the pixels into the atlas with a one pixel border that repeats the edge, so sampling never meets a neighbour.
+    static unsafe void store(Atlas* atlas, u8* pixels, u32 width, u32 height, u32 x, u32 y) {
+        for (mut u32 row = 0; row < height + 2; row = row + 1) {
+            mut u32 source_row = row;
+            if (source_row > 0) {
+                source_row = source_row - 1;
+            }
+            if (source_row >= height) {
+                source_row = height - 1;
+            }
+            u8* from = pixels + (size_long)(source_row * width * 4);
+            u8* to = atlas.pixels + (size_long)(((y + row) * atlas.width + x) * 4);
+            memcpy((void*)(to + 4), (void*)from, (size_long)(width * 4));
+            memcpy((void*)to, (void*)from, 4);
+            memcpy((void*)(to + (size_long)((width + 1) * 4)), (void*)(from + (size_long)((width - 1) * 4)), 4);
+        }
+        Fonts.mark(atlas, y, y + height + 2);
+    }
+
+    static unsafe ImageEntry* by_ticket(ImageSystem* s, u64 ticket) {
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            if (s.entries[i].state == Images.LOADING && s.entries[i].ticket == ticket) {
+                return &s.entries[i];
+            }
+        }
+        return (ImageEntry*)0;
+    }
+
+    // Tells the nodes that waited for a picture: they get 'data-image' (a restyle, since an <img> may take its size from it)
+    // and, for a picture itself (not the read of its size), the 'load' or 'error' event.
+    static unsafe void announce(ImageEntry* e, bool loaded) {
+        bool size_only = e.want_width == Images.PROBE;
+        mut str state = "error";
+        if (loaded && size_only) {
+            state = "size";
+        } else if (loaded) {
+            state = "ready";
+        }
+        u32 count = e.waiter_count;
+        e.waiter_count = 0;
+        for (mut u32 i = 0; i < count; i = i + 1) {
+            u32 node = e.waiters[i];
+            bool settled = size_only && Texts.same(Dom.attr(node, "data-image"), "ready");
+            if ((!size_only || loaded) && !settled) {
+                Dom.set_attr(node, "data-image", state.data, state.length);
+            }
+            if (size_only) {
+                continue;
+            }
+            if (loaded) {
+                Dom.dispatch(node, "load");
+            } else {
+                Dom.dispatch(node, "error");
+            }
+        }
+    }
+
+    // Takes the pictures the workers finished (call it between frames, on the UI thread). True when any arrived.
+    public static unsafe bool pump() {
+        ImageSystem* s = Images.system();
+        mut bool any = false;
+        mut i32 status = 0;
+        mut i32 width = 0;
+        mut i32 height = 0;
+        mut i32 stored_width = 0;
+        mut i32 stored_height = 0;
+        mut u8* pixels = (u8*)0;
+        while (true) {
+            u64 ticket = djinn_image_poll(&status, &width, &height, &stored_width, &stored_height, &pixels);
+            if (ticket == 0) {
+                break;
+            }
+            ImageEntry* e = Images.by_ticket(s, ticket);
+            if (e == (ImageEntry*)0) {
+                djinn_image_free(pixels);
+                continue;
+            }
+            if (s.pending > 0) {
+                s.pending = s.pending - 1;
+            }
+            e.stored_width = (u32)stored_width;
+            e.stored_height = (u32)stored_height;
+            mut bool loaded = false;
+            if (status == 4) {
+                loaded = true;
+            } else if (status == 1 && pixels != (u8*)0 && width > 0 && height > 0) {
+                u32 w = (u32)width;
+                u32 h = (u32)height;
+                mut u32 x = 0;
+                mut u32 y = 0;
+                mut i32 shelf = Images.place(s, w + 2, h + 2, &x, &y);
+                while (shelf < 0 && Images.evict(s)) {
+                    shelf = Images.place(s, w + 2, h + 2, &x, &y);
+                }
+                if (shelf >= 0) {
+                    Images.store(Fonts.atlas(), pixels, w, h, x, y);
+                    e.width = w;
+                    e.height = h;
+                    e.atlas_x = x;
+                    e.atlas_y = y;
+                    e.shelf = shelf;
+                    loaded = true;
+                }
+            }
+            if (pixels != (u8*)0) {
+                djinn_image_free(pixels);
+                pixels = (u8*)0;
+            }
+            if (loaded) {
+                e.state = Images.READY;
+            } else {
+                e.state = Images.FAILED;
+            }
+            s.version = s.version + 1;
+            any = true;
+            Images.announce(e, loaded);
+        }
+        return any;
+    }
+
+    // Takes pictures until none is being decoded (a still frame that must show them, a test). Gives up after a few seconds.
+    public static unsafe void settle() {
+        for (mut u32 spin = 0; spin < 200000000; spin = spin + 1) {
+            Images.pump();
+            if (Images.system().pending == 0) {
+                return;
+            }
+        }
+    }
+
+    // Forgets every picture (tests, and a host that lost its window).
+    public static unsafe void clear() {
+        ImageSystem* s = Images.system();
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            if (s.entries[i].state != Images.EMPTY) {
+                Images.drop_entry(s, &s.entries[i]);
+            }
+        }
+        s.shelf_count = 0;
+        s.next_y = Fonts.GLYPH_ROWS;
+    }
+}

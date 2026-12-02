@@ -124,6 +124,18 @@ public class DjinnActivity extends NativeActivity {
         nativeInsets(left, top, right, bottom);
     }
 
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        DjinnMedia.onPermissionResult(this, request);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        DjinnMedia.onActivityResult(request, result);
+    }
+
     /** Called from the native side. */
     public void showKeyboard() {
         runOnUiThread(new Runnable() {

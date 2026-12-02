@@ -111,3 +111,52 @@ if [ -n "$adb_tool" ] && "$adb_tool" get-state > /dev/null 2>&1; then
     "$adb_tool" uninstall dev.djinn.hello > /dev/null
     echo "ok android app ran on device"
 fi
+
+# the media store: an app that lists the device's pictures with the system's thumbnails. On a device a picture is put in the
+# gallery, the permission is granted and the app must log that it listed it (permission, query and thumbnails worked)
+DJINNC="$compiler" DJINN_HOST_RUNTIME_LIB="$host_runtime" bash tools/android_build.sh examples/android-media --out "$out/media"     --abi "$abi" --apk --package dev.djinn.media > "$out/media.log" 2>&1 || { tail -20 "$out/media.log"; fail "building the media app"; }
+media_apk="$out/media/android-media-$abi.apk"
+[ -s "$media_apk" ] || fail "no media APK"
+echo "ok android media app built ($abi)"
+if [ -n "$adb_tool" ] && "$adb_tool" get-state > /dev/null 2>&1; then
+    export MSYS_NO_PATHCONV=1
+    media_file="$media_apk"
+    if command -v cygpath > /dev/null 2>&1; then media_file="$(cygpath -m "$media_apk")"; fi
+    echo "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAQABgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDPooorhPqAooooA//Z" | base64 -d > "$out/seed.jpg"
+    seed="$out/seed.jpg"
+    if command -v cygpath > /dev/null 2>&1; then seed="$(cygpath -m "$seed")"; fi
+    "$adb_tool" push "$seed" /sdcard/Pictures/djinn_test_seed.jpg > /dev/null
+    "$adb_tool" shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/djinn_test_seed.jpg > /dev/null
+    # a real video with motion: the screen recorded while it scrolls
+    "$adb_tool" shell am start -a android.settings.SETTINGS > /dev/null 2>&1 || true
+    ("$adb_tool" shell screenrecord --time-limit 5 --size 360x800 /sdcard/Movies/djinn_test_motion.mp4 &) 2>/dev/null
+    sleep 1
+    for _ in 1 2 3; do
+        "$adb_tool" shell input swipe 540 1800 540 600 400
+        "$adb_tool" shell input swipe 540 600 540 1800 400
+    done
+    sleep 3
+    "$adb_tool" shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Movies/djinn_test_motion.mp4 > /dev/null
+    sleep 2
+    "$adb_tool" uninstall dev.djinn.media > /dev/null 2>&1 || true
+    "$adb_tool" install -r "$media_file" > /dev/null || fail "install the media app"
+    "$adb_tool" shell pm grant dev.djinn.media android.permission.READ_MEDIA_IMAGES
+    "$adb_tool" logcat -c
+    "$adb_tool" shell am start -n dev.djinn.media/dev.djinn.DjinnActivity > /dev/null
+    listed=0
+    for _ in $(seq 1 20); do
+        if "$adb_tool" logcat -d -s djinn:I | grep -q "media: listed"; then listed=1; break; fi
+        sleep 1
+    done
+    played=0
+    for _ in $(seq 1 15); do
+        if "$adb_tool" logcat -d -s djinn:I | grep -q "video: playing"; then played=1; break; fi
+        sleep 1
+    done
+    "$adb_tool" uninstall dev.djinn.media > /dev/null
+    "$adb_tool" shell rm -f /sdcard/Pictures/djinn_test_seed.jpg /sdcard/Movies/djinn_test_motion.mp4
+    [ "$listed" = 1 ] || fail "the media app did not list the pictures"
+    echo "ok android media app listed the pictures on device"
+    [ "$played" = 1 ] || fail "the media app did not play the video"
+    echo "ok android media app played a video on device"
+fi

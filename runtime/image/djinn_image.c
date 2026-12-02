@@ -1,0 +1,328 @@
+// Image decoding for the UI: PNG (stb_image), JPEG (libjpeg-turbo) and WebP (libwebp), with decode-time downscaling
+// and the EXIF orientation applied. Thread safe: no global state, so it can run off the UI thread.
+#include "djinn_image.h"
+
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#include "../third_party/stb/stb_image.h"
+
+#include "../third_party/libjpeg-turbo/jpeglib.h"
+#include "../third_party/libwebp/src/webp/decode.h"
+
+// A larger image is refused before any pixel memory is allocated (about 400 MB of RGBA).
+#define DJINN_IMAGE_MAX_PIXELS ((int64_t)100000000)
+
+static int is_png(const uint8_t* d, size_t n)
+{
+    static const uint8_t magic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    return n >= 8 && memcmp(d, magic, 8) == 0;
+}
+
+static int is_jpeg(const uint8_t* d, size_t n) { return n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF; }
+
+static int is_webp(const uint8_t* d, size_t n) { return n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0; }
+
+static uint32_t rd16(const uint8_t* p, int big) { return big ? (uint32_t)(p[0] << 8 | p[1]) : (uint32_t)(p[1] << 8 | p[0]); }
+
+static uint32_t rd32(const uint8_t* p, int big)
+{
+    return big ? ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3])
+               : ((uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]);
+}
+
+// The orientation tag (0x0112) of the first IFD of an Exif APP1 payload (libjpeg-turbo found the segment); 1 when absent or malformed.
+static int exif_orientation(const uint8_t* seg, size_t seg_size)
+{
+    if (seg_size < 14 || memcmp(seg, "Exif\0\0", 6) != 0) return 1;
+    const uint8_t* tiff = seg + 6;
+    size_t tiff_size = seg_size - 6;
+    int big;
+    if (tiff[0] == 'M' && tiff[1] == 'M') big = 1;
+    else if (tiff[0] == 'I' && tiff[1] == 'I') big = 0;
+    else return 1;
+    uint32_t ifd = rd32(tiff + 4, big);
+    if ((size_t)ifd + 2 > tiff_size) return 1;
+    uint32_t count = rd16(tiff + ifd, big);
+    for (uint32_t k = 0; k < count; k++) {
+        size_t at = (size_t)ifd + 2 + (size_t)k * 12;
+        if (at + 12 > tiff_size) return 1;
+        if (rd16(tiff + at, big) == 0x0112) {
+            uint32_t value = rd16(tiff + at + 8, big);
+            return (value >= 1 && value <= 8) ? (int)value : 1;
+        }
+    }
+    return 1;
+}
+
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf escape;
+} jpeg_failure;
+
+static void jpeg_fail(j_common_ptr cinfo) { longjmp(((jpeg_failure*)cinfo->err)->escape, 1); }
+
+static void jpeg_quiet(j_common_ptr cinfo, int level) { (void)cinfo; (void)level; }
+
+static int probe_jpeg(const uint8_t* data, size_t size, int* width, int* height, int* orientation)
+{
+    struct jpeg_decompress_struct cinfo;
+    jpeg_failure failure;
+    cinfo.err = jpeg_std_error(&failure.pub);
+    failure.pub.error_exit = jpeg_fail;
+    failure.pub.emit_message = jpeg_quiet;
+    if (setjmp(failure.escape)) {
+        jpeg_destroy_decompress(&cinfo);
+        return 0;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, (unsigned long)size);
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
+    jpeg_read_header(&cinfo, TRUE);
+    *width = (int)cinfo.image_width;
+    *height = (int)cinfo.image_height;
+    *orientation = 1;
+    for (jpeg_saved_marker_ptr m = cinfo.marker_list; m != NULL; m = m->next) {
+        if (m->marker == JPEG_APP0 + 1 && exif_orientation(m->data, m->data_length) > 1) {
+            *orientation = exif_orientation(m->data, m->data_length);
+            break;
+        }
+    }
+    jpeg_destroy_decompress(&cinfo);
+    return 1;
+}
+
+int djinn_image_probe(const uint8_t* data, size_t size, int* width, int* height, int* orientation)
+{
+    int w = 0, h = 0, o = 1, format = DJINN_IMAGE_UNKNOWN;
+    if (data == NULL) return DJINN_IMAGE_UNKNOWN;
+    if (is_png(data, size)) {
+        int comp;
+        if (stbi_info_from_memory(data, (int)size, &w, &h, &comp)) format = DJINN_IMAGE_PNG;
+    } else if (is_jpeg(data, size)) {
+        if (probe_jpeg(data, size, &w, &h, &o)) format = DJINN_IMAGE_JPEG;
+    } else if (is_webp(data, size)) {
+        if (WebPGetInfo(data, size, &w, &h)) format = DJINN_IMAGE_WEBP;
+    }
+    if (format == DJINN_IMAGE_UNKNOWN) return format;
+    if (w <= 0 || h <= 0 || (int64_t)w * h > DJINN_IMAGE_MAX_PIXELS) return DJINN_IMAGE_UNKNOWN;
+    if (width) *width = w;
+    if (height) *height = h;
+    if (orientation) *orientation = o;
+    return format;
+}
+
+// The size to decode to, never an upscale. Positive limits cover max_width x max_height (the image is at least that big
+// in both directions, which is what a "cover" crop needs); negative limits fit inside -max_width x -max_height.
+static void target_size(int w, int h, int max_w, int max_h, int* out_w, int* out_h)
+{
+    *out_w = w;
+    *out_h = h;
+    if (max_w == 0 || max_h == 0) return;
+    int fit = max_w < 0 || max_h < 0;
+    if (max_w < 0) max_w = -max_w;
+    if (max_h < 0) max_h = -max_h;
+    double rw = (double)max_w / (double)w;
+    double rh = (double)max_h / (double)h;
+    double r = fit ? (rw < rh ? rw : rh) : (rw > rh ? rw : rh);
+    if (r >= 1.0) return;
+    int tw = (int)(w * r + 0.999999);
+    int th = (int)(h * r + 0.999999);
+    if (fit) {
+        if (tw > max_w) tw = max_w;
+        if (th > max_h) th = max_h;
+    }
+    *out_w = tw < 1 ? 1 : tw;
+    *out_h = th < 1 ? 1 : th;
+}
+
+static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
+{
+    struct jpeg_decompress_struct cinfo;
+    jpeg_failure failure;
+    uint8_t* volatile pixels = NULL;
+    cinfo.err = jpeg_std_error(&failure.pub);
+    failure.pub.error_exit = jpeg_fail;
+    failure.pub.emit_message = jpeg_quiet;
+    if (setjmp(failure.escape)) {
+        jpeg_destroy_decompress(&cinfo);
+        free(pixels);
+        return NULL;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, (unsigned long)size);
+    jpeg_read_header(&cinfo, TRUE);
+    if (cinfo.data_precision != 8) jpeg_fail((j_common_ptr)&cinfo);
+    if (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK) jpeg_fail((j_common_ptr)&cinfo);
+    cinfo.out_color_space = JCS_EXT_RGBA;
+    int want_w, want_h;
+    target_size((int)cinfo.image_width, (int)cinfo.image_height, max_w, max_h, &want_w, &want_h);
+    unsigned denom = 1;
+    for (unsigned candidate = 8; candidate > 1; candidate /= 2) {
+        if ((cinfo.image_width + candidate - 1) / candidate >= (unsigned)want_w && (cinfo.image_height + candidate - 1) / candidate >= (unsigned)want_h) {
+            denom = candidate;
+            break;
+        }
+    }
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = denom;
+    jpeg_start_decompress(&cinfo);
+    int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
+    pixels = (uint8_t*)malloc((size_t)w * (size_t)h * 4);
+    if (pixels == NULL) jpeg_fail((j_common_ptr)&cinfo);
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row = pixels + (size_t)cinfo.output_scanline * (size_t)w * 4;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    *width = w;
+    *height = h;
+    return pixels;
+}
+
+static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
+{
+    WebPDecoderConfig config;
+    if (!WebPInitDecoderConfig(&config)) return NULL;
+    if (WebPGetFeatures(data, size, &config.input) != VP8_STATUS_OK) return NULL;
+    int w = config.input.width, h = config.input.height;
+    int want_w, want_h;
+    target_size(w, h, max_w, max_h, &want_w, &want_h);
+    config.output.colorspace = MODE_RGBA;
+    if (want_w != w || want_h != h) {
+        config.options.use_scaling = 1;
+        config.options.scaled_width = want_w;
+        config.options.scaled_height = want_h;
+        w = want_w;
+        h = want_h;
+    }
+    config.options.use_threads = 0;
+    if (WebPDecode(data, size, &config) != VP8_STATUS_OK) {
+        WebPFreeDecBuffer(&config.output);
+        return NULL;
+    }
+    *width = w;
+    *height = h;
+    return config.output.u.RGBA.rgba;
+}
+
+// Area average (weighted by alpha) down to dw x dh.
+static uint8_t* reduce(uint8_t* src, int sw, int sh, int dw, int dh)
+{
+    uint8_t* dst = (uint8_t*)malloc((size_t)dw * (size_t)dh * 4);
+    if (dst == NULL) return NULL;
+    for (int y = 0; y < dh; y++) {
+        int y0 = (int)((int64_t)y * sh / dh);
+        int y1 = (int)((int64_t)(y + 1) * sh / dh);
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int x = 0; x < dw; x++) {
+            int x0 = (int)((int64_t)x * sw / dw);
+            int x1 = (int)((int64_t)(x + 1) * sw / dw);
+            if (x1 <= x0) x1 = x0 + 1;
+            uint64_t r = 0, g = 0, b = 0, a = 0, count = 0;
+            for (int j = y0; j < y1; j++) {
+                const uint8_t* p = src + ((size_t)j * (size_t)sw + (size_t)x0) * 4;
+                for (int i = x0; i < x1; i++, p += 4) {
+                    r += (uint64_t)p[0] * p[3];
+                    g += (uint64_t)p[1] * p[3];
+                    b += (uint64_t)p[2] * p[3];
+                    a += p[3];
+                    count++;
+                }
+            }
+            uint8_t* q = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4;
+            if (a == 0) {
+                q[0] = q[1] = q[2] = q[3] = 0;
+            } else {
+                q[0] = (uint8_t)(r / a);
+                q[1] = (uint8_t)(g / a);
+                q[2] = (uint8_t)(b / a);
+                q[3] = (uint8_t)(a / count);
+            }
+        }
+    }
+    return dst;
+}
+
+// Rotates and flips the pixels so that the image is upright for an EXIF orientation 2..8.
+static uint8_t* orient(uint8_t* src, int w, int h, int orientation, int* out_w, int* out_h)
+{
+    int swap = orientation >= 5;
+    int nw = swap ? h : w, nh = swap ? w : h;
+    uint8_t* dst = (uint8_t*)malloc((size_t)nw * (size_t)nh * 4);
+    if (dst == NULL) return NULL;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int dx, dy;
+            switch (orientation) {
+                case 2: dx = w - 1 - x; dy = y; break;
+                case 3: dx = w - 1 - x; dy = h - 1 - y; break;
+                case 4: dx = x; dy = h - 1 - y; break;
+                case 5: dx = y; dy = x; break;
+                case 6: dx = h - 1 - y; dy = x; break;
+                case 7: dx = h - 1 - y; dy = w - 1 - x; break;
+                default: dx = y; dy = w - 1 - x; break;
+            }
+            memcpy(dst + ((size_t)dy * (size_t)nw + (size_t)dx) * 4, src + ((size_t)y * (size_t)w + (size_t)x) * 4, 4);
+        }
+    }
+    *out_w = nw;
+    *out_h = nh;
+    return dst;
+}
+
+uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
+{
+    int w = 0, h = 0, orientation = 1;
+    int format = djinn_image_probe(data, size, &w, &h, &orientation);
+    if (format == DJINN_IMAGE_UNKNOWN || w <= 0 || h <= 0) return NULL;
+    if (orientation >= 5) {
+        int t = max_width;
+        max_width = max_height;
+        max_height = t;
+    }
+    uint8_t* pixels = NULL;
+    int dw = 0, dh = 0;
+    if (format == DJINN_IMAGE_JPEG) {
+        pixels = decode_jpeg(data, size, max_width, max_height, &dw, &dh);
+    } else if (format == DJINN_IMAGE_WEBP) {
+        pixels = decode_webp(data, size, max_width, max_height, &dw, &dh);
+    } else {
+        int comp;
+        pixels = stbi_load_from_memory(data, (int)size, &dw, &dh, &comp, 4);
+        if (pixels != NULL) {
+            int want_w, want_h;
+            target_size(dw, dh, max_width, max_height, &want_w, &want_h);
+            if (want_w != dw || want_h != dh) {
+                uint8_t* smaller = reduce(pixels, dw, dh, want_w, want_h);
+                stbi_image_free(pixels);
+                pixels = smaller;
+                dw = want_w;
+                dh = want_h;
+            }
+        }
+    }
+    if (pixels == NULL) return NULL;
+    if (orientation > 1) {
+        int nw, nh;
+        uint8_t* upright = orient(pixels, dw, dh, orientation, &nw, &nh);
+        free(pixels);
+        if (upright == NULL) return NULL;
+        pixels = upright;
+        dw = nw;
+        dh = nh;
+    }
+    *width = dw;
+    *height = dh;
+    return pixels;
+}
+
+void djinn_image_free(uint8_t* pixels) { free(pixels); }

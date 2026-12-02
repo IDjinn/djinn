@@ -525,6 +525,80 @@ out again without the strip of the page bar. `scrollbar-color` colors the thumb 
 bars everywhere with the control border color as the thumb. Thumbs (the page's too) can be dragged and a click on the
 track pages.
 
+## Images
+
+`<img src="path">` and `background-image: url("path")` draw PNG, JPEG and WebP pictures, in the Vulkan renderer and in
+`SoftRaster` alike (`src/image`). The decoders are stb_image (PNG), libjpeg-turbo (JPEG, 8 bit, no SIMD) and libwebp
+(`runtime/third_party`, built into the runtime library by `tools/build_runtime.sh`; the code that drives them is
+`runtime/image`).
+
+- **Off the UI thread.** A picture is read and decoded by two worker threads (`djinn_image_request_*`); the host takes the
+  finished ones between frames with `Images.pump()` and repaints when `Images.version()` moves. While one is loading
+  the element shows its own background (the placeholder); a failed picture leaves it too.
+- **Decoded at the size it is shown.** `Images.acquire(src, width, height)` asks for the box size (in steps of 64 px, capped
+  at 1022): a JPEG is scaled by 1/2, 1/4 or 1/8 while decoding, a WebP by the decoder and a PNG after decoding, so a
+  12 MP photo becomes a tile-sized bitmap and never a 48 MB one. The EXIF orientation of a JPEG is applied.
+- **One atlas.** The glyph atlas is RGBA8 now (2048 x 2048, glyphs in the top 1024 rows as white with coverage in alpha);
+  pictures live in the rows below it, in shelves with a one pixel repeated border. When the area is full the least
+  recently drawn pictures are dropped (`Images.CAPACITY` pictures at most) and decoded again when they come back.
+  Vulkan uploads only the rows that changed.
+- **CSS.** `object-fit` (`fill`, `contain`, `cover`, `none`, `scale-down`), `object-position`, `background-image`,
+  `background-size` (`cover`, `contain`, `auto`), `background-position` (keywords and percentages) and `border-radius`
+  (the picture is clipped by the rounded box when it fills it). An `<img>` is inline-block; without a CSS size it takes
+  the `width`/`height` attributes and then the size of the picture (read from the header on a worker, `Images.natural`),
+  and the missing side follows its aspect ratio. A URL needs quotes in `url("...")`.
+- **Events.** `on_load` and `on_error` (the `load` and `error` events) run on the element that asked for the picture, and
+  it gets `data-image="ready"` or `"error"`.
+- **Sources.** A file path, or bytes the app has (`Images.acquire_bytes(key, data, length, w, h)`). Content URIs of
+  Android's media store are not read yet.
+
+Limits: the sampler is nearest (a picture is decoded near the size it is drawn at, so it is not visibly blocky, but
+`object-fit` scaling is not filtered), no animated WebP or GIF, no CMYK JPEG, no color profiles.
+
+## Media store (Android)
+
+`libs/android` gives a program the device's photos and videos (`MediaStore`) through `Media`, over a JNI shim
+(`runtime/android/android_media.c`) and `dev.djinn.DjinnMedia`. List the permissions in `djinn.proj`
+(`android: permissions: ["android.permission.READ_MEDIA_IMAGES", ...]`, passed to the manifest by `tools/android_build.sh`).
+
+```
+Media.request_permissions(Media.IMAGES | Media.VIDEO);   // the system dialog; the answer bumps Media.version()
+MediaPage page = Media.query(Media.IMAGES, 0, 60, 0, true);  // kinds, offset, limit, bucket (0: all), newest first
+MediaItem item = { ... };
+while (page.next(&item)) { /* id, uri, mime, size, width, height, taken_ms, duration_ms, bucket, orientation */ }
+page.release();
+<img src={Media.thumbnail(item.uri, 256)}/>               // the system thumbnail, decoded off the app thread
+Media.observe(true);                                      // a ContentObserver: every change bumps Media.version()
+Media.delete(uris, request);                              // MediaStore.createDeleteRequest: the system asks the user once
+Media.share(uris, "image/*");                             // the share sheet
+```
+
+`Media.version()` is a reactive value: an `effect` that reads it re-runs after a permission answer, a delete result or a
+change of the media. `content://` uris also work as the `src` of `<img>`/`Images.acquire` (the loader reads them through the
+media store). `Media.open(uri)` returns a file descriptor the caller closes. `examples/android-media` runs all of it;
+`tests/djinnc/android.sh` builds it and, with an emulator, checks that it lists a picture.
+
+## Video
+
+`<video src="content://..." autoplay loop muted poster="cover.jpg">` plays a video inside the page. The player decodes into frames
+that fit the box (no bigger than 1280 px on a side, the video's aspect ratio kept); each new frame goes into the image atlas and
+is drawn like a picture, so a video is clipped, scrolled, rounded (`border-radius`) and layered like the rest of the page, and
+`object-fit` applies (a video is letterboxed, `contain`, unless it says otherwise). The `poster` picture shows until the first
+frame. A video with neither a CSS size nor `width`/`height` takes the full width at 16:9.
+
+```
+i32 clip = Video.by_id("clip");           // the player of the element (0 until it was first drawn)
+Video.play(clip);  Video.pause(clip);  Video.seek(clip, 15000);
+Video.position(clip);  Video.duration(clip);  Video.state(clip);   // ms; PREPARING, READY, PLAYING, PAUSED, ENDED, FAILED
+Video.set_volume(clip, 50);  Video.set_loop(clip, true);
+```
+
+The element gets `loadedmetadata`, `ended` and `error` events. A player whose element has not been drawn for a while is closed.
+The platform provides the player through `VideoBackend` (`Video.use<T>`); `libs/android` implements it with `MediaPlayer`
+(decoded to a `SurfaceTexture`, drawn to a small texture with OpenGL ES and read back, in `dev.djinn.DjinnVideo`), so it plays
+what the device plays (H.264, HEVC, VP9, ...) with sound and takes `content://` uris from `Media.query` and file paths.
+Without a backend (the other hosts) only the poster is drawn. `examples/android-media` plays the newest video of the device.
+
 ## Output safety
 
 The HTML writer (`view/html.djinn`, `view/html_safety.djinn`) treats every value as untrusted:

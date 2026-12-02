@@ -96,17 +96,55 @@ done
 "$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/tier.c" -o "$out/tier.o"
 "$clang" "${flags[@]}" "$root/runtime/third_party/yyjson/yyjson.c" -o "$out/yyjson.o"
 "$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/json/djinn_json.c" -o "$out/djinn_json.o"
+
+# Image decoding for the UI (PNG: stb_image, JPEG: libjpeg-turbo 8-bit without SIMD, WebP: libwebp decoder). Archive members
+# are only linked when a program references them.
+image_objects=()
+image_dir="$out/image"
+mkdir -p "$image_dir"
+jpeg_dir="$root/runtime/third_party/libjpeg-turbo"
+webp_dir="$root/runtime/third_party/libwebp"
+for source in "$jpeg_dir"/*.c; do
+    base="$(basename "$source" .c)"
+    case "$base" in jdcolext|jdmrgext|jstdhuff|jdcol565|jdmrg565) continue ;; esac
+    "$clang" "${flags[@]}" -w -DBITS_IN_JSAMPLE=8 -I "$jpeg_dir" "$source" -o "$image_dir/jpeg_$base.o"
+    image_objects+=("$image_dir/jpeg_$base.o")
+done
+case "${android:-$(uname -m)}" in
+    x86_64|amd64) simd=x86 ;;
+    arm64-v8a|aarch64|arm64) simd=arm ;;
+    *) simd=none ;;
+esac
+for source in "$webp_dir"/src/dec/*.c "$webp_dir"/src/dsp/*.c "$webp_dir"/src/utils/*.c; do
+    base="$(basename "$source" .c)"
+    extra=()
+    case "$base" in
+        *_sse2|*_sse41|lossless_avx2) [ "$simd" = x86 ] || continue ;;
+        *_neon) [ "$simd" = arm ] || continue ;;
+    esac
+    case "$base" in
+        *_sse41) extra=(-msse4.1) ;;
+        lossless_avx2) extra=(-mavx2 -mfma) ;;
+    esac
+    "$clang" "${flags[@]}" -w ${extra[@]+"${extra[@]}"} -I "$webp_dir" "$source" -o "$image_dir/webp_$base.o"
+    image_objects+=("$image_dir/webp_$base.o")
+done
+"$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/image/djinn_image.c" -o "$image_dir/djinn_image.o"
+image_objects+=("$image_dir/djinn_image.o")
+"$clang" "${flags[@]}" "${own_flags[@]}" "$root/runtime/image/djinn_image_loader.c" -o "$image_dir/djinn_image_loader.o"
+image_objects+=("$image_dir/djinn_image_loader.o")
 android_objects=()
 if [ -n "$android" ]; then
     # the UI host shim (looper, window, touch, fonts) and the NDK's native_app_glue, which defines ANativeActivity_onCreate
     "$clang" "${flags[@]}" "${own_flags[@]}" -w "$root/runtime/android/android_host.c" -I "$ndk/sources/android/native_app_glue" -o "$out/android_host.o"
     "$clang" "${flags[@]}" -w "$ndk/sources/android/native_app_glue/android_native_app_glue.c" -o "$out/android_glue.o"
-    android_objects=("$out/android_host.o" "$out/android_glue.o")
+    "$clang" "${flags[@]}" "${own_flags[@]}" -w "$root/runtime/android/android_media.c" -I "$root/runtime/image" -o "$out/android_media.o"
+    android_objects=("$out/android_host.o" "$out/android_glue.o" "$out/android_media.o")
 fi
 
 if [ "$windows" = 1 ]; then
-    "$archiver" "-out:$archive" "$out/runtime_all.o" "$out/logger.o" "$out/yyjson.o" "$out/djinn_json.o" "$out/tier.o"
+    "$archiver" "-out:$archive" "$out/runtime_all.o" "$out/logger.o" "$out/yyjson.o" "$out/djinn_json.o" "$out/tier.o" "${image_objects[@]}"
 else
-    "$archiver" rcs "$archive" "$out/runtime_all.o" "$out/logger.o" "$out/yyjson.o" "$out/djinn_json.o" "$out/tier.o" ${android_objects[@]+"${android_objects[@]}"}
+    "$archiver" rcs "$archive" "$out/runtime_all.o" "$out/logger.o" "$out/yyjson.o" "$out/djinn_json.o" "$out/tier.o" "${image_objects[@]}" ${android_objects[@]+"${android_objects[@]}"}
 fi
 echo "$archive"
