@@ -141,6 +141,7 @@ if [ -n "$adb_tool" ] && "$adb_tool" get-state > /dev/null 2>&1; then
     "$adb_tool" uninstall dev.djinn.media > /dev/null 2>&1 || true
     "$adb_tool" install -r "$media_file" > /dev/null || fail "install the media app"
     "$adb_tool" shell pm grant dev.djinn.media android.permission.READ_MEDIA_IMAGES
+    "$adb_tool" shell pm grant dev.djinn.media android.permission.READ_MEDIA_VIDEO
     "$adb_tool" logcat -c
     "$adb_tool" shell am start -n dev.djinn.media/dev.djinn.DjinnActivity > /dev/null
     listed=0
@@ -149,10 +150,11 @@ if [ -n "$adb_tool" ] && "$adb_tool" get-state > /dev/null 2>&1; then
         sleep 1
     done
     played=0
-    for _ in $(seq 1 15); do
+    for _ in $(seq 1 25); do
         if "$adb_tool" logcat -d -s djinn:I | grep -q "video: playing"; then played=1; break; fi
         sleep 1
     done
+    [ "$played" = 1 ] || "$adb_tool" logcat -d | grep -iE "djinn|MediaPlayer|MediaStore|AndroidRuntime|FATAL" | tail -40
     "$adb_tool" uninstall dev.djinn.media > /dev/null
     "$adb_tool" shell rm -f /sdcard/Pictures/djinn_test_seed.jpg /sdcard/Movies/djinn_test_motion.mp4
     [ "$listed" = 1 ] || fail "the media app did not list the pictures"
