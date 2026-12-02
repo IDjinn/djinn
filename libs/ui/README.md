@@ -586,6 +586,13 @@ a change of the media. A backend delivers what the system answers later with `Me
 works as the `src` of `<img>` and `<video>` and in `Images.acquire`/`Media.open` on the platform that made it (`content://` on
 Android, a path on Windows, an object URL on the web). Without a backend the library is empty.
 
+Lifetimes: the texts of an item (`uri`, `name`, `mime`, `bucket`) are views into the page and die at `page.release()`; copy what you
+keep (`toCString`). The text `Media.thumbnail` returns is a view into a buffer of the backend that the next call overwrites
+(`Images.acquire` and `<img src>` copy it when they take it), so a per-item cache copies it too. Several items go in one
+`Media.delete` or `Media.share`: their uris joined with `
+`; the system asks once and `Media.result(request)` is for the whole
+request (only the latest request is remembered: read it when `Media.version()` moves).
+
 On the web (`libs/ui/js`) `Media` has the calls that need no library: `can`, `features`, `has`, `permissions`, `version`, `pick`,
 `picked`, `result`, `thumbnail` and `share`; `query`, `count` and `delete` are not there, so a page that wants them checks
 `Media.can(Media.BROWSE)` natively and uses the picker on the web. On Android, list the permissions in `djinn.proj`
@@ -597,7 +604,7 @@ On the web (`libs/ui/js`) `Media` has the calls that need no library: `can`, `fe
 ## Video
 
 `<video src="content://..." autoplay loop muted poster="cover.jpg">` plays a video inside the page. The player decodes into frames
-that fit the box (no bigger than 1280 px on a side, the video's aspect ratio kept); each new frame goes into the image atlas and
+that fit the box (no bigger than 1022 px on a side, the size the image atlas holds; a bigger box gets a frame that is scaled up, the video's aspect ratio kept); each new frame goes into the image atlas and
 is drawn like a picture, so a video is clipped, scrolled, rounded (`border-radius`) and layered like the rest of the page, and
 `object-fit` applies (a video is letterboxed, `contain`, unless it says otherwise). The `poster` picture shows until the first
 frame. A video with neither a CSS size nor `width`/`height` takes the full width at 16:9.
@@ -613,7 +620,11 @@ The element gets `loadedmetadata`, `ended` and `error` events. A player whose el
 The platform provides the player through `VideoBackend` (`Video.use<T>`); `libs/android` implements it with `MediaPlayer`
 (decoded to a `SurfaceTexture`, drawn to a small texture with OpenGL ES and read back, in `dev.djinn.DjinnVideo`), so it plays
 what the device plays (H.264, HEVC, VP9, ...) with sound and takes `content://` uris from `Media.query` and file paths.
-Without a backend (the other hosts) only the poster is drawn. `examples/android-media` plays the newest video of the device.
+Without a backend (the other hosts) only the poster is drawn. `examples/android-media` plays the newest video of the device and
+`examples/android-viewer` shows it in a full-window viewer (`position: fixed`, `z-index`, a flex-centered box taller than 1022 device px).
+
+What the box may be: any size and any layout (fixed/layered, flex, grid, scrolled). A frame is requested for the box in device
+pixels, so a tall box on a phone asks for more than a 1022 px frame; the frame is capped at 1022 and scaled up when drawn.
 
 ## Output safety
 
