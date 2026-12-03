@@ -159,16 +159,7 @@ static void bounded(int w, int h, int bound_w, int bound_h, int* out_w, int* out
     *out_h = nh < 1 ? 1 : nh;
 }
 
-// The DCT scaling that still covers want_w x want_h: 1/8, 1/4, 1/2 or none.
-static unsigned jpeg_denom(int w, int h, int want_w, int want_h)
-{
-    for (int candidate = 8; candidate > 1; candidate /= 2)
-        if ((w + candidate - 1) / candidate >= want_w && (h + candidate - 1) / candidate >= want_h) return (unsigned)candidate;
-    return 1;
-}
-
-// 'forced' above 0 decodes at 1/forced whatever the limits ask for.
-static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max_h, unsigned forced, int* width, int* height)
+static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
 {
     struct jpeg_decompress_struct cinfo;
     jpeg_failure failure;
@@ -189,8 +180,15 @@ static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max
     cinfo.out_color_space = JCS_EXT_RGBA;
     int want_w, want_h;
     target_size((int)cinfo.image_width, (int)cinfo.image_height, max_w, max_h, &want_w, &want_h);
+    unsigned denom = 1;
+    for (unsigned candidate = 8; candidate > 1; candidate /= 2) {
+        if ((cinfo.image_width + candidate - 1) / candidate >= (unsigned)want_w && (cinfo.image_height + candidate - 1) / candidate >= (unsigned)want_h) {
+            denom = candidate;
+            break;
+        }
+    }
     cinfo.scale_num = 1;
-    cinfo.scale_denom = forced > 0 ? forced : jpeg_denom((int)cinfo.image_width, (int)cinfo.image_height, want_w, want_h);
+    cinfo.scale_denom = denom;
     jpeg_start_decompress(&cinfo);
     int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
     pixels = (uint8_t*)malloc((size_t)w * (size_t)h * 4);
@@ -206,8 +204,7 @@ static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max
     return pixels;
 }
 
-// 'rough' skips the loop filter and the smooth chroma upsampling (a preview is a blur anyway).
-static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int bound_w, int bound_h, int rough, int* width,
+static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int bound_w, int bound_h, int* width,
     int* height)
 {
     WebPDecoderConfig config;
@@ -226,8 +223,6 @@ static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max
         h = want_h;
     }
     config.options.use_threads = 0;
-    config.options.bypass_filtering = rough;
-    config.options.no_fancy_upsampling = rough;
     if (WebPDecode(data, size, &config) != VP8_STATUS_OK) {
         WebPFreeDecBuffer(&config.output);
         return NULL;
@@ -302,15 +297,6 @@ static uint8_t* orient(uint8_t* src, int w, int h, int orientation, int* out_w, 
     return dst;
 }
 
-// The pixels rotated upright (the given buffer is consumed); null when out of memory.
-static uint8_t* upright(uint8_t* pixels, int* width, int* height, int orientation)
-{
-    if (pixels == NULL || orientation <= 1) return pixels;
-    uint8_t* turned = orient(pixels, *width, *height, orientation, width, height);
-    free(pixels);
-    return turned;
-}
-
 static int opaque(const uint8_t* pixels, size_t count)
 {
     uint8_t all = 255;
@@ -380,48 +366,6 @@ static uint8_t* enlarge(const uint8_t* src, int sw, int sh, int dw, int dh)
     return dst;
 }
 
-// A preview that would be larger than this is not made: the ui's atlas has no room for such a picture.
-#define DJINN_IMAGE_MAX_PREVIEW_PIXELS ((int64_t)2048 * 1024)
-
-uint8_t* djinn_image_preview(const uint8_t* data, size_t size, int max_width, int max_height, int bound_width, int bound_height,
-    int* width, int* height)
-{
-    int w = 0, h = 0, orientation = 1;
-    int format = djinn_image_probe(data, size, &w, &h, &orientation);
-    if (format != DJINN_IMAGE_JPEG && format != DJINN_IMAGE_WEBP) return NULL;
-    if (orientation >= 5) {
-        int t = max_width;
-        max_width = max_height;
-        max_height = t;
-        t = bound_width;
-        bound_width = bound_height;
-        bound_height = t;
-    }
-    // the size djinn_image_decode_within will give (before the rotation)
-    int full_w, full_h;
-    target_size(w, h, max_width, max_height, &full_w, &full_h);
-    if (format == DJINN_IMAGE_JPEG) {
-        int denom = (int)jpeg_denom(w, h, full_w, full_h);
-        full_w = (w + denom - 1) / denom;
-        full_h = (h + denom - 1) / denom;
-    }
-    int small_w = (w + 7) / 8, small_h = (h + 7) / 8;
-    if (full_w <= small_w || full_h <= small_h) return NULL; // the picture itself is that cheap
-    bounded(full_w, full_h, bound_width, bound_height, &full_w, &full_h);
-    if ((int64_t)full_w * full_h > DJINN_IMAGE_MAX_PREVIEW_PIXELS) return NULL;
-    int sw = 0, sh = 0;
-    uint8_t* small = format == DJINN_IMAGE_JPEG ? decode_jpeg(data, size, 0, 0, 8, &sw, &sh)
-                                                : decode_webp(data, size, small_w, small_h, 0, 0, 1, &sw, &sh);
-    if (small == NULL) return NULL;
-    uint8_t* pixels = enlarge(small, sw, sh, full_w, full_h);
-    free(small);
-    pixels = upright(pixels, &full_w, &full_h, orientation);
-    if (pixels == NULL) return NULL;
-    *width = full_w;
-    *height = full_h;
-    return pixels;
-}
-
 uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
 {
     return djinn_image_decode_within(data, size, max_width, max_height, 0, 0, width, height);
@@ -465,10 +409,10 @@ uint8_t* djinn_image_decode_within(const uint8_t* data, size_t size, int max_wid
     int dw = 0, dh = 0;
     if (format == DJINN_IMAGE_JPEG) {
         // the DCT scaling that covers the box may still be beyond the bound
-        pixels = decode_jpeg(data, size, max_width, max_height, 0, &dw, &dh);
+        pixels = decode_jpeg(data, size, max_width, max_height, &dw, &dh);
         pixels = within(pixels, &dw, &dh, bound_width, bound_height);
     } else if (format == DJINN_IMAGE_WEBP) {
-        pixels = decode_webp(data, size, max_width, max_height, bound_width, bound_height, 0, &dw, &dh);
+        pixels = decode_webp(data, size, max_width, max_height, bound_width, bound_height, &dw, &dh);
     } else {
         int comp;
         pixels = stbi_load_from_memory(data, (int)size, &dw, &dh, &comp, 4);
@@ -485,7 +429,49 @@ uint8_t* djinn_image_decode_within(const uint8_t* data, size_t size, int max_wid
             }
         }
     }
-    pixels = upright(pixels, &dw, &dh, orientation);
+    if (pixels == NULL) return NULL;
+    if (orientation > 1) {
+        int nw, nh;
+        uint8_t* upright = orient(pixels, dw, dh, orientation, &nw, &nh);
+        free(pixels);
+        if (upright == NULL) return NULL;
+        pixels = upright;
+        dw = nw;
+        dh = nh;
+    }
+    *width = dw;
+    *height = dh;
+    return pixels;
+}
+
+// A placeholder is a tiny picture: one with a longer side than this is refused, and none is enlarged past PLACEHOLDER_SHOWN.
+#define PLACEHOLDER_STORED 256
+#define PLACEHOLDER_SHOWN 384
+
+uint8_t* djinn_image_placeholder(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
+{
+    int w = 0, h = 0, orientation = 1;
+    if (djinn_image_probe(data, size, &w, &h, &orientation) == DJINN_IMAGE_UNKNOWN) return NULL;
+    if (w > PLACEHOLDER_STORED || h > PLACEHOLDER_STORED) return NULL;
+    int sw = 0, sh = 0;
+    uint8_t* small = djinn_image_decode(data, size, 0, 0, &sw, &sh);
+    if (small == NULL) return NULL;
+    int longer = sw > sh ? sw : sh;
+    double most = (double)PLACEHOLDER_SHOWN / (double)longer;
+    double r = most;
+    if (max_width > 0 && max_height > 0) {
+        double rw = (double)max_width / (double)sw, rh = (double)max_height / (double)sh;
+        r = rw > rh ? rw : rh;
+        if (r > most) r = most;
+    }
+    int dw = (int)(sw * r + 0.5), dh = (int)(sh * r + 0.5);
+    if (r <= 1.0 || dw < sw || dh < sh) {
+        *width = sw;
+        *height = sh;
+        return small;
+    }
+    uint8_t* pixels = enlarge(small, sw, sh, dw, dh);
+    free(small);
     if (pixels == NULL) return NULL;
     *width = dw;
     *height = dh;

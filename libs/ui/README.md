@@ -577,21 +577,14 @@ track pages.
   proportions kept, and drawn scaled up. The same happens, 3/4 at a time, to a picture that finds no room because of the
   ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. The EXIF
   orientation of a JPEG is applied.
-- **A preview while it decodes.** A JPEG or WebP is first decoded at 1/8 (libjpeg-turbo's DCT scaling, the WebP
-  decoder's scaled output without its loop filter), enlarged with bilinear filtering to exactly the size of the final
-  bitmap and drawn with the same `object-fit`, position and `border-radius`; the picture then replaces it in the same
-  spot of the atlas. The entry is still loading meanwhile (`Images.has_preview(handle)`; `load` fires for the picture
-  only). On by default, `Images.set_previews(false)` turns it off for the requests made from then on. There is none:
-  - for a **PNG**: it has no reduced decode (stb_image gives the whole picture or nothing), so a preview would cost as
-    much as the picture and only delay it;
-  - when the source is already in the atlas at another size, or the box asked for is 64 x 64 px or less;
-  - when the picture's own decode is already 1/8.
-
-  **What it costs.** Even at 1/8 the decoder reads all the compressed data, and the preview is then enlarged, so it is
-  not much earlier than the picture, and the picture arrives later by the time the preview took. Measured on a desktop
-  (preview / picture): a 12 MP baseline JPEG in a 512 px box 33 / 40 ms, the same photo progressive 131 / 134 ms, as
-  WebP 181 / 181 ms; a 1024 x 768 WebP 6 / 3 ms. An app that cares more about the time to the final picture turns the
-  previews off.
+- **Placeholders.** `<img src={path} placeholder="data:image/jpeg;base64,...">` shows a tiny picture sent along with the
+  data (a server's 32 px version of a photo, usually under 1 KB) while the real one is on its way: with no `src` yet
+  (the app is still downloading it), while it decodes, and if it fails. It is enlarged with bilinear filtering and drawn
+  with the element's `object-fit` (`none` and `scale-down` act as `contain`), position and `border-radius`; the same
+  attribute covers the element's `background-image`. A JPEG, WebP or PNG of at most 256 px a side, in a url of at most
+  64 KB; it is decoded on a worker ahead of the waiting pictures, takes at most 384 px a side of the atlas and gives way
+  to real pictures there. It fires no event and gives the element no size: an `<img>` that waits needs a width and a
+  height of its own. Native renderers only; in the browser the attribute is ignored.
 - **One atlas.** The glyph atlas is RGBA8 now (2048 x 2048, glyphs in the top 1024 rows as white with coverage in alpha);
   pictures live in the rows below it, in shelves with a one pixel repeated border. When the area is full the least
   recently drawn pictures are dropped (`Images.CAPACITY` pictures at most) and decoded again when they come back.
@@ -603,13 +596,11 @@ track pages.
   and the missing side follows its aspect ratio. A URL needs quotes in `url("...")`.
 - **Events.** `on_load` and `on_error` (the `load` and `error` events) run on the element that asked for the picture, and
   it gets `data-image="ready"` or `"error"`.
-- **Sources.** A file path, or bytes the app has (`Images.acquire_bytes(key, data, length, w, h)`). On Android also
-  `content://` uris and the thumbnails of `Media.thumbnail` (see below): both are read on the worker, and get previews
-  like a file.
+- **Sources.** A file path, or bytes the app has (`Images.acquire_bytes(key, data, length, w, h)`). Content URIs of
+  Android's media store are not read yet.
 
 Limits: the sampler is nearest (a picture is decoded near the size it is drawn at, so it is not visibly blocky, but
-`object-fit` scaling is not filtered; only the preview is enlarged bilinearly), no animated WebP or GIF, no CMYK JPEG,
-no color profiles.
+`object-fit` scaling is not filtered), no animated WebP or GIF, no CMYK JPEG, no color profiles.
 
 ## Media (photos and videos, every platform)
 

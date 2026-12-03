@@ -42,9 +42,9 @@ typedef struct job {
     int max_height;
     int bound_width;
     int bound_height;
+    int placeholder;
     int cancelled;
     int probe;
-    int preview;
     int done;
     int status;
     int stored_width;
@@ -103,27 +103,6 @@ static uint8_t* read_file(const char* path, size_t* size)
     return data;
 }
 
-// Hands the UI thread a preview while the worker goes on with the picture (queued first, so it is also polled first).
-static void publish_preview(const job* item, const uint8_t* data, size_t size)
-{
-    int width = 0, height = 0;
-    uint8_t* pixels = djinn_image_preview(data, size, item->max_width, item->max_height, item->bound_width, item->bound_height,
-        &width, &height);
-    if (pixels == NULL) return;
-    job* early = (job*)calloc(1, sizeof(job));
-    if (early == NULL) { free(pixels); return; }
-    early->ticket = item->ticket;
-    early->status = 5;
-    early->stored_width = item->stored_width;
-    early->stored_height = item->stored_height;
-    early->width = width;
-    early->height = height;
-    early->pixels = pixels;
-    LOCK(&lock);
-    append(&finished_head, &finished_tail, early);
-    UNLOCK(&lock);
-}
-
 static void run(job* item)
 {
     uint8_t* data = item->bytes;
@@ -142,9 +121,11 @@ static void run(job* item)
     } else if (item->probe) {
         item->status = 4;
     } else {
-        if (item->preview) publish_preview(item, data, size);
-        item->pixels = djinn_image_decode_within(data, size, item->max_width, item->max_height, item->bound_width,
-            item->bound_height, &item->width, &item->height);
+        if (item->placeholder)
+            item->pixels = djinn_image_placeholder(data, size, item->max_width, item->max_height, &item->width, &item->height);
+        else
+            item->pixels = djinn_image_decode_within(data, size, item->max_width, item->max_height, item->bound_width,
+                item->bound_height, &item->width, &item->height);
         item->status = item->pixels ? 1 : 3;
     }
     if (item->bytes == NULL) free(data);
@@ -199,22 +180,20 @@ static uint64_t enqueue(job* item)
     LOCK(&lock);
     item->ticket = next_ticket++;
     uint64_t ticket = item->ticket;
-    append(&pending_head, &pending_tail, item);
+    if (item->placeholder) { // it is only worth something before the pictures that are waiting
+        item->next = pending_head;
+        pending_head = item;
+        if (pending_tail == NULL) pending_tail = item;
+    } else {
+        append(&pending_head, &pending_tail, item);
+    }
     UNLOCK(&lock);
     COND_SIGNAL(&wake);
     return ticket;
 }
 
-// A box of 64 x 64 px or less decodes at once: a preview would only add work.
-static int wants_preview(int preview, int max_width, int max_height)
-{
-    if (max_width < 0) max_width = -max_width;
-    if (max_height < 0) max_height = -max_height;
-    return preview && !(max_width > 0 && max_height > 0 && max_width <= 64 && max_height <= 64);
-}
-
 // Reads and decodes the file at path on a worker. max_width/max_height ask for a downscaled decode (0 for the stored size).
-uint64_t djinn_image_request_file(const char* path, int max_width, int max_height, int preview)
+uint64_t djinn_image_request_file(const char* path, int max_width, int max_height)
 {
     if (path == NULL) return 0;
     job* item = (job*)calloc(1, sizeof(job));
@@ -225,7 +204,6 @@ uint64_t djinn_image_request_file(const char* path, int max_width, int max_heigh
     item->path = copy;
     item->max_width = max_width;
     item->max_height = max_height;
-    item->preview = wants_preview(preview, max_width, max_height);
     return enqueue(item);
 }
 
@@ -244,7 +222,7 @@ uint64_t djinn_image_request_probe(const char* path)
 }
 
 // The same for bytes the caller already has (copied, the caller keeps its buffer).
-uint64_t djinn_image_request_bytes(const uint8_t* data, size_t size, int max_width, int max_height, int preview)
+uint64_t djinn_image_request_bytes(const uint8_t* data, size_t size, int max_width, int max_height)
 {
     if (data == NULL || size == 0 || size > MAX_FILE_BYTES) return 0;
     job* item = (job*)calloc(1, sizeof(job));
@@ -255,7 +233,62 @@ uint64_t djinn_image_request_bytes(const uint8_t* data, size_t size, int max_wid
     item->size = size;
     item->max_width = max_width;
     item->max_height = max_height;
-    item->preview = wants_preview(preview, max_width, max_height);
+    return enqueue(item);
+}
+
+#define MAX_PLACEHOLDER_URL ((size_t)64 * 1024)
+
+static int base64_value(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+// The bytes of a "data:image/...;base64,..." url (malloc'd), or NULL.
+static uint8_t* data_url_bytes(const char* url, size_t length, size_t* size)
+{
+    if (length < 11 || length > MAX_PLACEHOLDER_URL || memcmp(url, "data:image/", 11) != 0) return NULL;
+    const char* comma = (const char*)memchr(url, ',', length);
+    if (comma == NULL || comma - url < 18 || memcmp(comma - 7, ";base64", 7) != 0) return NULL;
+    const char* end = url + length;
+    uint8_t* bytes = (uint8_t*)malloc((size_t)(end - comma) / 4 * 3 + 3);
+    if (bytes == NULL) return NULL;
+    size_t count = 0;
+    uint32_t bits = 0;
+    int held = 0;
+    for (const char* at = comma + 1; at < end && *at != '='; at++) {
+        if (*at == ' ' || *at == '\n' || *at == '\r' || *at == '\t') continue;
+        int value = base64_value(*at);
+        if (value < 0) { free(bytes); return NULL; }
+        bits = ((bits << 6) | (uint32_t)value) & 0xFFFFFF;
+        held += 6;
+        if (held >= 8) {
+            held -= 8;
+            bytes[count++] = (uint8_t)(bits >> held);
+        }
+    }
+    if (count == 0) { free(bytes); return NULL; }
+    *size = count;
+    return bytes;
+}
+
+uint64_t djinn_image_request_placeholder(const char* url, size_t length, int max_width, int max_height)
+{
+    if (url == NULL) return 0;
+    size_t size = 0;
+    uint8_t* bytes = data_url_bytes(url, length, &size);
+    if (bytes == NULL) return 0;
+    job* item = (job*)calloc(1, sizeof(job));
+    if (item == NULL) { free(bytes); return 0; }
+    item->bytes = bytes;
+    item->size = size;
+    item->max_width = max_width;
+    item->max_height = max_height;
+    item->placeholder = 1;
     return enqueue(item);
 }
 
@@ -270,7 +303,7 @@ void djinn_image_cancel(uint64_t ticket)
 }
 
 // Takes one finished request. Returns its ticket, or 0 when none is ready. status: 1 decoded (pixels set), 4 only the size was asked for, 2 the file could
-// not be read, 3 the data is not a picture this decoder reads, 5 a preview (the ticket comes again). width/height are the decoded size, stored_width/stored_height
+// not be read, 3 the data is not a picture this decoder reads. width/height are the decoded size, stored_width/stored_height
 // the size of the picture itself.
 uint64_t djinn_image_poll(int* status, int* width, int* height, int* stored_width, int* stored_height, uint8_t** pixels)
 {
