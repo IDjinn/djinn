@@ -143,6 +143,22 @@ static void target_size(int w, int h, int max_w, int max_h, int* out_w, int* out
     *out_h = th < 1 ? 1 : th;
 }
 
+// A size that does not go beyond bound_w x bound_h (0 for no bound), the proportions kept.
+static void bounded(int w, int h, int bound_w, int bound_h, int* out_w, int* out_h)
+{
+    *out_w = w;
+    *out_h = h;
+    if (bound_w <= 0 || bound_h <= 0 || (w <= bound_w && h <= bound_h)) return;
+    double rw = (double)bound_w / (double)w;
+    double rh = (double)bound_h / (double)h;
+    double r = rw < rh ? rw : rh;
+    int nw = (int)(w * r + 0.5), nh = (int)(h * r + 0.5);
+    if (nw > bound_w) nw = bound_w;
+    if (nh > bound_h) nh = bound_h;
+    *out_w = nw < 1 ? 1 : nw;
+    *out_h = nh < 1 ? 1 : nh;
+}
+
 static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
 {
     struct jpeg_decompress_struct cinfo;
@@ -188,7 +204,8 @@ static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max
     return pixels;
 }
 
-static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
+static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int bound_w, int bound_h, int* width,
+    int* height)
 {
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return NULL;
@@ -196,6 +213,7 @@ static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max
     int w = config.input.width, h = config.input.height;
     int want_w, want_h;
     target_size(w, h, max_w, max_h, &want_w, &want_h);
+    bounded(want_w, want_h, bound_w, bound_h, &want_w, &want_h);
     config.output.colorspace = MODE_RGBA;
     if (want_w != w || want_h != h) {
         config.options.use_scaling = 1;
@@ -279,7 +297,102 @@ static uint8_t* orient(uint8_t* src, int w, int h, int orientation, int* out_w, 
     return dst;
 }
 
+static int opaque(const uint8_t* pixels, size_t count)
+{
+    uint8_t all = 255;
+    for (size_t i = 0; i < count; i++) all &= pixels[i * 4 + 3];
+    return all == 255;
+}
+
+// Where pixel i of 'to' falls among 'from' pixels (centres on centres): the one before it and the weight (0..255) of the next.
+static void sample_at(int i, int from, int to, int* index, uint32_t* weight)
+{
+    int64_t at = ((int64_t)(2 * i + 1) * from * 128) / to - 128;
+    if (at < 0) at = 0;
+    if (at > (int64_t)(from - 1) * 256) at = (int64_t)(from - 1) * 256;
+    *index = (int)(at >> 8);
+    *weight = (uint32_t)(at & 255);
+}
+
+// Bilinear up from sw x sh to dw x dh, in two passes per row: the two source rows are mixed into a line of premultiplied
+// values, then the line is sampled across. A JPEG is opaque, which spares the divisions.
+static uint8_t* enlarge(const uint8_t* src, int sw, int sh, int dw, int dh)
+{
+    int solid = opaque(src, (size_t)sw * (size_t)sh);
+    uint8_t* dst = (uint8_t*)malloc((size_t)dw * (size_t)dh * 4);
+    uint32_t* line = (uint32_t*)malloc((size_t)(sw + 1) * 4 * sizeof(uint32_t));
+    int* column = (int*)malloc((size_t)dw * sizeof(int));
+    uint32_t* mix = (uint32_t*)malloc((size_t)dw * sizeof(uint32_t));
+    if (!dst || !line || !column || !mix) {
+        free(dst);
+        free(line);
+        free(column);
+        free(mix);
+        return NULL;
+    }
+    for (int x = 0; x < dw; x++) sample_at(x, sw, dw, &column[x], &mix[x]);
+    for (int y = 0; y < dh; y++) {
+        int y0;
+        uint32_t down;
+        sample_at(y, sh, dh, &y0, &down);
+        const uint8_t* top = src + (size_t)y0 * (size_t)sw * 4;
+        const uint8_t* bottom = src + (size_t)(y0 + 1 < sh ? y0 + 1 : y0) * (size_t)sw * 4;
+        for (int i = 0; i < sw * 4; i += 4) {
+            uint32_t a = solid ? 1 : top[i + 3], c = solid ? 1 : bottom[i + 3];
+            for (int k = 0; k < 3; k++) line[i + k] = top[i + k] * a * (256 - down) + bottom[i + k] * c * down;
+            line[i + 3] = top[i + 3] * (256 - down) + bottom[i + 3] * down;
+        }
+        memcpy(line + sw * 4, line + (sw - 1) * 4, 4 * sizeof(uint32_t)); // the pixel after the last one repeats it
+        uint8_t* q = dst + (size_t)y * (size_t)dw * 4;
+        for (int x = 0; x < dw; x++, q += 4) {
+            const uint32_t* p = line + (size_t)column[x] * 4;
+            uint32_t right = mix[x], left = 256 - right;
+            uint32_t alpha = (uint32_t)(((uint64_t)p[3] * left + (uint64_t)p[7] * right + 32768) >> 16);
+            for (int k = 0; k < 3; k++) {
+                uint64_t sum = (uint64_t)p[k] * left + (uint64_t)p[k + 4] * right;
+                if (solid) {
+                    q[k] = (uint8_t)((sum + 32768) >> 16);
+                } else {
+                    uint64_t weight = (uint64_t)p[3] * left + (uint64_t)p[7] * right; // the sum of the alphas used
+                    q[k] = weight == 0 ? 0 : (uint8_t)((sum + weight / 2) / weight);
+                }
+            }
+            q[3] = (uint8_t)alpha;
+        }
+    }
+    free(line);
+    free(column);
+    free(mix);
+    return dst;
+}
+
 uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
+{
+    return djinn_image_decode_within(data, size, max_width, max_height, 0, 0, width, height);
+}
+
+uint8_t* djinn_image_shrink(const uint8_t* pixels, int width, int height, int new_width, int new_height)
+{
+    if (pixels == NULL || new_width < 1 || new_height < 1 || new_width > width || new_height > height) return NULL;
+    return reduce((uint8_t*)pixels, width, height, new_width, new_height);
+}
+
+// The pixels reduced to stay inside the bound (the given buffer is consumed); null when out of memory.
+static uint8_t* within(uint8_t* pixels, int* width, int* height, int bound_w, int bound_h)
+{
+    if (pixels == NULL) return NULL;
+    int w, h;
+    bounded(*width, *height, bound_w, bound_h, &w, &h);
+    if (w == *width && h == *height) return pixels;
+    uint8_t* smaller = reduce(pixels, *width, *height, w, h);
+    free(pixels);
+    *width = w;
+    *height = h;
+    return smaller;
+}
+
+uint8_t* djinn_image_decode_within(const uint8_t* data, size_t size, int max_width, int max_height, int bound_width, int bound_height,
+    int* width, int* height)
 {
     int w = 0, h = 0, orientation = 1;
     int format = djinn_image_probe(data, size, &w, &h, &orientation);
@@ -288,19 +401,25 @@ uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int
         int t = max_width;
         max_width = max_height;
         max_height = t;
+        t = bound_width;
+        bound_width = bound_height;
+        bound_height = t;
     }
     uint8_t* pixels = NULL;
     int dw = 0, dh = 0;
     if (format == DJINN_IMAGE_JPEG) {
+        // the DCT scaling that covers the box may still be beyond the bound
         pixels = decode_jpeg(data, size, max_width, max_height, &dw, &dh);
+        pixels = within(pixels, &dw, &dh, bound_width, bound_height);
     } else if (format == DJINN_IMAGE_WEBP) {
-        pixels = decode_webp(data, size, max_width, max_height, &dw, &dh);
+        pixels = decode_webp(data, size, max_width, max_height, bound_width, bound_height, &dw, &dh);
     } else {
         int comp;
         pixels = stbi_load_from_memory(data, (int)size, &dw, &dh, &comp, 4);
         if (pixels != NULL) {
             int want_w, want_h;
             target_size(dw, dh, max_width, max_height, &want_w, &want_h);
+            bounded(want_w, want_h, bound_width, bound_height, &want_w, &want_h);
             if (want_w != dw || want_h != dh) {
                 uint8_t* smaller = reduce(pixels, dw, dh, want_w, want_h);
                 stbi_image_free(pixels);
@@ -320,6 +439,40 @@ uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int
         dw = nw;
         dh = nh;
     }
+    *width = dw;
+    *height = dh;
+    return pixels;
+}
+
+// A placeholder is a tiny picture: one with a longer side than this is refused, and none is enlarged past PLACEHOLDER_SHOWN.
+#define PLACEHOLDER_STORED 256
+#define PLACEHOLDER_SHOWN 384
+
+uint8_t* djinn_image_placeholder(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
+{
+    int w = 0, h = 0, orientation = 1;
+    if (djinn_image_probe(data, size, &w, &h, &orientation) == DJINN_IMAGE_UNKNOWN) return NULL;
+    if (w > PLACEHOLDER_STORED || h > PLACEHOLDER_STORED) return NULL;
+    int sw = 0, sh = 0;
+    uint8_t* small = djinn_image_decode(data, size, 0, 0, &sw, &sh);
+    if (small == NULL) return NULL;
+    int longer = sw > sh ? sw : sh;
+    double most = (double)PLACEHOLDER_SHOWN / (double)longer;
+    double r = most;
+    if (max_width > 0 && max_height > 0) {
+        double rw = (double)max_width / (double)sw, rh = (double)max_height / (double)sh;
+        r = rw > rh ? rw : rh;
+        if (r > most) r = most;
+    }
+    int dw = (int)(sw * r + 0.5), dh = (int)(sh * r + 0.5);
+    if (r <= 1.0 || dw < sw || dh < sh) {
+        *width = sw;
+        *height = sh;
+        return small;
+    }
+    uint8_t* pixels = enlarge(small, sw, sh, dw, dh);
+    free(small);
+    if (pixels == NULL) return NULL;
     *width = dw;
     *height = dh;
     return pixels;

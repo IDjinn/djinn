@@ -6,9 +6,12 @@ namespace ui;
 public extern "C" {
     u64 djinn_image_request_file(i8* path, i32 max_width, i32 max_height);
     u64 djinn_image_request_probe(i8* path);
+    u64 djinn_image_request_placeholder(i8* url, size_long length, i32 max_width, i32 max_height);
+    void djinn_image_set_bounds(i32 width, i32 height);
     u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height);
     void djinn_image_cancel(u64 ticket);
     u64 djinn_image_poll(i32* status, i32* width, i32* height, i32* stored_width, i32* stored_height, u8** pixels);
+    u8* djinn_image_shrink(u8* pixels, i32 width, i32 height, i32 new_width, i32 new_height);
     void djinn_image_free(u8* pixels);
 }
 
@@ -69,6 +72,8 @@ struct Images {
     const u32 GUTTER = 1;
     const u32 LIMIT = 1022;
     const u32 PROBE = 65535;
+    const u32 SMALLEST = 64;
+    const u32 HINT = 65536; // added to the wanted width of a placeholder's entry
 
     static unsafe ImageSystem* system() {
         if (images_system == null) {
@@ -78,6 +83,8 @@ struct Images {
             created.shelves = (ImageShelf*)__djinn_alloc_zeroed((size_long)(Images.SHELVES * sizeof(ImageShelf)));
             created.next_y = Fonts.GLYPH_ROWS;
             created.frame = 1;
+            // the largest picture the image area holds, its border included
+            djinn_image_set_bounds((i32)(Fonts.ATLAS - 2 * Images.GUTTER), (i32)(Fonts.ATLAS - Fonts.GLYPH_ROWS - 2 * Images.GUTTER));
         }
         return (ImageSystem*)images_system;
     }
@@ -190,6 +197,48 @@ struct Images {
         } else {
             e.ticket = djinn_image_request_file(e.key, ask_w, ask_h);
         }
+        if (e.ticket == 0) {
+            e.state = Images.FAILED;
+            s.version = s.version + 1;
+        } else {
+            s.pending = s.pending + 1;
+        }
+        return slot;
+    }
+
+    // Whether a text is a picture given inline, which 'placeholder' takes.
+    public static unsafe bool is_data_url(str text) {
+        str prefix = "data:image/";
+        return text.length > prefix.length && Texts.same_bytes(text.data, prefix.length, prefix.data, prefix.length);
+    }
+
+    // A tiny picture given inline ("data:image/jpeg;base64,...", a JPEG, WebP or PNG of at most 256 px a side), enlarged
+    // with bilinear filtering for a box of width x height px: what an element shows while its picture is on its way. It is
+    // decoded on a worker, ahead of the pictures that wait. Returns a handle like 'acquire'.
+    public static unsafe u32 placeholder(str url, u32 width, u32 height) {
+        ImageSystem* s = Images.system();
+        u32 w = Images.bucket(width);
+        u32 h = Images.bucket(height);
+        u32 found = Images.find(s, url.data, url.length, Images.HINT + w, h);
+        if (found != 0) {
+            s.entries[found - 1].used = s.frame;
+            return found;
+        }
+        u32 slot = Images.free_slot(s);
+        if (slot == 0) {
+            return 0;
+        }
+        ImageEntry* e = &s.entries[slot - 1];
+        e.state = Images.LOADING;
+        e.hash = Images.hash_of(url.data, url.length, Images.HINT + w, h);
+        e.key = Texts.copy(url.data, url.length);
+        e.key_length = url.length;
+        e.want_width = Images.HINT + w;
+        e.want_height = h;
+        e.used = s.frame;
+        e.shelf = -1;
+        e.waiter_count = 0;
+        e.ticket = djinn_image_request_placeholder(url.data, (size_long)url.length, (i32)w, (i32)h);
         if (e.ticket == 0) {
             e.state = Images.FAILED;
             s.version = s.version + 1;
@@ -379,13 +428,7 @@ struct Images {
                 s.pending = s.pending - 1;
             }
         }
-        if (e.shelf >= 0) {
-            ImageShelf* shelf = &s.shelves[e.shelf];
-            if (shelf.live > 0) {
-                shelf.live = shelf.live - 1;
-            }
-            Images.trim(s);
-        }
+        Images.release_spot(s, e);
         __djinn_free((void*)e.key);
         __djinn_free((void*)e.waiters);
         e.key = (i8*)0;
@@ -393,8 +436,81 @@ struct Images {
         e.waiter_count = 0;
         e.waiter_capacity = 0;
         e.state = Images.EMPTY;
-        e.shelf = -1;
         s.version = s.version + 1;
+    }
+
+    // Gives the entry's place in the atlas back, if it has one; the end of its shelf moves back over it.
+    static unsafe void release_spot(ImageSystem* s, ImageEntry* e) {
+        i32 index = e.shelf;
+        if (index < 0) {
+            return;
+        }
+        e.shelf = -1;
+        ImageShelf* shelf = &s.shelves[index];
+        if (shelf.live > 0) {
+            shelf.live = shelf.live - 1;
+        }
+        mut u32 end = 0;
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* other = &s.entries[i];
+            if (other.state != Images.EMPTY && other.shelf == index && other.atlas_x + other.width + 2 > end) {
+                end = other.atlas_x + other.width + 2;
+            }
+        }
+        shelf.cursor = end;
+        Images.trim(s);
+    }
+
+    // Drops every placeholder that is in the atlas (they are quick to make again). False when there is none.
+    static unsafe bool drop_placeholders(ImageSystem* s) {
+        mut bool any = false;
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.state == Images.READY && e.want_width >= Images.HINT) {
+                Images.drop_entry(s, e);
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // Puts the pixels of a decoded entry in the atlas, dropping old pictures to make room. A picture comes before the
+    // placeholders, and when the pictures of this frame leave no room for it, it goes in smaller (3/4 at a time). False
+    // when there is no room even for a small one.
+    static unsafe bool keep(ImageSystem* s, ImageEntry* e, u8* pixels, u32 width, u32 height) {
+        u64 used = e.used;
+        e.used = s.frame; // making room must not drop the entry the room is for
+        mut u32 x = 0;
+        mut u32 y = 0;
+        mut i32 shelf = Images.place(s, width + 2, height + 2, &x, &y);
+        while (shelf < 0 && Images.evict(s)) {
+            shelf = Images.place(s, width + 2, height + 2, &x, &y);
+        }
+        if (shelf < 0 && e.want_width < Images.HINT && Images.drop_placeholders(s)) {
+            shelf = Images.place(s, width + 2, height + 2, &x, &y);
+        }
+        e.used = used;
+        if (shelf < 0) {
+            u32 w = width * 3 / 4;
+            u32 h = height * 3 / 4;
+            if (w < Images.SMALLEST || h < Images.SMALLEST) {
+                return false;
+            }
+            u8* smaller = djinn_image_shrink(pixels, (i32)width, (i32)height, (i32)w, (i32)h);
+            if (smaller == (u8*)0) {
+                return false;
+            }
+            bool kept = Images.keep(s, e, smaller, w, h);
+            djinn_image_free(smaller);
+            return kept;
+        }
+        e.width = width;
+        e.height = height;
+        e.atlas_x = x;
+        e.atlas_y = y;
+        e.shelf = shelf;
+        Images.store(Fonts.atlas(), pixels, width, height, x, y);
+        return true;
     }
 
     // Drops the least recently drawn picture that the current frame did not ask for. False when there is none.
@@ -453,6 +569,17 @@ struct Images {
             s.next_y = s.next_y + height;
             s.shelf_count = s.shelf_count + 1;
             return (i32)(s.shelf_count - 1);
+        }
+        // no rows left for a new shelf: a much taller one with room left is better than nothing
+        for (mut u32 i = 0; i < s.shelf_count; i = i + 1) {
+            ImageShelf* shelf = &s.shelves[i];
+            if (shelf.height >= height && shelf.cursor + width <= atlas.width) {
+                *x = shelf.cursor;
+                *y = shelf.y;
+                shelf.cursor = shelf.cursor + width;
+                shelf.live = shelf.live + 1;
+                return (i32)i;
+            }
         }
         return -1;
     }
@@ -543,23 +670,7 @@ struct Images {
             if (status == 4) {
                 loaded = true;
             } else if (status == 1 && pixels != (u8*)0 && width > 0 && height > 0) {
-                u32 w = (u32)width;
-                u32 h = (u32)height;
-                mut u32 x = 0;
-                mut u32 y = 0;
-                mut i32 shelf = Images.place(s, w + 2, h + 2, &x, &y);
-                while (shelf < 0 && Images.evict(s)) {
-                    shelf = Images.place(s, w + 2, h + 2, &x, &y);
-                }
-                if (shelf >= 0) {
-                    Images.store(Fonts.atlas(), pixels, w, h, x, y);
-                    e.width = w;
-                    e.height = h;
-                    e.atlas_x = x;
-                    e.atlas_y = y;
-                    e.shelf = shelf;
-                    loaded = true;
-                }
+                loaded = Images.keep(s, e, pixels, (u32)width, (u32)height);
             }
             if (pixels != (u8*)0) {
                 djinn_image_free(pixels);

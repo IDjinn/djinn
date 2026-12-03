@@ -1573,6 +1573,9 @@ void __djinn_mutex_destroy(void* mutex) { (void)mutex; }
 // decode here. A request answers ticket 0, which Images treats as a failed load; nothing ever finishes.
 uint64_t djinn_image_request_file(const char* path, int32_t max_width, int32_t max_height) { (void)path; (void)max_width; (void)max_height; return 0; }
 uint64_t djinn_image_request_probe(const char* path) { (void)path; return 0; }
+uint64_t djinn_image_request_placeholder(const char* url, uint64_t length, int32_t max_width, int32_t max_height) { (void)url; (void)length; (void)max_width; (void)max_height; return 0; }
+void djinn_image_set_bounds(int32_t width, int32_t height) { (void)width; (void)height; }
+uint8_t* djinn_image_shrink(const uint8_t* pixels, int32_t width, int32_t height, int32_t new_width, int32_t new_height) { (void)pixels; (void)width; (void)height; (void)new_width; (void)new_height; return 0; }
 uint64_t djinn_image_request_bytes(const uint8_t* data, uint64_t size, int32_t max_width, int32_t max_height) { (void)data; (void)size; (void)max_width; (void)max_height; return 0; }
 void djinn_image_cancel(uint64_t ticket) { (void)ticket; }
 uint64_t djinn_image_poll(int32_t* status, int32_t* width, int32_t* height, int32_t* stored_width, int32_t* stored_height, uint8_t** pixels) { (void)status; (void)width; (void)height; (void)stored_width; (void)stored_height; (void)pixels; return 0; }
