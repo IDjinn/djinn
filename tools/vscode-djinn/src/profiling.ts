@@ -48,6 +48,7 @@ export class Profiling implements vscode.Disposable {
   private readonly statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
   private readonly recordingItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1);
   private loaded: LoadedProfile | undefined;
+  private loadRequest = 0;
   private allocationMetric: AllocationMetric = "alloc";
   private projectOnly = false;
   private activeRunner: PerfRunner | undefined;
@@ -102,19 +103,22 @@ export class Profiling implements vscode.Disposable {
     ];
   }
 
-  private loadProfile(file: string, projectRoot: string | undefined): void {
-    this.loaded = { file, projectRoot };
-    const text = fs.readFileSync(file, "utf8");
-    const disassemblyFile = file.replace(/\.txt$/, ".dis");
+  private async loadProfile(file: string, projectRoot: string | undefined): Promise<void> {
+    const request = ++this.loadRequest;
     const allocations = isAllocationProfile(file);
-    void vscode.commands.executeCommand("setContext", "djinn.profile.allocations", allocations);
     const memory = allocations ? (this.allocationMetric === "count" ? "count" : "bytes") : /-memory\.txt$/.test(file);
-    const model = profile.parse(text, {
-      projectRoot,
-      metric: this.allocationMetric,
-      memory,
-      disassembly: fs.existsSync(disassemblyFile) ? fs.readFileSync(disassemblyFile, "utf8") : "",
-    });
+    let model: profile.ProfileModel;
+    try {
+      model = await this.readProfile(file, { projectRoot, metric: this.allocationMetric, memory });
+    } catch (error) {
+      this.reportLoadFailure(path.basename(file), error);
+      return;
+    }
+    if (request !== this.loadRequest) {
+      return;
+    }
+    this.loaded = { file, projectRoot };
+    void vscode.commands.executeCommand("setContext", "djinn.profile.allocations", allocations);
     if (model.total === 0) {
       vscode.window.showWarningMessage(`No samples found in ${path.basename(file)}.`);
       return;
@@ -134,6 +138,30 @@ export class Profiling implements vscode.Disposable {
     void vscode.commands.executeCommand("djinn.profile.focus");
   }
 
+  private readProfile(file: string, options: profile.ParseOptions): Thenable<profile.ProfileModel> {
+    return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Djinn: loading ${path.basename(file)}` }, async (progress) => {
+      const size = fs.statSync(file).size;
+      let read = 0;
+      let reported = 0;
+      const disassemblyFile = file.replace(/\.txt$/, ".dis");
+      const disassembly = fs.existsSync(disassemblyFile) ? fs.readFileSync(disassemblyFile, "utf8") : "";
+      return profile.parseFile(file, { ...options, disassembly }, (bytes) => {
+        read += bytes;
+        const percent = Math.min(100, Math.floor((read / size) * 100));
+        if (percent > reported) {
+          progress.report({ increment: percent - reported, message: `${percent}% of ${Math.ceil(size / 1e6)} MB` });
+          reported = percent;
+        }
+      });
+    });
+  }
+
+  private reportLoadFailure(what: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.perfOutput.appendLine(`Could not load ${what}: ${error instanceof Error && error.stack ? error.stack : message}`);
+    void vscode.window.showErrorMessage(`Djinn: could not load ${what}: ${message}`);
+  }
+
   private async pickMetric(): Promise<void> {
     if (!this.loaded || !isAllocationProfile(this.loaded.file)) {
       vscode.window.showInformationMessage("Record an allocation profile first (Djinn: Profile memory allocations).");
@@ -147,7 +175,7 @@ export class Profiling implements vscode.Disposable {
       return;
     }
     this.allocationMetric = picked.id;
-    this.loadProfile(this.loaded.file, this.loaded.projectRoot);
+    await this.loadProfile(this.loaded.file, this.loaded.projectRoot);
   }
 
   /** Compiles the target for Linux, records it with perf and (unless `load` is false) shows the result. */
@@ -180,7 +208,7 @@ export class Profiling implements vscode.Disposable {
     const execution = await vscode.tasks.executeTask(task);
     this.recordingItem.show();
     return new Promise((resolve) => {
-      const watcher = vscode.tasks.onDidEndTaskProcess((event) => {
+      const watcher = vscode.tasks.onDidEndTaskProcess(async (event) => {
         if (event.execution !== execution) {
           return;
         }
@@ -188,7 +216,7 @@ export class Profiling implements vscode.Disposable {
         this.recordingItem.hide();
         if (event.exitCode === 0 && fs.existsSync(prepared.output)) {
           if (options.load !== false) {
-            this.loadProfile(prepared.output, prepared.plan.root);
+            await this.loadProfile(prepared.output, prepared.plan.root);
           }
           resolve({ output: prepared.output, root: prepared.plan.root });
         } else {
@@ -275,7 +303,15 @@ export class Profiling implements vscode.Disposable {
   }
 
   private async showComparison(files: string[], root: string | undefined): Promise<void> {
-    const text = compare.table(files, root, { projectOnly: this.projectOnly });
+    let text: string;
+    try {
+      text = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Djinn: comparing profiles" }, () =>
+        compare.table(files, root, { projectOnly: this.projectOnly })
+      );
+    } catch (error) {
+      this.reportLoadFailure("the profiles to compare", error);
+      return;
+    }
     const directory = path.join(root || firstFolder()?.uri.fsPath || ".", ".djinn", "perf");
     fs.mkdirSync(directory, { recursive: true });
     const output = path.join(directory, `compare-${new Date().toISOString().replace(/[:.]/g, "-")}.txt`);
@@ -355,7 +391,7 @@ export class Profiling implements vscode.Disposable {
       openLabel: "Import profile",
     });
     if (picked && picked[0]) {
-      this.loadProfile(picked[0].fsPath, folder ? folder.uri.fsPath : undefined);
+      await this.loadProfile(picked[0].fsPath, folder ? folder.uri.fsPath : undefined);
     }
   }
 
@@ -401,6 +437,7 @@ export class Profiling implements vscode.Disposable {
   }
 
   private clear(): void {
+    this.loadRequest++;
     this.profileView.clear();
     this.hints.load(undefined);
     this.assemblyView.clear();

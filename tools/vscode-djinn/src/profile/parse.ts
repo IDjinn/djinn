@@ -73,7 +73,7 @@ interface Operation {
 }
 
 /** Parses `perf script` output (and optionally the matching disassembly) into a profile model. */
-export function parse(text: string, options: ParseOptions = {}): ProfileModel {
+export async function parse(blocks: AsyncIterable<string>, options: ParseOptions = {}): Promise<ProfileModel> {
   const projectRoot = options.projectRoot ? normalize(options.projectRoot) : undefined;
   const disassembly = parseDisassembly(options.disassembly);
   const isProject = (frame: Frame): boolean => {
@@ -92,7 +92,7 @@ export function parse(text: string, options: ParseOptions = {}): ProfileModel {
   let runtimeCount = 0;
 
   const metricColumn = ({ alloc: 1, count: 2, live: 3, peak: 4 } as Record<string, number>)[options.metric || "alloc"] || 1;
-  for (const block of text.split(/\n\s*\n/)) {
+  for await (const block of blocks) {
     const frames = parseFrames(block);
     if (frames.length === 0) {
       continue;
