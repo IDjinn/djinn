@@ -437,6 +437,19 @@ the geometry the element drew, so it never relayouts (hit testing follows the sc
 the press feedback on buttons (scale .97) and the sliding switch thumb; dialogs and popups also pop in from 96% with a spring.
 `VirtualList` (`count`, `item_height`, `height` in CSS px, `row` builds the row for an index) mounts only the rows in view plus three of overscan above and below, so a list of 100 000 rows costs a dozen nodes; rows are positioned with the `style` attribute, which the style engine now reads ("name: value; ..." declarations that win over the sheets; no custom properties). A container tells its listeners when it scrolls (the `scroll` event).
 
+`VirtualRows` (`count`, `row_height` gives the height of row `i` in CSS px, `row`, `height`) is the same for rows of different
+heights (a photo grid grouped by month and day, a feed with headers): their tops are summed once and the first row in view is
+found by binary search. With `height` above 0 it is its own scrolling box; with `height={0}` it has no box of its own, lays out
+at its full height and follows whatever scrolls around it (the nearest container with `overflow: auto | scroll`, else the
+page), so it can sit under a header inside an app's content area. It looks again when anything scrolls (a container's `scroll`
+bubbles to the document, and the page now sends one there too) and after each layout (`LayoutWatch.add_mounted`), so a resize or
+the first layout puts the right rows in. Native only for now.
+
+`Dom.listen` returns a handle: `Dom.unlisten(handle)` removes the listener (a stale handle does nothing), and
+`Dom.listen_mounted(node, event, fn)` removes it when the rendering component goes away, for a node that outlives the
+component (an ancestor's `scroll`, the document's `keydown`). The hosts send a click to the nearest element that holds both the
+pressed and the released element, as browsers do, so a button that shrinks under the finger (`:active`) still gets it.
+
 Scroll thumbs can be dragged with the pointer (a thumb gets a little margin to grab and darkens while held).
 
 `@keyframes` and `animation` (`name duration [linear] [infinite | n] [alternate] [forwards]`) animate `opacity` and `transform`

@@ -48,6 +48,8 @@ struct Listener {
 struct ListenerInfo {
     mut str event;
     mut u32 next;
+    mut u32 node;
+    mut u32 generation;
 }
 
 struct mut DomTree {
@@ -233,6 +235,27 @@ struct Dom {
 
     public static unsafe str tag(u32 id) {
         return Dom.at(id).tag;
+    }
+
+    // The nearest node that holds both 'a' and 'b' (either of them, when one holds the other), 0 when they are in
+    // different trees or one is 0. A click goes there when the press and the release land on different elements (the
+    // pressed button shrank under the finger), as in browsers.
+    public static unsafe u32 common_ancestor(u32 a, u32 b) {
+        if (a == 0 || b == 0) {
+            return 0;
+        }
+        mut u32 x = a;
+        while (x != 0) {
+            mut u32 y = b;
+            while (y != 0) {
+                if (x == y) {
+                    return x;
+                }
+                y = Dom.parent(y);
+            }
+            x = Dom.parent(x);
+        }
+        return 0;
     }
 
     public static unsafe u32 parent(u32 id) {
@@ -634,6 +657,7 @@ struct Dom {
             u32 next = t.listener_info[listener].next;
             Listener finished = t.listeners[listener];
             memset((void*)&t.listeners[listener], 0, (size_long)sizeof(Listener));
+            t.listener_info[listener].node = 0;
             IdList* free_listeners = &t.free_listeners;
             free_listeners.push(listener);
             listener = next;
@@ -652,10 +676,12 @@ struct Dom {
         free_nodes.push(id);
     }
 
-    public static unsafe void listen(u32 id, str event, fn() -> void handler) {
+    // Adds a listener and returns its handle for 'unlisten' (0 in static mode, where nothing listens). The handle
+    // carries the slot's generation, so a stale one (its node removed, or already unlistened) does nothing.
+    public static unsafe u32 listen(u32 id, str event, fn() -> void handler) {
         DomTree* t = Dom.tree();
         if (t.static_mode) {
-            return;
+            return 0;
         }
         mut u32 index = 0;
         if (t.free_listeners.count > 0) {
@@ -678,8 +704,55 @@ struct Dom {
         t.listeners[index] = listener;
         t.listener_info[index].event = event;
         t.listener_info[index].next = t.nodes[id].listeners;
+        t.listener_info[index].node = id;
+        mut u32 generation = (t.listener_info[index].generation + 1) & 255;
+        if (generation == 0) {
+            generation = 1;
+        }
+        t.listener_info[index].generation = generation;
         t.nodes[id].listeners = index;
         DomHost.listened(id, event);
+        return (generation << 24) | index;
+    }
+
+    // The same, removed when the component that is rendering goes away: for a node that outlives the component (an
+    // ancestor's "scroll", the document), where the listener would otherwise keep a closure over freed state.
+    public static unsafe u32 listen_mounted(u32 id, str event, fn() -> void handler) {
+        u32 handle = Dom.listen(id, event, handler);
+        if (handle != 0) {
+            Reactive.on_cleanup(() => Dom.unlisten(handle));
+        }
+        return handle;
+    }
+
+    // Removes a listener added by 'listen'. A handle that is stale does nothing.
+    public static unsafe void unlisten(u32 handle) {
+        DomTree* t = Dom.tree();
+        u32 index = handle & 16777215;
+        if (index == 0 || index >= t.listener_count) {
+            return;
+        }
+        ListenerInfo* info = &t.listener_info[index];
+        if (info.node == 0 || info.generation != handle >> 24) {
+            return;
+        }
+        u32 node = info.node;
+        if (t.nodes[node].listeners == index) {
+            t.nodes[node].listeners = info.next;
+        } else {
+            mut u32 at = t.nodes[node].listeners;
+            while (at != 0 && t.listener_info[at].next != index) {
+                at = t.listener_info[at].next;
+            }
+            if (at != 0) {
+                t.listener_info[at].next = info.next;
+            }
+        }
+        memset((void*)&t.listeners[index], 0, (size_long)sizeof(Listener));
+        info.node = 0;
+        info.event = "";
+        IdList* free_listeners = &t.free_listeners;
+        free_listeners.push(index);
     }
 
     public static unsafe bool has_listeners(u32 id) {
