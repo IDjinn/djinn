@@ -12,13 +12,22 @@ DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
     (void)arg;
     while (djinn_rt.running)
     {
+        // sleeps until a request is queued: an idle program must not wake this thread
 #ifdef _WIN32
         EnterCriticalSection(&djinn_rt.file_io_mutex);
+        while (!djinn_rt.io_pending && djinn_rt.running)
+        {
+            SleepConditionVariableCS(&djinn_rt.file_io_cond, &djinn_rt.file_io_mutex, INFINITE);
+        }
 #else
         pthread_mutex_lock(&djinn_rt.file_io_mutex);
+        while (!djinn_rt.io_pending && djinn_rt.running)
+        {
+            pthread_cond_wait(&djinn_rt.file_io_cond, &djinn_rt.file_io_mutex);
+        }
 #endif
 
-        djinn_io_request_t* req = djinn_rt.io_pending;
+        djinn_io_request_t* req = djinn_rt.running ? djinn_rt.io_pending : NULL;
         if (req)
         {
             djinn_rt.io_pending = req->next;
@@ -56,14 +65,6 @@ DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
             }
             __djinn_free(req);
         }
-        else
-        {
-#ifdef _WIN32
-            Sleep(1);
-#else
-            usleep(1000);
-#endif
-        }
     }
 
 #ifdef _WIN32
@@ -98,8 +99,10 @@ int64_t __djinn_async_read(int fd, void* buf, int64_t count, void* coro)
     djinn_rt.io_pending = req;
 
 #ifdef _WIN32
+    WakeConditionVariable(&djinn_rt.file_io_cond);
     LeaveCriticalSection(&djinn_rt.file_io_mutex);
 #else
+    pthread_cond_signal(&djinn_rt.file_io_cond);
     pthread_mutex_unlock(&djinn_rt.file_io_mutex);
 #endif
 
@@ -131,8 +134,10 @@ int64_t __djinn_async_write(int fd, void* buf, int64_t count, void* coro)
     djinn_rt.io_pending = req;
 
 #ifdef _WIN32
+    WakeConditionVariable(&djinn_rt.file_io_cond);
     LeaveCriticalSection(&djinn_rt.file_io_mutex);
 #else
+    pthread_cond_signal(&djinn_rt.file_io_cond);
     pthread_mutex_unlock(&djinn_rt.file_io_mutex);
 #endif
 

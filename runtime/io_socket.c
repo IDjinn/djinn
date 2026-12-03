@@ -21,7 +21,7 @@ DWORD WINAPI djinn_socket_poller_thread_func(LPVOID arg)
             &bytes_transferred,
             &completion_key,
             &ovl,
-            100 // 100ms timeout
+            INFINITE // shutdown posts an empty completion
         );
 
         if (!djinn_rt.running) break;
@@ -127,7 +127,8 @@ void* djinn_socket_poller_thread_func(void* arg)
 
     while (djinn_rt.running)
     {
-        int n = epoll_wait(djinn_rt.epoll_fd, events, 64, 100);
+        // no timeout: shutdown writes to wake_fd, which is in the set
+        int n = epoll_wait(djinn_rt.epoll_fd, events, 64, -1);
         if (n < 0)
         {
             if (errno == EINTR) continue;

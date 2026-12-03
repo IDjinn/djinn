@@ -531,11 +531,13 @@ void __djinn_runtime_init(int num_threads)
     djinn_init_queue(&djinn_rt.ready_queue);
     djinn_init_queue(&djinn_rt.pool.queue);
 
-    // File I/O mutex
+    // File I/O mutex and the condition its thread sleeps on
 #ifdef _WIN32
     InitializeCriticalSection(&djinn_rt.file_io_mutex);
+    InitializeConditionVariable(&djinn_rt.file_io_cond);
 #else
     pthread_mutex_init(&djinn_rt.file_io_mutex, NULL);
+    pthread_cond_init(&djinn_rt.file_io_cond, NULL);
 #endif
 
     // Socket mutex
@@ -573,6 +575,14 @@ void __djinn_runtime_init(int num_threads)
 #else
     djinn_rt.epoll_fd = epoll_create1(0);
     DJINN_ASSERT(djinn_rt.epoll_fd >= 0, "epoll_create1 failed");
+    djinn_rt.wake_fd = eventfd(0, EFD_CLOEXEC);
+    DJINN_ASSERT(djinn_rt.wake_fd >= 0, "eventfd failed");
+    {
+        // no request: the poller skips the event and sees that the runtime stopped
+        struct epoll_event wake = { .events = EPOLLIN, .data.ptr = NULL };
+        const int added = epoll_ctl(djinn_rt.epoll_fd, EPOLL_CTL_ADD, djinn_rt.wake_fd, &wake);
+        DJINN_ASSERT(added == 0, "epoll_ctl for the wake event failed");
+    }
 #endif
 
     djinn_rt.pool.configured_threads = num_threads;
@@ -639,10 +649,18 @@ void __djinn_runtime_shutdown(void)
     free(djinn_rt.pool.threads);
     djinn_rt.pool.threads = NULL;
 
+    // The I/O threads sleep until there is work: wake them to see that the runtime stopped. The file thread's signal is
+    // sent under its mutex, so it cannot fall between the thread's check and its wait.
 #ifdef _WIN32
+    EnterCriticalSection(&djinn_rt.file_io_mutex);
+    WakeAllConditionVariable(&djinn_rt.file_io_cond);
+    LeaveCriticalSection(&djinn_rt.file_io_mutex);
     WaitForSingleObject(djinn_rt.file_io_thread, 5000);
     CloseHandle(djinn_rt.file_io_thread);
 #else
+    pthread_mutex_lock(&djinn_rt.file_io_mutex);
+    pthread_cond_broadcast(&djinn_rt.file_io_cond);
+    pthread_mutex_unlock(&djinn_rt.file_io_mutex);
     pthread_join(djinn_rt.file_io_thread, NULL);
 #endif
 
@@ -652,7 +670,13 @@ void __djinn_runtime_shutdown(void)
     CloseHandle(djinn_rt.socket_poller_thread);
     CloseHandle(djinn_rt.iocp);
 #else
+    {
+        const uint64_t one = 1;
+        const ssize_t written = write(djinn_rt.wake_fd, &one, sizeof(one));
+        DJINN_ASSERT(written == (ssize_t)sizeof(one), "waking the socket poller failed");
+    }
     pthread_join(djinn_rt.socket_poller_thread, NULL);
+    close(djinn_rt.wake_fd);
     close(djinn_rt.epoll_fd);
 #endif
 
@@ -681,6 +705,7 @@ void __djinn_runtime_shutdown(void)
 #else
     pthread_mutex_unlock(&djinn_rt.file_io_mutex);
     pthread_mutex_destroy(&djinn_rt.file_io_mutex);
+    pthread_cond_destroy(&djinn_rt.file_io_cond);
     pthread_mutex_destroy(&djinn_rt.socket_mutex);
 #endif
 

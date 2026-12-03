@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -177,9 +178,11 @@ typedef struct
 #ifdef _WIN32
     HANDLE file_io_thread;
     CRITICAL_SECTION file_io_mutex;
+    CONDITION_VARIABLE file_io_cond; // a request was queued, or the runtime is shutting down
 #else
     pthread_t file_io_thread;
     pthread_mutex_t file_io_mutex;
+    pthread_cond_t file_io_cond; // a request was queued, or the runtime is shutting down
 #endif
 
     // ── Socket Poller (IOCP / epoll) ──
@@ -188,6 +191,7 @@ typedef struct
     HANDLE socket_poller_thread;
 #else
     int epoll_fd;
+    int wake_fd; // eventfd in the epoll set: shutdown wakes the poller through it
     pthread_t socket_poller_thread;
 #endif
 
