@@ -1,5 +1,6 @@
 // examples/ui-web end to end: the pages of the static site (written natively with --out) are adopted by the JavaScript
-// islands. Nothing is created for the HTML, the counter starts at the 5 the server sent, and the list takes a new item.
+// islands. Nothing is created for the HTML, the counter starts at the 5 the server sent, and the list takes a new item;
+// the count and the theme come back on the next visit.
 //   node example.mjs <site dir> <app.js>
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,6 +26,30 @@ const immediately = { requestIdleCallback: (run) => run() };
     document.fire("pointerdown", document.getElementById("theme"));
     document.fire("click", document.getElementById("theme"));
     check(root.getAttribute("data-theme") !== null, "and is alive after it");
+}
+
+// the count and the theme are saved: a second visit adopts the server's 5, then shows the saved values
+{
+    const values = new Map();
+    const localStorage = {
+        get length() { return values.size; },
+        key: (index) => Array.from(values.keys())[index] ?? null,
+        getItem: (key) => values.has(key) ? values.get(key) : null,
+        setItem: (key, value) => { values.set(key, String(value)); },
+        removeItem: (key) => { values.delete(key); },
+    };
+    const first = load(program, "/", page("."), { localStorage });
+    first.document.fire("click", first.document.getElementById("inc"));
+    first.document.fire("pointerdown", first.document.getElementById("theme"));
+    first.document.fire("click", first.document.getElementById("theme"));
+    check(values.get("dj:home/count") === "6", `the count is saved (${values.get("dj:home/count")})`);
+    const theme = first.document.documentElement.getAttribute("data-theme");
+    check(values.get("dj:ui/theme") === theme, `the theme is saved (${values.get("dj:ui/theme")})`);
+    const second = load(program, "/", page("."), { localStorage });
+    check(second.warnings.length === 0, `the second visit adopts the page (${second.warnings.join("; ")})`);
+    check(second.document.documentElement.getAttribute("data-theme") === theme, "and opens in the saved theme");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    check(second.document.getElementById("count").textContent === "6", `and shows the saved count (${second.document.getElementById("count").textContent})`);
 }
 
 {

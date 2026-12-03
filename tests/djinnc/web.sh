@@ -79,6 +79,11 @@ node tests/web/js/adopt.mjs "$out/page.js" "$out/page_debug.html" debug || fail 
 "$compiler" tests/web/js/island_load --target web -o "$out/load" --lib-dir "$libs" "${flags[@]}" > "$out/load.log" 2>&1     || { cat "$out/load.log"; fail "the island load page must build for the web"; }
 "$out/load_server$exe" > "$out/load.html" || fail "the island load page server must run"
 node tests/web/js/load.mjs "$out/load.js" "$out/load.html" || fail "island load strategies"
+
+"$compiler" tests/web/js/island_storage --release -O0 -o "$out/storage_server$exe" --lib-dir "$native_libs" "${flags[@]}" > "$out/storage_server.log" 2>&1     || { cat "$out/storage_server.log"; fail "the storage page server must build"; }
+"$compiler" tests/web/js/island_storage --target web -o "$out/storage" --lib-dir "$libs" "${flags[@]}" > "$out/storage.log" 2>&1     || { cat "$out/storage.log"; fail "the storage page must build for the web"; }
+"$out/storage_server$exe" > "$out/storage.html" || fail "the storage page server must run"
+node tests/web/js/storage.mjs "$out/storage.js" "$out/storage.html" || fail "persisted signals"
 # the native server writes the script of the JavaScript islands: a preload of the runtime, the program in the page when
 # it is small and a <script src> when it is not, and nothing for a page without islands
 "$out/page_server$exe" --program page.js --public "$out" > "$out/page_tags.html" || fail "the page with a program must render"

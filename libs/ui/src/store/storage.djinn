@@ -1,0 +1,599 @@
+import std::types;
+import std::libc;
+import std::text;
+import std::hashing;
+
+namespace ui;
+
+unsafe static mut ptr storage_state = null;
+
+// Where a platform keeps the saved values: the whole set travels as one text in the format Storage writes, so a
+// backend only reads and replaces it (a file natively; the web target binds Storage to localStorage instead, see
+// libs/ui/js). 'load' returns the saved text, empty when nothing was saved yet; the text belongs to the backend and
+// is read before the next call. 'save' replaces it and tells whether it was written. 'quarantine' is called once
+// before the first save after a load that could not be read: the backend keeps that text aside instead of losing it.
+interface StorageBackend {
+    str load();
+    bool save(str contents);
+    void quarantine();
+}
+
+struct StorageProvider {
+    fn() -> str load;
+    fn(str) -> bool save;
+    fn() -> void quarantine;
+}
+
+struct mut StorageEntry {
+    i8* key;
+    u32 key_length;
+    u64 hash;
+    i8* value;
+    u32 value_length;
+}
+
+struct mut StorageWatch {
+    u32 id;
+    i8* key;
+    u32 key_length;
+    u64 hash;
+    mut fn(str) -> void changed;
+}
+
+// A key made once and used many times: its text, length and hash are kept and its validity is checked once, so
+// reading or writing through it neither measures nor hashes the text again (what persisted signals use). 'of' copies
+// the text (free it with 'release'); 'view' borrows it, which is what the calls taking a str do for each call.
+struct StorageKey {
+    str text;
+    u64 hash;
+    bool valid;
+
+    public static unsafe StorageKey of(str text) {
+        str owned = { .data = Storage.copy(text), .length = text.length };
+        return StorageKey.view(owned);
+    }
+
+    public static unsafe StorageKey view(str text) {
+        StorageKey key = { .text = text, .hash = Hash.fnv1a_64(text), .valid = Storage.valid_key(text) };
+        return key;
+    }
+
+    public bool is_valid() {
+        return this.valid;
+    }
+
+    // persisted<T> under this key; the key must outlive the signal.
+    public unsafe signal<T> persisted<T>(T fallback) {
+        if (Storage.paused()) {
+            return signal<T>(fallback);
+        }
+        StorageKey key = { .text = this.text, .hash = this.hash, .valid = this.valid };
+        return persisted_under<T>(key, fallback, false);
+    }
+
+    public unsafe void release() {
+        __djinn_free((void*)this.text.data);
+    }
+}
+
+struct mut StorageState {
+    bool active;
+    bool paused;
+    bool broken;
+    bool dirty;
+    StorageProvider provider;
+    StorageEntry* entries;
+    u32 count;
+    u32 capacity;
+    u64 total;
+    u64 limit;
+    u32 timer;
+    StorageWatch* watches;
+    u32 watch_count;
+    u32 watch_capacity;
+    u32 next_watch;
+}
+
+// Key-value storage that survives a restart: preferences, drafts, the state an app wants back. Reads come from a
+// cache in memory and never wait; a write marks the value and the whole set is saved shortly after (STORAGE_DELAY
+// milliseconds, or at once with 'flush', which the hosts call when the app goes to the background or closes).
+// Without a backend the values live in the process only, which is what tests and server rendering get.
+//
+// Keys are 1 to 256 bytes without control characters ("theme/dark", "todos@2"); values are UTF-8 text up to 1 MiB,
+// and the whole set is limited (8 MiB by default, 'set_limit'). It is not a place for secrets: the values are
+// stored as they are, readable by anyone with access to the app's files or the page's origin.
+struct Storage {
+    const u32 MAX_KEY = 256;
+    const u32 MAX_VALUE = 1048576;
+    const u32 DELAY = 400;
+
+    static unsafe StorageState* state() {
+        if (storage_state == null) {
+            StorageState* fresh = (StorageState*)__djinn_alloc_zeroed((size_long)sizeof(StorageState));
+            fresh.limit = 8388608;
+            fresh.next_watch = 1;
+            storage_state = (ptr)fresh;
+        }
+        return (StorageState*)storage_state;
+    }
+
+    // Installs the platform's backend and reads what it saved. Values written before (in memory) are kept and saved.
+    public static unsafe void use<T>(T backend) where T : StorageBackend {
+        StorageProvider provider = {
+            .load = () => backend.load(),
+            .save = (str contents) => backend.save(contents),
+            .quarantine = () => backend.quarantine()
+        };
+        Storage.install(provider);
+    }
+
+    public static unsafe void install(StorageProvider provider) {
+        StorageState* s = Storage.state();
+        s.provider = provider;
+        s.active = true;
+        s.broken = false;
+        str saved = s.provider.load();
+        if (saved.length > 0 && !Storage.parse(saved, false)) {
+            s.broken = true;
+            s.dirty = true;
+        }
+        if (s.dirty && s.timer == 0) {
+            s.timer = Timers.after(Storage.DELAY, () => Storage.flush());
+        }
+    }
+
+    // True when a backend is installed (the values outlive the process).
+    public static unsafe bool active() {
+        return Storage.state().active;
+    }
+
+    // While paused (server rendering) reads see nothing saved and writes are ignored: the server's storage is not
+    // the user's.
+    public static unsafe void pause(bool on) {
+        Storage.state().paused = on;
+    }
+
+    public static unsafe bool paused() {
+        return Storage.state().paused;
+    }
+
+    public static unsafe void set_limit(u64 bytes) {
+        Storage.state().limit = bytes;
+    }
+
+    // True when the saved values could not be read and the storage started empty (the backend kept them aside).
+    public static unsafe bool recovered() {
+        return Storage.state().broken;
+    }
+
+    public static unsafe bool valid_key(str key) {
+        if (key.length == 0u || key.length > (size)Storage.MAX_KEY) {
+            return false;
+        }
+        for (mut size i = 0u; i < key.length; i = i + 1u) {
+            i8 c = key.data[i];
+            if ((c >= 0 && c < 32) || c == 127) {
+                return false;
+            }
+        }
+        return Utf8.is_valid_text(key);
+    }
+
+    static unsafe i32 find(StorageKey key) {
+        StorageState* s = Storage.state();
+        for (mut u32 i = 0; i < s.count; i = i + 1) {
+            StorageEntry* e = &s.entries[i];
+            if (e.hash == key.hash && e.key_length == (u32)key.text.length && memcmp((void*)e.key, (void*)key.text.data, (size_long)key.text.length) == 0) {
+                return (i32)i;
+            }
+        }
+        return -1;
+    }
+
+    public static unsafe bool has(str key) {
+        return Storage.has(StorageKey.view(key));
+    }
+
+    public static unsafe bool has(StorageKey key) {
+        if (Storage.state().paused) {
+            return false;
+        }
+        return Storage.find(key) >= 0;
+    }
+
+    // The value of 'key', or 'fallback'. The text stays valid until that key is written or removed.
+    public static unsafe str text(str key, str fallback) {
+        return Storage.text(StorageKey.view(key), fallback);
+    }
+
+    public static unsafe str text(StorageKey key, str fallback) {
+        if (Storage.state().paused) {
+            return fallback;
+        }
+        i32 at = Storage.find(key);
+        if (at < 0) {
+            return fallback;
+        }
+        StorageEntry* e = &Storage.state().entries[at];
+        str value = { .data = e.value, .length = (size)e.value_length };
+        return value;
+    }
+
+    // A copy of 'text' on the heap, ending in a NUL; free it with __djinn_free.
+    public static unsafe i8* copy(str text) {
+        i8* out = (i8*)__djinn_alloc_zeroed((size_long)(text.length + 1u));
+        if (text.length > 0u) {
+            memcpy((void*)out, (void*)text.data, (size_long)text.length);
+        }
+        return out;
+    }
+
+    // Stores 'value' under 'key'. False when the key is not valid, the value is not UTF-8 or is too large, or the
+    // set would pass the limit; nothing changes then.
+    public static unsafe bool set_text(str key, str value) {
+        return Storage.write(StorageKey.view(key), value, 0);
+    }
+
+    public static unsafe bool set_text(StorageKey key, str value) {
+        return Storage.write(key, value, 0);
+    }
+
+    // set_text without telling the watcher 'quiet' (the one that made the change).
+    public static unsafe bool write(StorageKey key, str value, u32 quiet) {
+        StorageState* s = Storage.state();
+        if (s.paused) {
+            return false;
+        }
+        if (!key.valid || value.length > (size)Storage.MAX_VALUE || !Utf8.is_valid_text(value)) {
+            return false;
+        }
+        i32 at = Storage.find(key);
+        if (at >= 0) {
+            StorageEntry* old = &s.entries[at];
+            if (old.value_length == (u32)value.length && memcmp((void*)old.value, (void*)value.data, (size_long)value.length) == 0) {
+                return true;
+            }
+            u64 total = s.total - (u64)old.value_length + (u64)value.length;
+            if (total > s.limit) {
+                return false;
+            }
+            __djinn_free((void*)old.value);
+            old.value = Storage.copy(value);
+            old.value_length = (u32)value.length;
+            s.total = total;
+        } else {
+            u64 total = s.total + (u64)key.text.length + (u64)value.length;
+            if (total > s.limit) {
+                return false;
+            }
+            Storage.append(key, value);
+            s.total = total;
+        }
+        Storage.changed(key, quiet);
+        return true;
+    }
+
+    static unsafe void append(StorageKey key, str value) {
+        StorageState* s = Storage.state();
+        if (s.count == s.capacity) {
+            u32 grown = s.capacity * 2 + 8;
+            StorageEntry* items = (StorageEntry*)__djinn_alloc_zeroed((size_long)(grown * (u32)sizeof(StorageEntry)));
+            if (s.count > 0) {
+                memcpy((void*)items, (void*)s.entries, (size_long)(s.count * (u32)sizeof(StorageEntry)));
+            }
+            if (s.entries != (StorageEntry*)0) {
+                __djinn_free((void*)s.entries);
+            }
+            s.entries = items;
+            s.capacity = grown;
+        }
+        StorageEntry* e = &s.entries[s.count];
+        e.key = Storage.copy(key.text);
+        e.key_length = (u32)key.text.length;
+        e.hash = key.hash;
+        e.value = Storage.copy(value);
+        e.value_length = (u32)value.length;
+        s.count = s.count + 1;
+    }
+
+    static unsafe void drop(u32 at) {
+        StorageState* s = Storage.state();
+        StorageEntry* e = &s.entries[at];
+        s.total = s.total - (u64)e.key_length - (u64)e.value_length;
+        __djinn_free((void*)e.key);
+        __djinn_free((void*)e.value);
+        s.count = s.count - 1;
+        if (at != s.count) {
+            memcpy((void*)e, (void*)&s.entries[s.count], (size_long)sizeof(StorageEntry));
+        }
+    }
+
+    public static unsafe void remove(str key) {
+        Storage.remove(StorageKey.view(key));
+    }
+
+    public static unsafe void remove(StorageKey key) {
+        if (Storage.state().paused) {
+            return;
+        }
+        i32 at = Storage.find(key);
+        if (at < 0) {
+            return;
+        }
+        Storage.drop((u32)at);
+        Storage.changed(key, 0);
+    }
+
+    // Removes every key that starts with 'prefix' ("todos/"); an empty prefix removes everything.
+    public static unsafe void clear(str prefix) {
+        StorageState* s = Storage.state();
+        if (s.paused) {
+            return;
+        }
+        mut u32 i = 0;
+        while (i < s.count) {
+            StorageEntry* e = &s.entries[i];
+            if (e.key_length >= (u32)prefix.length && memcmp((void*)e.key, (void*)prefix.data, (size_long)prefix.length) == 0) {
+                str name = { .data = e.key, .length = (size)e.key_length };
+                i8* key = Storage.copy(name);
+                str gone = { .data = key, .length = name.length };
+                Storage.drop(i);
+                Storage.changed(StorageKey.view(gone), 0);
+                __djinn_free((void*)key);
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+
+    public static unsafe u32 count() {
+        return Storage.state().count;
+    }
+
+    static unsafe void changed(StorageKey key, u32 quiet) {
+        StorageState* s = Storage.state();
+        s.dirty = true;
+        if (s.active && s.timer == 0) {
+            s.timer = Timers.after(Storage.DELAY, () => Storage.flush());
+        }
+        Storage.notify(key, quiet);
+    }
+
+    // True while a write is waiting to be saved.
+    public static unsafe bool dirty() {
+        return Storage.state().dirty;
+    }
+
+    // Saves now. True when nothing is waiting or the backend wrote it.
+    public static unsafe bool flush() {
+        StorageState* s = Storage.state();
+        if (s.timer != 0) {
+            Timers.cancel(s.timer);
+            s.timer = 0;
+        }
+        if (!s.dirty) {
+            return true;
+        }
+        if (!s.active) {
+            s.dirty = false;
+            return true;
+        }
+        if (s.broken) {
+            s.provider.quarantine();
+            s.broken = false;
+        }
+        TextBuffer out = Storage.serialize();
+        bool saved = s.provider.save(out.view());
+        out.release();
+        if (saved) {
+            s.dirty = false;
+        }
+        return saved;
+    }
+
+    // Calls 'changed' with the new value (empty when removed) whenever 'key' is written by anyone else than the caller
+    // of set_text: another signal persisted under the same key, or another tab on the web. Returns an id for 'unwatch'.
+    public static unsafe u32 watch(str key, fn(str) -> void changed) {
+        return Storage.watch_key(StorageKey.view(key), changed);
+    }
+
+    // watch with a StorageKey (a separate name: an overload taking a closure does not build in generic code yet).
+    public static unsafe u32 watch_key(StorageKey key, fn(str) -> void changed) {
+        StorageState* s = Storage.state();
+        if (s.watch_count == s.watch_capacity) {
+            u32 grown = s.watch_capacity * 2 + 4;
+            StorageWatch* items = (StorageWatch*)__djinn_alloc_zeroed((size_long)(grown * (u32)sizeof(StorageWatch)));
+            if (s.watch_count > 0) {
+                memcpy((void*)items, (void*)s.watches, (size_long)(s.watch_count * (u32)sizeof(StorageWatch)));
+            }
+            if (s.watches != (StorageWatch*)0) {
+                __djinn_free((void*)s.watches);
+            }
+            s.watches = items;
+            s.watch_capacity = grown;
+        }
+        StorageWatch* w = &s.watches[s.watch_count];
+        w.id = s.next_watch;
+        w.key = Storage.copy(key.text);
+        w.key_length = (u32)key.text.length;
+        w.hash = key.hash;
+        w.changed = changed;
+        s.next_watch = s.next_watch + 1;
+        s.watch_count = s.watch_count + 1;
+        return w.id;
+    }
+
+    public static unsafe void unwatch(u32 id) {
+        StorageState* s = Storage.state();
+        for (mut u32 i = 0; i < s.watch_count; i = i + 1) {
+            StorageWatch* w = &s.watches[i];
+            if (w.id == id) {
+                __djinn_free((void*)w.key);
+                s.watch_count = s.watch_count - 1;
+                if (i != s.watch_count) {
+                    memcpy((void*)w, (void*)&s.watches[s.watch_count], (size_long)sizeof(StorageWatch));
+                }
+                return;
+            }
+        }
+    }
+
+    static unsafe void notify(StorageKey key, u32 quiet) {
+        StorageState* s = Storage.state();
+        str value = Storage.text(key, "");
+        mut u32 i = 0;
+        while (i < s.watch_count) {
+            StorageWatch* w = &s.watches[i];
+            u32 id = w.id;
+            if (id != quiet && w.hash == key.hash && w.key_length == (u32)key.text.length && memcmp((void*)w.key, (void*)key.text.data, (size_long)key.text.length) == 0) {
+                w.changed(value);
+            }
+            if (i < s.watch_count && s.watches[i].id == id) {
+                i = i + 1;
+            }
+        }
+    }
+
+    // Forgets every value, watcher and backend (tests).
+    public static unsafe void reset() {
+        StorageState* s = Storage.state();
+        if (s.timer != 0) {
+            Timers.cancel(s.timer);
+        }
+        while (s.count > 0) {
+            Storage.drop(s.count - 1);
+        }
+        while (s.watch_count > 0) {
+            Storage.unwatch(s.watches[s.watch_count - 1].id);
+        }
+        s.active = false;
+        s.paused = false;
+        s.broken = false;
+        s.dirty = false;
+        s.timer = 0;
+        s.total = 0;
+    }
+
+    // The saved form: a header line, then for each entry "<key length> <value length>\n<key><value>\n", then
+    // "end <FNV-1a 64 of everything before, in hex>\n". Any other text is rejected as a whole.
+    public static unsafe TextBuffer serialize() {
+        StorageState* s = Storage.state();
+        TextBuffer out = TextBuffer.create();
+        out.append("djkv 1\n");
+        for (mut u32 i = 0; i < s.count; i = i + 1) {
+            StorageEntry* e = &s.entries[i];
+            out.append_number((i64)e.key_length);
+            out.append_byte(32);
+            out.append_number((i64)e.value_length);
+            out.append_byte(10);
+            out.append_bytes(e.key, e.key_length);
+            out.append_bytes(e.value, e.value_length);
+            out.append_byte(10);
+        }
+        u64 sum = Hash.fnv1a_64(out.view());
+        out.append("end ");
+        Storage.append_hex(&out, sum);
+        out.append_byte(10);
+        return out;
+    }
+
+    static unsafe void append_hex(TextBuffer* out, u64 value) {
+        for (mut i32 shift = 60; shift >= 0; shift = shift - 4) {
+            u64 digit = (value >> (u64)shift) & 15;
+            if (digit < 10) {
+                out.append_byte((i8)(48 + (i32)digit));
+            } else {
+                out.append_byte((i8)(87 + (i32)digit));
+            }
+        }
+    }
+
+    static unsafe bool number(str text, size* at, i8 end, u32* out) {
+        mut u64 value = 0;
+        mut size i = *at;
+        size start = i;
+        while (i < text.length && text.data[i] >= 48 && text.data[i] <= 57) {
+            value = value * 10 + (u64)(text.data[i] - 48);
+            if (value > 4294967295 || i - start > 10u) {
+                return false;
+            }
+            i = i + 1u;
+        }
+        if (i == start || i >= text.length || text.data[i] != end) {
+            return false;
+        }
+        *out = (u32)value;
+        *at = i + 1u;
+        return true;
+    }
+
+    static unsafe bool same(str text, size at, str expected) {
+        if (at + expected.length > text.length) {
+            return false;
+        }
+        return memcmp((void*)(text.data + at), (void*)expected.data, (size_long)expected.length) == 0;
+    }
+
+    // Reads the saved form into the cache. Keys already in memory keep their value (and stay to be saved). Nothing is
+    // added unless the whole text is well formed and its checksum matches.
+    public static unsafe bool parse(str text, bool replace) {
+        if (!Storage.same(text, 0u, "djkv 1\n")) {
+            return false;
+        }
+        mut size at = 7u;
+        mut u32 entries = 0;
+        mut size body_end = 0u;
+        while (true) {
+            if (Storage.same(text, at, "end ")) {
+                body_end = at;
+                break;
+            }
+            mut u32 key_length = 0;
+            mut u32 value_length = 0;
+            if (!Storage.number(text, &at, 32, &key_length) || !Storage.number(text, &at, 10, &value_length)) {
+                return false;
+            }
+            if (at + (size)key_length + (size)value_length + 1u > text.length || text.data[at + (size)key_length + (size)value_length] != 10) {
+                return false;
+            }
+            at = at + (size)key_length + (size)value_length + 1u;
+            entries = entries + 1;
+        }
+        str body = { .data = text.data, .length = body_end };
+        TextBuffer expected = TextBuffer.create();
+        expected.append("end ");
+        Storage.append_hex(&expected, Hash.fnv1a_64(body));
+        expected.append_byte(10);
+        bool matches = body_end + (size)expected.length == text.length && Storage.same(text, body_end, expected.view());
+        expected.release();
+        if (!matches) {
+            return false;
+        }
+        at = 7u;
+        for (mut u32 n = 0; n < entries; n = n + 1) {
+            mut u32 key_length = 0;
+            mut u32 value_length = 0;
+            Storage.number(text, &at, 32, &key_length);
+            Storage.number(text, &at, 10, &value_length);
+            str name = { .data = text.data + at, .length = (size)key_length };
+            StorageKey key = StorageKey.view(name);
+            str value = { .data = text.data + at + (size)key_length, .length = (size)value_length };
+            at = at + (size)key_length + (size)value_length + 1u;
+            if (!key.valid || !Utf8.is_valid_text(value)) {
+                continue;
+            }
+            i32 found = Storage.find(key);
+            if (found >= 0) {
+                if (replace) {
+                    Storage.drop((u32)found);
+                } else {
+                    continue;
+                }
+            }
+            StorageState* s = Storage.state();
+            Storage.append(key, value);
+            s.total = s.total + (u64)name.length + (u64)value.length;
+        }
+        return true;
+    }
+}

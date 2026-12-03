@@ -1,0 +1,307 @@
+namespace ui;
+
+import testing;
+import std::types;
+import std::libc;
+import std::filesystem;
+
+unsafe static mut ptr fake_saved = null;
+unsafe static mut u32 fake_saved_length = 0;
+unsafe static mut u32 fake_saves = 0;
+unsafe static mut u32 fake_quarantines = 0;
+
+// A backend written against the interface only: the saved text lives in a static, like a file that outlives Storage.
+struct FakeStorage : StorageBackend {
+    i32 unused;
+
+    public unsafe str load() {
+        str text = { .data = (i8*)fake_saved, .length = (size)fake_saved_length };
+        return text;
+    }
+
+    public unsafe bool save(str contents) {
+        if (fake_saved != null) {
+            __djinn_free((void*)fake_saved);
+        }
+        fake_saved = (ptr)Storage.copy(contents);
+        fake_saved_length = (u32)contents.length;
+        fake_saves = fake_saves + 1;
+        return true;
+    }
+
+    public unsafe void quarantine() {
+        fake_quarantines = fake_quarantines + 1;
+    }
+}
+
+struct StorageTests {
+    static unsafe void start(str saved) {
+        Storage.reset();
+        if (fake_saved != null) {
+            __djinn_free((void*)fake_saved);
+        }
+        fake_saved = (ptr)Storage.copy(saved);
+        fake_saved_length = (u32)saved.length;
+        fake_saves = 0;
+        fake_quarantines = 0;
+        FakeStorage backend = { .unused = 0 };
+        Storage.use<FakeStorage>(backend);
+    }
+
+    static unsafe void restart() {
+        str current = { .data = (i8*)fake_saved, .length = (size)fake_saved_length };
+        i8* copied = Storage.copy(current);
+        str saved = { .data = copied, .length = current.length };
+        StorageTests.start(saved);
+        __djinn_free((void*)copied);
+    }
+
+    [Test]
+    unsafe void values_survive_a_restart_through_the_backend() {
+        StorageTests.start("");
+        Expect.is_true(Storage.set_text("theme/dark", "true"));
+        Expect.is_true(Storage.set_text("draft", "olá\nmundo"));
+        Expect.is_true(Storage.dirty());
+        Expect.is_true(Storage.flush());
+        Expect.equal(1, (i64)fake_saves);
+        Expect.is_false(Storage.dirty());
+        StorageTests.restart();
+        Expect.equal(2, (i64)Storage.count());
+        Expect.is_true(Storage.text("theme/dark", "") == "true");
+        Expect.is_true(Storage.text("draft", "") == "olá\nmundo");
+        Expect.is_true(Storage.text("missing", "none") == "none");
+    }
+
+    [Test]
+    unsafe void a_flush_with_nothing_changed_does_not_write() {
+        StorageTests.start("");
+        Expect.is_true(Storage.flush());
+        Storage.set_text("a", "1");
+        Storage.flush();
+        Storage.set_text("a", "1");
+        Expect.is_false(Storage.dirty());
+        Expect.is_true(Storage.flush());
+        Expect.equal(1, (i64)fake_saves);
+    }
+
+    [Test]
+    unsafe void remove_and_clear_by_prefix() {
+        StorageTests.start("");
+        Storage.set_text("todos/1", "a");
+        Storage.set_text("todos/2", "b");
+        Storage.set_text("theme", "dark");
+        Storage.remove("todos/1");
+        Expect.is_false(Storage.has("todos/1"));
+        Storage.clear("todos/");
+        Expect.equal(1, (i64)Storage.count());
+        Expect.is_true(Storage.has("theme"));
+        Storage.flush();
+        StorageTests.restart();
+        Expect.equal(1, (i64)Storage.count());
+    }
+
+    [Test]
+    unsafe void invalid_keys_and_values_are_refused() {
+        StorageTests.start("");
+        Expect.is_false(Storage.set_text("", "x"));
+        Expect.is_false(Storage.set_text("a\nb", "x"));
+        i8* bytes = (i8*)__djinn_alloc_zeroed((size_long)4);
+        bytes[0] = (i8)-1;
+        bytes[1] = (i8)-2;
+        str bad = { .data = bytes, .length = 2u };
+        Expect.is_false(Storage.set_text("k", bad));
+        Storage.set_limit(16);
+        Expect.is_true(Storage.set_text("k", "0123456789"));
+        Expect.is_false(Storage.set_text("k2", "0123456789"));
+        Expect.is_false(Storage.set_text("k", "0123456789012345"));
+        Expect.is_true(Storage.text("k", "") == "0123456789");
+        Storage.set_limit(8388608);
+        Expect.equal(1, (i64)Storage.count());
+    }
+
+    [Test]
+    unsafe void a_damaged_save_starts_empty_and_is_kept_aside() {
+        StorageTests.start("djkv 1\n1 1\nab\nend 0000000000000000\n");
+        Expect.is_true(Storage.recovered());
+        Expect.equal(0, (i64)Storage.count());
+        Expect.equal(0, (i64)fake_quarantines);
+        Storage.set_text("a", "1");
+        Storage.flush();
+        Expect.equal(1, (i64)fake_quarantines);
+        StorageTests.restart();
+        Expect.is_false(Storage.recovered());
+        Expect.is_true(Storage.text("a", "") == "1");
+    }
+
+    [Test]
+    unsafe void a_truncated_save_is_rejected_as_a_whole() {
+        StorageTests.start("");
+        Storage.set_text("one", "1");
+        Storage.set_text("two", "2");
+        Storage.flush();
+        fake_saved_length = fake_saved_length - 5;
+        StorageTests.restart();
+        Expect.is_true(Storage.recovered());
+        Expect.equal(0, (i64)Storage.count());
+    }
+
+    [Test]
+    unsafe void paused_storage_reads_nothing_and_writes_nothing() {
+        StorageTests.start("");
+        Storage.set_text("a", "1");
+        Storage.pause(true);
+        Expect.is_false(Storage.has("a"));
+        Expect.is_false(Storage.set_text("b", "2"));
+        Storage.pause(false);
+        Expect.is_true(Storage.has("a"));
+        Expect.is_false(Storage.has("b"));
+    }
+
+    [Test]
+    unsafe void a_persisted_signal_reads_back_and_saves_its_changes() {
+        StorageTests.start("");
+        Storage.set_text("count", "41");
+        signal<i32> count = persisted<i32>("count", 0);
+        Expect.equal(41, (i64)count.peek());
+        count.set(42);
+        Expect.is_true(Storage.text("count", "") == "42");
+        signal<bool> dark = persisted<bool>("dark", false);
+        Expect.is_false(Storage.has("dark"));
+        dark.set(true);
+        Expect.is_true(Storage.text("dark", "") == "true");
+        signal<str> name = persisted<str>("name", "anon");
+        Expect.is_true(name.peek() == "anon");
+        name.set("ana");
+        Expect.is_true(Storage.text("name", "") == "ana");
+    }
+
+    [Test]
+    unsafe void a_saved_value_of_another_type_gives_the_fallback() {
+        StorageTests.start("");
+        Storage.set_text("n", "not a number");
+        Storage.set_text("small", "300");
+        Storage.set_text("neg", "-1");
+        Storage.set_text("min", "-128");
+        Expect.equal(7, (i64)persisted<i32>("n", 7).peek());
+        Expect.equal(5, (i64)persisted<u8>("small", 5).peek());
+        Expect.equal(9, (i64)persisted<u32>("neg", 9).peek());
+        Expect.equal(-128, (i64)persisted<i8>("min", 0).peek());
+        Expect.is_false(persisted<bool>("n", false).peek());
+    }
+
+    [Test]
+    unsafe void signals_persisted_under_one_key_follow_each_other() {
+        StorageTests.start("");
+        signal<i32> a = persisted<i32>("shared", 1);
+        signal<i32> b = persisted<i32>("shared", 1);
+        a.set(5);
+        Expect.equal(5, (i64)b.peek());
+        Storage.set_text("shared", "8");
+        Expect.equal(8, (i64)a.peek());
+        Expect.equal(8, (i64)b.peek());
+        Storage.remove("shared");
+        Expect.equal(1, (i64)a.peek());
+    }
+
+    [Test]
+    unsafe void a_paused_persisted_signal_is_plain() {
+        StorageTests.start("");
+        Storage.set_text("p", "3");
+        Storage.pause(true);
+        signal<i32> p = persisted<i32>("p", 0);
+        Expect.equal(0, (i64)p.peek());
+        p.set(9);
+        Storage.pause(false);
+        Expect.is_true(Storage.text("p", "") == "3");
+        Storage.reset();
+    }
+}
+
+struct FileStorageTests {
+    // Each test has its own folder: the runner runs tests in parallel processes.
+    static unsafe str folder(str name) {
+        mut i8* base = getenv((i8*)"TEMP");
+        if (base == (i8*)0) {
+            base = getenv((i8*)"TMPDIR");
+        }
+        if (base == (i8*)0) {
+            base = (i8*)"/tmp";
+        }
+        TextBuffer text = TextBuffer.create();
+        str prefix = { .data = base, .length = (size)strlen(base) };
+        text.append(prefix);
+        text.append("/djinn-ui-storage-");
+        text.append(name);
+        return text.view();
+    }
+
+    static unsafe str read_back(FileStorage files, str name) {
+        result<Directory, FsError> opened = Directory.open_root_sync(files.folder_path());
+        Directory root = switch opened { Ok d -> d, Error e -> { .handle = -1 } };
+        result<string, FsError> read = root.read_to_string_sync(Path.unchecked(name, false), 1048576);
+        string text = switch read { Ok t -> t, Error e -> "" };
+        str view = { .data = Storage.copy({ .data = text.ptr(), .length = (size)text.length() }), .length = (size)text.length() };
+        return view;
+    }
+
+    [Test]
+    unsafe void values_survive_a_restart_in_a_file() {
+        str folder = FileStorageTests.folder("restart");
+        Storage.reset();
+        FileStorage files = FileStorage.at(folder);
+        files.save("");
+        Storage.use<FileStorage>(files);
+        Expect.is_true(Storage.set_text("theme/dark", "true"));
+        Expect.is_true(Storage.set_text("draft", "linha 1\nlinha 2"));
+        Expect.is_true(Storage.flush());
+        Storage.reset();
+        Storage.use<FileStorage>(FileStorage.at(folder));
+        Expect.is_false(Storage.recovered());
+        Expect.is_true(Storage.text("draft", "") == "linha 1\nlinha 2");
+        Expect.is_true(Storage.text("theme/dark", "") == "true");
+        Storage.reset();
+    }
+
+    [Test]
+    unsafe void a_damaged_file_is_renamed_and_storage_starts_empty() {
+        str folder = FileStorageTests.folder("damaged");
+        Storage.reset();
+        FileStorage files = FileStorage.at(folder);
+        files.save("djkv 1\ngarbage");
+        Storage.use<FileStorage>(files);
+        Expect.is_true(Storage.recovered(), "the damaged file is noticed");
+        Expect.equal(0, (i64)Storage.count());
+        Storage.set_text("a", "1");
+        Expect.is_true(Storage.flush(), "the new set is saved");
+        Expect.is_true(FileStorageTests.read_back(files, "storage.djkv.bad") == "djkv 1\ngarbage", "the damaged file is kept aside");
+        Storage.reset();
+        Storage.use<FileStorage>(FileStorage.at(folder));
+        Expect.is_true(Storage.text("a", "") == "1", "the new set is read back");
+        Storage.reset();
+    }
+}
+
+struct StorageKeyTests {
+    [Test]
+    unsafe void a_key_made_once_reads_and_writes_like_its_text() {
+        Storage.reset();
+        StorageKey key = StorageKey.of("settings/volume");
+        Expect.is_true(key.valid);
+        Expect.equal(15, (i64)key.text.length);
+        Expect.is_true(Storage.set_text(key, "7"));
+        Expect.is_true(Storage.text("settings/volume", "") == "7");
+        Expect.is_true(Storage.has(key));
+        signal<i32> volume = key.persisted<i32>(0);
+        Expect.equal(7, (i64)volume.peek());
+        volume.set(9);
+        Expect.is_true(Storage.text(key, "") == "9");
+        Storage.remove(key);
+        Expect.is_false(Storage.has("settings/volume"));
+        StorageKey bad = StorageKey.of("a\nb");
+        Expect.is_false(bad.valid);
+        Expect.is_false(Storage.set_text(bad, "x"));
+        bad.release();
+        Storage.reset();
+        key.release();
+    }
+}

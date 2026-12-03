@@ -1,0 +1,124 @@
+import std::types;
+import std::libc;
+import std::filesystem;
+
+namespace ui;
+
+struct mut FileStorageState {
+    i8* folder;
+    u32 folder_length;
+    i8* loaded;
+}
+
+// The native backend of Storage: one file, storage.djkv, in a folder that belongs to the app (%LOCALAPPDATA%\<app> on
+// Windows, the app's private files folder on Android). It is replaced atomically (a temporary file renamed over it),
+// so a crash or a killed process leaves the old or the new set, never half of one; a file that cannot be read is
+// renamed to storage.djkv.bad and kept.
+struct FileStorage : StorageBackend {
+    ptr state;
+
+    const i64 MAX_FILE = 67108864;
+
+    // 'folder' is absolute; backslashes are read as '/'. The folder is created when its parent exists.
+    public static unsafe FileStorage at(str folder) {
+        FileStorageState* s = (FileStorageState*)__djinn_alloc_zeroed((size_long)sizeof(FileStorageState));
+        s.folder = Storage.copy(folder);
+        mut u32 length = (u32)folder.length;
+        for (mut u32 i = 0; i < length; i = i + 1) {
+            if (s.folder[i] == 92) {
+                s.folder[i] = 47;
+            }
+        }
+        while (length > 3 && s.folder[length - 1] == 47) {
+            length = length - 1;
+            s.folder[length] = 0;
+        }
+        s.folder_length = length;
+        FileStorage storage = { .state = (ptr)s };
+        storage.create_folder();
+        return storage;
+    }
+
+    unsafe FileStorageState* data() {
+        return (FileStorageState*)this.state;
+    }
+
+    public unsafe Path folder_path() {
+        FileStorageState* s = this.data();
+        str text = { .data = s.folder, .length = (size)s.folder_length };
+        return Path.unchecked(text, true);
+    }
+
+    unsafe void create_folder() {
+        result<Directory, FsError> opened = Directory.open_root_sync(this.folder_path());
+        if (switch opened { Ok d -> true, Error e -> false }) {
+            return;
+        }
+        FileStorageState* s = this.data();
+        mut u32 cut = s.folder_length;
+        while (cut > 0 && s.folder[cut - 1] != 47) {
+            cut = cut - 1;
+        }
+        if (cut == 0) {
+            return;
+        }
+        mut u32 parent_length = cut - 1;
+        if (parent_length == 0 || (parent_length == 2 && s.folder[1] == 58)) {
+            parent_length = parent_length + 1;
+        }
+        str parent_text = { .data = s.folder, .length = (size)parent_length };
+        str leaf = { .data = s.folder + cut, .length = (size)(s.folder_length - cut) };
+        result<Path, FsError> leaf_path = Path.parse(leaf);
+        if (switch leaf_path { Ok p -> false, Error e -> true }) {
+            return;
+        }
+        Path inside = switch leaf_path { Ok p -> p, Error e -> Path.unchecked("x", false) };
+        result<Directory, FsError> parent = Directory.open_root_sync(Path.unchecked(parent_text, true));
+        if (switch parent { Ok d -> false, Error e -> true }) {
+            return;
+        }
+        Directory root = switch parent { Ok d -> d, Error e -> { .handle = -1 } };
+        root.create_dir_sync(inside);
+    }
+
+    public unsafe str load() {
+        FileStorageState* s = this.data();
+        if (s.loaded != (i8*)0) {
+            __djinn_free((void*)s.loaded);
+            s.loaded = (i8*)0;
+        }
+        result<Directory, FsError> opened = Directory.open_root_sync(this.folder_path());
+        if (switch opened { Ok d -> false, Error e -> true }) {
+            return "";
+        }
+        Directory root = switch opened { Ok d -> d, Error e -> { .handle = -1 } };
+        result<string, FsError> read = root.read_to_string_sync(Path.unchecked("storage.djkv", false), FileStorage.MAX_FILE);
+        if (switch read { Ok t -> false, Error e -> true }) {
+            return "";
+        }
+        string text = switch read { Ok t -> t, Error e -> "" };
+        str view = { .data = text.ptr(), .length = (size)text.length() };
+        s.loaded = Storage.copy(view);
+        str loaded = { .data = s.loaded, .length = view.length };
+        return loaded;
+    }
+
+    public unsafe bool save(str contents) {
+        result<Directory, FsError> opened = Directory.open_root_sync(this.folder_path());
+        if (switch opened { Ok d -> false, Error e -> true }) {
+            return false;
+        }
+        Directory root = switch opened { Ok d -> d, Error e -> { .handle = -1 } };
+        result<bool, FsError> written = root.write_atomic_sync(Path.unchecked("storage.djkv", false), contents);
+        return switch written { Ok done -> true, Error e -> false };
+    }
+
+    public unsafe void quarantine() {
+        result<Directory, FsError> opened = Directory.open_root_sync(this.folder_path());
+        if (switch opened { Ok d -> false, Error e -> true }) {
+            return;
+        }
+        Directory root = switch opened { Ok d -> d, Error e -> { .handle = -1 } };
+        root.rename_sync(Path.unchecked("storage.djkv", false), &root, Path.unchecked("storage.djkv.bad", false), true);
+    }
+}

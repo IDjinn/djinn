@@ -390,6 +390,7 @@ const $propList = (field, fallback, valid) => $propRead(field, fallback, (value)
 // into #app or <body>. A page the server rendered (HYDRATE, SERVER, STATIC) is adopted: its nodes are kept and given
 // to the app, which only wires them (see $adopt); a page that is not what the app renders is rendered again.
 const $mountApp = (render, mode, theme) => {
+  $theme.restore();
   if (!document.querySelector("style[data-djinn]")) {
     const style = document.createElement("style");
     style.setAttribute("data-djinn", "theme");
@@ -455,6 +456,7 @@ const $whenToMount = (element, strategy, mount) => {
 };
 
 const $mountIslands = (islands) => {
+  $theme.restore();
   for (const element of Array.from(document.querySelectorAll("dj-island"))) {
     let inside = false;
     for (let parent = element.parentNode; parent; parent = parent.parentNode) {
@@ -479,13 +481,130 @@ const $mountIslands = (islands) => {
   }
 };
 
+// Storage: the values a page keeps across visits, in localStorage under "dj:" (the native library keeps them in a file,
+// see store/storage.djinn). When localStorage is missing or refuses (private mode, a full quota) the values live in
+// memory for the visit and a warning says so. The "storage" event of another tab reaches the watchers of the key.
+const $storage = {
+  prefix: "dj:", memory: new Map(), watchers: new Map(), next: 1, paused: false, area: undefined,
+  local() {
+    if ($storage.area === undefined) {
+      try { $storage.area = typeof localStorage === "object" && localStorage !== null ? localStorage : null; } catch (error) { $storage.area = null; }
+      if ($storage.area !== null && typeof addEventListener === "function") {
+        addEventListener("storage", (event) => {
+          if (event.storageArea !== $storage.area) return;
+          if (event.key === null) { for (const key of $storage.watchers.keys()) $storage.tell(key, 0); return; }
+          if (event.key.startsWith($storage.prefix)) $storage.tell(event.key.slice($storage.prefix.length), 0);
+        });
+      }
+    }
+    return $storage.area;
+  },
+  valid(key) {
+    if (typeof key !== "string" || key.length === 0 || /[\u0000-\u001f\u007f]/.test(key)) return false;
+    let bytes = 0;
+    for (const char of key) { const code = char.codePointAt(0); bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4; }
+    return bytes <= 256;
+  },
+  get(key) {
+    if ($storage.paused) return null;
+    if ($storage.memory.has(key)) return $storage.memory.get(key);
+    const area = $storage.local();
+    if (area === null) return null;
+    try { return area.getItem($storage.prefix + key); } catch (error) { return null; }
+  },
+  has: (key) => $storage.get(key) !== null,
+  text: (key, fallback) => { const value = $storage.get(key); return value === null ? fallback : value; },
+  set(key, value, quiet) {
+    if ($storage.paused || !$storage.valid(key) || value.length > 1048576) return false;
+    if ($storage.get(key) === value) return true;
+    const area = $storage.local();
+    let kept = false;
+    if (area !== null && !$storage.memory.has(key)) {
+      try { area.setItem($storage.prefix + key, value); kept = true; }
+      catch (error) { console.warn(`djinn: storage refused '${key}' (${error.name}); it is kept for this visit only`); }
+    }
+    if (!kept) $storage.memory.set(key, value);
+    $storage.tell(key, quiet);
+    return kept;
+  },
+  remove(key) {
+    if ($storage.paused) return;
+    $storage.memory.delete(key);
+    const area = $storage.local();
+    if (area !== null) { try { area.removeItem($storage.prefix + key); } catch (error) {} }
+    $storage.tell(key, 0);
+  },
+  keys() {
+    const all = new Set($storage.memory.keys());
+    const area = $storage.local();
+    if (area !== null) {
+      try {
+        for (let i = 0; i < area.length; i++) { const name = area.key(i); if (name !== null && name.startsWith($storage.prefix)) all.add(name.slice($storage.prefix.length)); }
+      } catch (error) {}
+    }
+    return Array.from(all);
+  },
+  clear(prefix) { for (const key of $storage.keys()) if (key.startsWith(prefix)) $storage.remove(key); },
+  count: () => $storage.keys().length,
+  watch(key, changed) {
+    $storage.local();
+    const id = $storage.next++;
+    if (!$storage.watchers.has(key)) $storage.watchers.set(key, new Map());
+    $storage.watchers.get(key).set(id, changed);
+    return id;
+  },
+  unwatch(id) { for (const list of $storage.watchers.values()) list.delete(id); },
+  tell(key, quiet) {
+    const list = $storage.watchers.get(key);
+    if (!list) return;
+    const value = $storage.text(key, "");
+    for (const [id, changed] of Array.from(list)) if (id !== quiet) changed(value);
+  },
+};
+// A signal saved under 'key': booleans as "true" / "false", integers in decimal, text as it is (the native format). A
+// page adopted from the server shows the server's value (the fallback) and takes the saved one right after, so the
+// adoption matches what the server wrote.
+const $persistEncode = (value) => typeof value === "boolean" ? (value ? "true" : "false") : String(value);
+const $persistDecode = (text, fallback) => {
+  if (typeof fallback === "boolean") return text === "true" ? true : text === "false" ? false : fallback;
+  if (typeof fallback === "number") return /^-?[0-9]+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : fallback;
+  if (typeof fallback === "bigint") { try { return /^-?[0-9]+$/.test(text) ? BigInt(text) : fallback; } catch (error) { return fallback; } }
+  return text;
+};
+const $persisted = (key, fallback) => {
+  if ($storage.paused) return $signal(fallback);
+  const saved = $storage.get(key);
+  const start = saved === null ? fallback : $persistDecode(saved, fallback);
+  const later = $adopt !== null && start !== fallback;
+  let ready = !later;
+  const signal = $signal(later ? fallback : start);
+  if (later) Promise.resolve().then(() => { ready = true; $set(signal, start); });
+  const watch = $storage.watch(key, (text) => { ready = true; $set(signal, text === "" && !$storage.has(key) ? fallback : $persistDecode(text, $peek(signal))); });
+  $effect(() => {
+    const encoded = $persistEncode($read(signal));
+    if (!ready) return;
+    if ($storage.has(key) || encoded !== $persistEncode(fallback)) $storage.set(key, encoded, watch);
+  });
+  $onCleanup(() => $storage.unwatch(watch));
+  return signal;
+};
+
 // Theme: data-theme on <html>; the theme stylesheet follows it with light-dark().
+// The choice is kept in Storage ("ui/theme") and comes back with the page (restore, when the app or an island mounts).
 const $theme = {
-  set(mode) {
+  apply(mode) {
     const root = document.documentElement;
     if (mode === 1) root.setAttribute("data-theme", "light");
     else if (mode === 2) root.setAttribute("data-theme", "dark");
     else root.removeAttribute("data-theme");
+  },
+  set(mode) {
+    $theme.apply(mode);
+    if (mode === 1 || mode === 2) $storage.set("ui/theme", mode === 1 ? "light" : "dark", 0); else $storage.remove("ui/theme");
+  },
+  restore() {
+    const saved = $storage.get("ui/theme");
+    if (saved === "light") $theme.apply(1); else if (saved === "dark") $theme.apply(2);
   },
   isDark() {
     const forced = document.documentElement.getAttribute("data-theme");

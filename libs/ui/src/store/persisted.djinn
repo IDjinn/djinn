@@ -1,0 +1,170 @@
+import std::types;
+import std::libc;
+
+namespace ui;
+
+struct mut PersistedCell {
+    u32 watch;
+}
+
+// How a persisted signal writes its value: "true" / "false", integers in decimal, text as it is.
+struct PersistedText {
+    public static unsafe void encode<T>(TextBuffer* out, T value) {
+        if constexpr is_same<T, bool>() {
+            if (value) {
+                out.append("true");
+            } else {
+                out.append("false");
+            }
+        } else if constexpr is_same<T, str>() {
+            out.append(value);
+        } else if constexpr is_signed<T>() {
+            out.append_number((i64)value);
+        } else if constexpr is_unsigned<T>() {
+            PersistedText.unsigned_number(out, (u64)value);
+        }
+    }
+
+    static unsafe void unsigned_number(TextBuffer* out, u64 value) {
+        i8* digits = (i8*)__djinn_alloc_zeroed((size_long)24);
+        mut u32 count = 0;
+        mut u64 rest = value;
+        while (true) {
+            digits[count] = (i8)(48 + (i32)(rest % 10));
+            count = count + 1;
+            rest = rest / 10;
+            if (rest == 0) {
+                break;
+            }
+        }
+        while (count > 0) {
+            count = count - 1;
+            out.append_byte(digits[count]);
+        }
+        __djinn_free((void*)digits);
+    }
+
+    // The value 'text' holds, or 'fallback' when it is not a value of T (another type was saved under the key, or
+    // the number does not fit).
+    public static unsafe T decode<T>(str text, T fallback) {
+        if constexpr is_same<T, bool>() {
+            if (text == "true") {
+                return true;
+            }
+            if (text == "false") {
+                return false;
+            }
+            return fallback;
+        } else if constexpr is_same<T, str>() {
+            return text;
+        } else if constexpr is_integer<T>() {
+            mut size i = 0u;
+            mut bool negative = false;
+            if (text.length > 0u && text.data[0] == 45) {
+                negative = true;
+                i = 1u;
+            }
+            if (i >= text.length) {
+                return fallback;
+            }
+            mut u64 magnitude = 0;
+            while (i < text.length) {
+                i8 c = text.data[i];
+                if (c < 48 || c > 57) {
+                    return fallback;
+                }
+                u64 digit = (u64)(c - 48);
+                if (magnitude > (18446744073709551615 - digit) / 10) {
+                    return fallback;
+                }
+                magnitude = magnitude * 10 + digit;
+                i = i + 1u;
+            }
+            u64 bits = (u64)sizeof(T) * 8;
+            if constexpr is_signed<T>() {
+                u64 limit = (u64)1 << (bits - 1);
+                if (negative) {
+                    if (magnitude > limit) {
+                        return fallback;
+                    }
+                    if (magnitude == limit) {
+                        return (T)(0 - (i64)(limit - 1) - 1);
+                    }
+                    return (T)(0 - (i64)magnitude);
+                }
+                if (magnitude >= limit) {
+                    return fallback;
+                }
+                return (T)(i64)magnitude;
+            } else {
+                if (negative && magnitude != 0) {
+                    return fallback;
+                }
+                if (bits < 64 && magnitude >= ((u64)1 << bits)) {
+                    return fallback;
+                }
+                return (T)magnitude;
+            }
+        } else {
+            return fallback;
+        }
+    }
+}
+
+// A signal whose value is saved under 'key' (Storage) and read back the next time the app starts. T is a bool, an
+// integer or a str. A missing key or a saved value of another type gives 'fallback'. Two signals persisted under
+// the same key follow each other, and on the web so do two tabs. While Storage is paused (server rendering) it is
+// a plain signal holding 'fallback'. The key is copied once (a StorageKey: its length and hash are kept, so no read
+// or write measures it again); a str value read back stays valid until the key is written again.
+signal<T> persisted<T>(str key, T fallback) {
+    unsafe {
+        if (Storage.paused()) {
+            return signal<T>(fallback);
+        }
+        return persisted_under<T>(StorageKey.of(key), fallback, true);
+    }
+}
+
+// The signal of persisted<T> and StorageKey.persisted<T>; 'owned' frees the key with the signal.
+signal<T> persisted_under<T>(StorageKey name, T fallback, bool owned) {
+    unsafe {
+        T start = PersistedText.decode<T>(Storage.text(name, ""), fallback);
+        mut T initial = fallback;
+        if (Storage.has(name)) {
+            initial = start;
+        }
+        signal<T> value = signal<T>(initial);
+        PersistedCell* cell = (PersistedCell*)__djinn_alloc_zeroed((size_long)sizeof(PersistedCell));
+        cell.watch = Storage.watch_key(name, (str text) => {
+            if (text.length == 0u && !Storage.has(name)) {
+                value.set(fallback);
+            } else {
+                value.set(PersistedText.decode<T>(text, value.peek()));
+            }
+        });
+        Reactive.effect(() => {
+            T current = value.get();
+            TextBuffer out = TextBuffer.create();
+            PersistedText.encode<T>(&out, current);
+            if (Storage.has(name)) {
+                Storage.write(name, out.view(), cell.watch);
+            } else {
+                TextBuffer base = TextBuffer.create();
+                PersistedText.encode<T>(&base, fallback);
+                if (!(out.view() == base.view())) {
+                    Storage.write(name, out.view(), cell.watch);
+                }
+                base.release();
+            }
+            out.release();
+        });
+        Reactive.on_cleanup(() => {
+            Storage.unwatch(cell.watch);
+            __djinn_free((void*)cell);
+            if (owned) {
+                name.release();
+            }
+        });
+        return value;
+    }
+}

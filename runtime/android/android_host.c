@@ -27,6 +27,7 @@ extern int main(int argc, char** argv);
 static __thread struct android_app* djinn_app = NULL;
 static __thread int djinn_window_ready = 0;
 static __thread int djinn_dirty = 0;
+static __thread int djinn_save = 0;
 
 #define TOUCH_CAPACITY 64
 typedef struct { float x, y; int action; } djinn_touch_t;
@@ -173,6 +174,11 @@ static void on_command(struct android_app* app, int32_t command)
     case APP_CMD_TERM_WINDOW:
         djinn_window_ready = 0;
         break;
+    case APP_CMD_PAUSE:
+    case APP_CMD_SAVE_STATE:
+    case APP_CMD_STOP:
+        djinn_save = 1;
+        break;
     case APP_CMD_WINDOW_RESIZED:
     case APP_CMD_WINDOW_REDRAW_NEEDED:
     case APP_CMD_CONFIG_CHANGED:
@@ -263,6 +269,22 @@ int djinn_android_pump(int timeout_ms)
     }
     if (djinn_app->destroyRequested) return -1;
     return djinn_window_ready;
+}
+
+// 1 once after the activity was paused, stopped or asked to save its state: the system may kill the process from
+// then on without notice, so what the app keeps (Storage) has to be written now.
+int djinn_android_take_save(void)
+{
+    int save = djinn_save;
+    djinn_save = 0;
+    return save;
+}
+
+// The app's private files folder (Context.getFilesDir()); no other app can read it.
+const char* djinn_android_files_dir(void)
+{
+    if (djinn_app == NULL || djinn_app->activity == NULL) return NULL;
+    return djinn_app->activity->internalDataPath;
 }
 
 int djinn_android_take_dirty(void)
