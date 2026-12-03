@@ -441,7 +441,8 @@ the press feedback on buttons (scale .97) and the sliding switch thumb; dialogs 
 heights (a photo grid grouped by month and day, a feed with headers): their tops are summed once and the first row in view is
 found by binary search. With `height` above 0 it is its own scrolling box; with `height={0}` it has no box of its own, lays out
 at its full height and follows whatever scrolls around it (the nearest container with `overflow: auto | scroll`, else the
-page), so it can sit under a header inside an app's content area. It looks again when anything scrolls (a container's `scroll`
+page), so it can sit under a header inside an app's content area. It keeps at least three rows on each side of the view, and
+no less than half a view above and a whole one below. It looks again when anything scrolls (a container's `scroll`
 bubbles to the document, and the page now sends one there too) and after each layout (`LayoutWatch.add_mounted`), so a resize or
 the first layout puts the right rows in. Native only for now.
 
@@ -460,9 +461,13 @@ Not yet: skew, shared-element page transitions, keyframes for other properties, 
 Scrolling glides like the system's: in the native host the wheel, the arrow / Page / Home / End keys and focus changes move a
 goal and the offset eases to it (`Scroll.set_smooth(true)`, advanced by `Animation.advance`); it lands at once without that and
 under reduced motion. A page wider than the window scrolls sideways by default (horizontal wheel, Shift + wheel, Left / Right).
+A finger does not glide: while it drags, the content follows it one to one (`Scroll.drag`, which sends the `scroll` event), and
+when it lifts while moving (`Scroll.track` / `Scroll.track_speed`) the content keeps going and slows down by friction
+(`Scroll.fling`, speed x e^(-t / 325 ms)) until it stops, reaches an end (a pull on the rubber band) or a finger comes down on it
+(`Scroll.stop_fling`; that touch is no click). The Android host does this.
 In the Windows host the extra mouse buttons go back / forward through the router, and Escape closes a `Dialog`.
 `Timers.every(ms, handler)` / `Timers.every_mounted` run a handler on the host clock (a handler that sets a signal drives
-looping transitions; see the Motion page of `examples/ui-native`). Not yet: rubber-band overscroll, an inline `style` attribute.
+looping transitions; see the Motion page of `examples/ui-native`).
 
 ## Navigation
 
@@ -588,7 +593,9 @@ track pages.
   12 MP photo becomes a tile-sized bitmap and never a 48 MB one. No bitmap is larger than the picture area of the atlas
   (2046 x 1022): one that would be (a photo in a big box, a tall or very wide picture) is reduced further, its
   proportions kept, and drawn scaled up. The same happens, 3/4 at a time, to a picture that finds no room because of the
-  ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. The EXIF
+  ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. Before
+  that, the room scattered between pictures is used, and the pictures are moved together when needed. One that finds no
+  room at all is no error: the element keeps waiting, and it is asked for again once room may be there. The EXIF
   orientation of a JPEG is applied.
 - **Placeholders.** `<img src={path} placeholder="data:image/jpeg;base64,...">` shows a tiny picture sent along with the
   data (a server's 32 px version of a photo, usually under 1 KB) while the real one is on its way: with no `src` yet
@@ -608,7 +615,8 @@ track pages.
   the `width`/`height` attributes and then the size of the picture (read from the header on a worker, `Images.natural`),
   and the missing side follows its aspect ratio. A URL needs quotes in `url("...")`.
 - **Events.** `on_load` and `on_error` (the `load` and `error` events) run on the element that asked for the picture, and
-  it gets `data-image="ready"` or `"error"`.
+  it gets `data-image="ready"` or `"error"`. An element that comes to a picture already in the atlas (a row mounted again,
+  a second tile with the same `src`) or already failed gets the same, right after the first frame that draws it.
 - **Sources.** A file path, or bytes the app has (`Images.acquire_bytes(key, data, length, w, h)`). Content URIs of
   Android's media store are not read yet.
 
