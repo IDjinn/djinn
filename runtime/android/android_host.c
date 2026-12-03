@@ -8,6 +8,7 @@
 #include <android/native_window.h>
 #include <android_native_app_glue.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,9 +218,31 @@ static int32_t on_input(struct android_app* app, AInputEvent* event)
 }
 
 // The glue runs this on its own thread: it starts the Djinn program, whose main runs the UI host loop.
+// One Djinn program per process: its globals (the UI block lists, the signals) are not thread safe. Starting the launcher
+// again while the app runs creates a second activity, whose glue thread lands here; that one is finished and returns.
+static atomic_int djinn_main_running = 0;
+
+// What other threads need to call into Java (the media store shim, the image workers): the activity and the VM.
+static jobject djinn_process_activity = NULL;
+static JavaVM* djinn_process_vm = NULL;
+
+jobject djinn_android_activity(void) { return djinn_process_activity; }
+JavaVM* djinn_android_vm(void) { return djinn_process_vm; }
+
+// Wakes the app thread's looper (a reply from the system arrived on another thread).
+void djinn_android_wake(void) { if (djinn_looper != NULL) ALooper_wake(djinn_looper); }
+
 void android_main(struct android_app* app)
 {
+    if (atomic_exchange(&djinn_main_running, 1) != 0)
+    {
+        djinn_android_log("android_main: the program is already running, ignoring the second entry");
+        ANativeActivity_finish(app->activity);
+        return;
+    }
     djinn_app = app;
+    djinn_process_activity = app->activity->clazz;
+    djinn_process_vm = app->activity->vm;
     djinn_looper = ALooper_forThread();
     redirect_stdio();
     app->onAppCmd = on_command;
@@ -227,6 +250,7 @@ void android_main(struct android_app* app)
     djinn_android_log("android_main: starting the Djinn program");
     main(0, NULL);
     ANativeActivity_finish(app->activity);
+    atomic_store(&djinn_main_running, 0);
 }
 
 // Waits up to timeout_ms (-1: until something happens) for events. Returns -1 when the activity is being destroyed,

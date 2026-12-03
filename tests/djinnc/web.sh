@@ -49,6 +49,9 @@ if cat "$out/app.js" "$out"/djinn.*.js | grep -q "WebAssembly"; then
     fail "the web target must not use WebAssembly"
 fi
 node tests/web/js/app.mjs "$out/app.js" || fail "examples/web-app must work in the page"
+# the portable Media on the web: a page picks files with the browser's file input and gets URLs
+"$compiler" tests/web/js/media_app --target web -o "$out/media" --lib-dir "$libs" "${flags[@]}" > "$out/media.log" 2>&1     || { cat "$out/media.log"; fail "the media app must build for the web"; }
+node tests/web/js/media.mjs "$out/media.js" || fail "Media on the web"
 
 # the server side needs the native libraries
 native_libs="$out/native_libs"

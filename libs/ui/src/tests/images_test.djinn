@@ -1,0 +1,222 @@
+namespace ui;
+
+import testing;
+import std::types;
+import std::libc;
+
+public extern "C" {
+    i32 remove(i8* path);
+}
+
+struct ImagesTests {
+    static unsafe u8* tiny_png(u32* length) {
+        // 8x4 RGBA: red on the left half, blue on the right half
+        u8[83] bytes = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 4, 8, 6, 0, 0, 0, 179, 205, 126, 240, 0, 0, 0, 26, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 240, 159, 1, 9, 48, 162, 114, 25, 152, 24, 8, 0, 202, 21, 0, 0, 117, 162, 3, 6, 40, 188, 142, 150, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+        u8* copy = (u8*)__djinn_alloc((size_long)83);
+        memcpy((void*)copy, (void*)&bytes[0], (size_long)83);
+        *length = 83;
+        return copy;
+    }
+
+    static unsafe bool wait(u32 handle) {
+        for (mut u32 spin = 0; spin < 50000000; spin = spin + 1) {
+            Images.pump();
+            if (!Images.is_loading(handle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static unsafe u32 texel(u32 x, u32 y) {
+        Atlas* atlas = Fonts.atlas();
+        u8* p = atlas.pixels + (size_long)((y * atlas.width + x) * 4);
+        return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+    }
+
+    [Test]
+    unsafe void a_png_is_decoded_off_thread_and_stored_in_the_atlas() {
+        Images.clear();
+        u32 length = 0;
+        u8* data = ImagesTests.tiny_png(&length);
+        u32 handle = Images.acquire_bytes("tiny", data, length, 0, 0);
+        __djinn_free((void*)data);
+        Expect.is_true(handle != 0, "a handle");
+        Expect.is_true(ImagesTests.wait(handle), "the worker finished");
+        Expect.is_true(Images.is_ready(handle), "decoded");
+        Expect.equal(8, (i64)Images.width(handle));
+        Expect.equal(4, (i64)Images.height(handle));
+        mut f32 left = (f32)0.0;
+        mut f32 top = (f32)0.0;
+        mut f32 right = (f32)0.0;
+        mut f32 bottom = (f32)0.0;
+        Images.uv(handle, &left, &top, &right, &bottom);
+        f32 atlas = (f32)Fonts.ATLAS;
+        u32 x = (u32)(left * atlas + (f32)0.5);
+        u32 y = (u32)(top * atlas + (f32)0.5);
+        Expect.equal(4278190335, (i64)ImagesTests.texel(x, y), "top-left is opaque red");
+        Expect.equal(65535, (i64)(ImagesTests.texel(x + 7, y + 3) & 65535), "bottom-right is blue with full alpha");
+        Expect.equal((i64)ImagesTests.texel(x, y), (i64)ImagesTests.texel(x - 1, y), "the border repeats the edge");
+        Expect.is_true(y >= Fonts.GLYPH_ROWS, "the picture lives below the glyphs");
+        Images.clear();
+    }
+
+    [Test]
+    unsafe void the_same_request_shares_one_entry_and_junk_fails() {
+        Images.clear();
+        u8[4] junk = [1, 2, 3, 4];
+        u32 first = Images.acquire_bytes("junk", &junk[0], 4, 0, 0);
+        u32 again = Images.acquire_bytes("junk", &junk[0], 4, 0, 0);
+        Expect.equal((i64)first, (i64)again, "one entry per source and size");
+        Expect.is_true(ImagesTests.wait(first));
+        Expect.is_true(Images.is_failed(first), "not a picture");
+        u32 missing = Images.acquire("no/such/file.png", 0, 0);
+        Expect.is_true(ImagesTests.wait(missing));
+        Expect.is_true(Images.is_failed(missing), "a file that does not exist");
+        Images.clear();
+    }
+
+    [Test]
+    unsafe void freeing_a_picture_returns_its_atlas_space() {
+        Images.clear();
+        u32 length = 0;
+        u8* data = ImagesTests.tiny_png(&length);
+        u32 a = Images.acquire_bytes("a", data, length, 0, 0);
+        Expect.is_true(ImagesTests.wait(a));
+        mut f32 l1 = (f32)0.0;
+        mut f32 t1 = (f32)0.0;
+        mut f32 r1 = (f32)0.0;
+        mut f32 b1 = (f32)0.0;
+        Images.uv(a, &l1, &t1, &r1, &b1);
+        Images.clear();
+        u32 b = Images.acquire_bytes("b", data, length, 0, 0);
+        Expect.is_true(ImagesTests.wait(b));
+        mut f32 l2 = (f32)0.0;
+        mut f32 t2 = (f32)0.0;
+        mut f32 r2 = (f32)0.0;
+        mut f32 b2 = (f32)0.0;
+        Images.uv(b, &l2, &t2, &r2, &b2);
+        Expect.equal((i64)(l1 * (f32)2048.0), (i64)(l2 * (f32)2048.0), "the same spot again");
+        Expect.equal((i64)(t1 * (f32)2048.0), (i64)(t2 * (f32)2048.0));
+        __djinn_free((void*)data);
+        Images.clear();
+    }
+}
+
+struct ImagePaintTests {
+    static unsafe void write_file(i8* path) {
+        u32 length = 0;
+        u8* data = ImagesTests.tiny_png(&length);
+        FILE* file = fopen(path, "wb");
+        fwrite((void*)data, 1, (size_long)length, file);
+        fclose(file);
+        __djinn_free((void*)data);
+    }
+
+    static unsafe void cleanup(i8* path) {
+        remove(path);
+    }
+
+    static unsafe void settle() {
+        for (mut u32 spin = 0; spin < 50000000; spin = spin + 1) {
+            Images.pump();
+            if (Images.pending() == 0) {
+                return;
+            }
+        }
+    }
+
+    static unsafe Canvas draw(Node root, u32 width, u32 height) {
+        Images.begin_frame();
+        mut Canvas first = Shot.take(root, width, height);
+        first.release();
+        ImagePaintTests.settle();
+        Images.begin_frame();
+        return Shot.take(root, width, height);
+    }
+
+    [Test]
+    unsafe void an_img_draws_its_picture_once_it_arrived() {
+        Images.clear();
+        ImagePaintTests.write_file("ui_test_a.png");
+        Node picture = Node.element("img").attr("src", "ui_test_a.png").attr("width", "16").attr("height", "8");
+        mut Canvas canvas = ImagePaintTests.draw(picture, 20, 20);
+        Expect.equal(0xFF0000FF, (i64)canvas.at(2, 2), "the left half is red");
+        Expect.equal(0x0000FFFF, (i64)canvas.at(13, 5), "the right half is blue");
+        Expect.equal(0xFFFFFFFF, (i64)canvas.at(2, 10), "below the picture is the page");
+        canvas.release();
+        Images.clear();
+        ImagePaintTests.cleanup("ui_test_a.png");
+    }
+
+    [Test]
+    unsafe void load_and_error_events_reach_the_element() {
+        Images.clear();
+        ImagePaintTests.write_file("ui_test_b.png");
+        u32 root = Reactive.root(() => {
+            auto loaded = state((i32)0);
+            auto failed = state((i32)0);
+            Node good = html!{ <img src="ui_test_b.png" width="8" height="4" on_load={() => loaded.set(loaded.peek() + 1)} on_error={() => failed.set(failed.peek() + 1)}/> };
+            Node bad = html!{ <img src="no_such_picture.png" width="8" height="4" on_load={() => loaded.set(loaded.peek() + 10)} on_error={() => failed.set(failed.peek() + 1)}/> };
+            Node page = Node.element("div").child(good).child(bad);
+            mut Canvas canvas = ImagePaintTests.draw(page, 20, 20);
+            canvas.release();
+            Expect.equal(1, (i64)loaded.peek(), "the picture that exists reported load once");
+            Expect.equal(1, (i64)failed.peek(), "the missing one reported error once");
+            Expect.equal_text("ready", Dom.attr(good.id, "data-image").data);
+            Expect.equal_text("error", Dom.attr(bad.id, "data-image").data);
+        });
+        Reactive.dispose(root);
+        Images.clear();
+        ImagePaintTests.cleanup("ui_test_b.png");
+    }
+
+    [Test]
+    unsafe void an_img_without_a_size_takes_the_size_of_the_picture() {
+        Images.clear();
+        ImagePaintTests.write_file("ui_test_c.png");
+        Node picture = Node.element("img").attr("src", "ui_test_c.png");
+        mut Canvas canvas = ImagePaintTests.draw(picture, 20, 20);
+        Rect rect = Layout.rect(picture.id);
+        Expect.equal(8, (i64)rect.width, "8 px wide");
+        Expect.equal(4, (i64)rect.height, "4 px high");
+        canvas.release();
+        Images.clear();
+        ImagePaintTests.cleanup("ui_test_c.png");
+    }
+
+    [Test]
+    unsafe void object_fit_cover_crops_and_contain_leaves_bands() {
+        Images.clear();
+        ImagePaintTests.write_file("ui_test_d.png");
+        Styles.add(".ic { width: 8px; height: 8px; object-fit: cover; } .in { width: 8px; height: 8px; object-fit: contain; }");
+        Node cover = Node.element("img").attr("src", "ui_test_d.png").attr("class", "ic");
+        mut Canvas shot = ImagePaintTests.draw(cover, 10, 10);
+        Expect.equal(0xFF0000FF, (i64)shot.at(1, 0), "the centre of the picture, left of the seam");
+        Expect.equal(0x0000FFFF, (i64)shot.at(6, 7), "and right of it, up to the last row");
+        shot.release();
+        Node contain = Node.element("img").attr("src", "ui_test_d.png").attr("class", "in");
+        mut Canvas bands = ImagePaintTests.draw(contain, 10, 10);
+        Expect.equal(0xFFFFFFFF, (i64)bands.at(1, 0), "the band above the picture");
+        Expect.equal(0xFF0000FF, (i64)bands.at(1, 3), "the picture itself");
+        Expect.equal(0xFFFFFFFF, (i64)bands.at(1, 7), "the band below it");
+        bands.release();
+        Images.clear();
+        ImagePaintTests.cleanup("ui_test_d.png");
+    }
+
+    [Test]
+    unsafe void a_background_image_is_clipped_by_the_radius() {
+        Images.clear();
+        ImagePaintTests.write_file("ui_test_e.png");
+        Styles.add(".ib { width: 16px; height: 16px; border-radius: 8px; background-image: url(\"ui_test_e.png\"); background-size: cover; background-position: center; }");
+        Node box = Node.element("div").attr("class", "ib");
+        mut Canvas canvas = ImagePaintTests.draw(box, 20, 20);
+        Expect.equal(0xFFFFFFFF, (i64)canvas.at(0, 0), "the corner is cut off by the radius");
+        Expect.equal(0xFF0000FF, (i64)canvas.at(5, 8), "the picture shows inside");
+        Expect.equal(0x0000FFFF, (i64)canvas.at(11, 8));
+        canvas.release();
+        Images.clear();
+        ImagePaintTests.cleanup("ui_test_e.png");
+    }
+}
