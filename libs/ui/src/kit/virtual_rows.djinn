@@ -1,0 +1,189 @@
+import std::types;
+import std::libc;
+
+namespace ui;
+
+// What a VirtualRows remembers: the top of each row (CSS px, count + 1 entries, the last one is the total height), the
+// rows it keeps, the window they cover and the node that scrolls it.
+struct mut RowsState {
+    i32* offsets;
+    ListState* rows;
+    i32 first;
+    i32 last;
+    bool built;
+    u32 space;
+}
+
+// A list of 'count' rows of different heights ('row_height(i)' CSS pixels) that mounts only the rows in view, however
+// long it is: a photo grid grouped by month and day, a feed with headers. With 'height' above 0 it is its own scrolling
+// box of that height, like VirtualList. With 'height' 0 it has no box of its own: it lays out at its full height inside
+// whatever already scrolls around it (the nearest container with overflow auto or scroll, else the page) and follows
+// that scroller, so it can sit under a header in an app's content area. Rows are found by binary search over the
+// offsets, keep their state while they stay in the window and are disposed when they leave.
+struct VirtualRows {
+    i32 count;
+    fn(i32) -> i32 row_height;
+    fn(i32) -> Node row;
+    i32 height;
+
+    const i32 OVERSCAN = 3;
+
+    static unsafe Node slot(RowsState* state, VirtualRows* list, i32 index) {
+        mut TextBuffer style = TextBuffer.create();
+        style.append("position:absolute;left:0;right:0;top:");
+        style.append_number((i64)state.offsets[index]);
+        style.append("px;height:");
+        style.append_number((i64)(state.offsets[index + 1] - state.offsets[index]));
+        style.append("px");
+        Node wrapper = Node.element("div").attr("class", "virtual-row").attr("role", "listitem");
+        Dom.set_attr(wrapper.id, "style", style.data, style.length);
+        style.release();
+        wrapper.child(list.row(index));
+        return wrapper;
+    }
+
+    // The index of the row under 'y' CSS px from the top of the list (the last row below the end).
+    static unsafe i32 row_at(RowsState* state, i32 count, i32 y) {
+        mut i32 low = 0;
+        mut i32 high = count - 1;
+        while (low < high) {
+            i32 middle = (low + high + 1) / 2;
+            if (state.offsets[middle] <= y) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        return low;
+    }
+
+    // The scrolled part of the list in view, in CSS px from its top: 'from' and 'to'. False before the first layout.
+    static unsafe bool visible(VirtualRows* list, RowsState* state, u32 box, i32* from, i32* to) {
+        f32 scale = (f32)Styles.device_scale();
+        if (list.height > 0) {
+            *from = (i32)(Scroll.top(box) / scale);
+            *to = *from + list.height;
+            return true;
+        }
+        LayoutBox* space = Layout.box(state.space);
+        mut u32 holder = Dom.parent(state.space);
+        while (holder != 0 && !Scroll.container(holder)) {
+            holder = Dom.parent(holder);
+        }
+        mut f32 view_top = (f32)0.0;
+        mut f32 view_height = (f32)0.0;
+        if (holder != 0) {
+            LayoutBox* outer = Layout.box(holder);
+            view_top = outer.top + outer.border.top + Scroll.top(holder);
+            view_height = outer.height - outer.border.top - outer.border.bottom;
+        } else {
+            view_top = Scroll.page_top();
+            view_height = Layout.viewport_height();
+        }
+        if (view_height <= (f32)0.0) {
+            return false;
+        }
+        *from = (i32)((view_top - space.top) / scale);
+        *to = (i32)((view_top + view_height - space.top) / scale);
+        return true;
+    }
+
+    // Mounts what is in view and drops what left it.
+    static unsafe void sync(VirtualRows* list, RowsState* state, u32 box) {
+        if (list.count <= 0) {
+            return;
+        }
+        mut i32 from = 0;
+        mut i32 to = 0;
+        if (!VirtualRows.visible(list, state, box, &from, &to)) {
+            from = 0;
+            to = 0;
+        }
+        mut i32 first = 0;
+        mut i32 last = 0;
+        if (to > 0 && from < state.offsets[list.count]) {
+            first = VirtualRows.row_at(state, list.count, from) - VirtualRows.OVERSCAN;
+            last = VirtualRows.row_at(state, list.count, to) + 1 + VirtualRows.OVERSCAN;
+        } else if (from <= 0) {
+            last = VirtualRows.OVERSCAN;
+        }
+        if (first < 0) {
+            first = 0;
+        }
+        if (last > list.count) {
+            last = list.count;
+        }
+        if (state.built && state.first == first && state.last == last) {
+            return;
+        }
+        state.built = true;
+        state.first = first;
+        state.last = last;
+        mut i32 shown = last - first;
+        if (shown < 0) {
+            shown = 0;
+        }
+        Lists.begin(state.rows, (u32)shown);
+        for (mut i32 k = 0; k < shown; k = k + 1) {
+            i32 index = first + k;
+            if (!Lists.adopt(state.rows, (u32)k, (i64)index)) {
+                Scope saved = Lists.open(state.rows, (u32)k);
+                Node node = VirtualRows.slot(state, list, index);
+                Lists.close(state.rows, (u32)k, node, saved);
+            }
+        }
+        Lists.finish(state.rows);
+    }
+
+    static unsafe void free(RowsState* state) {
+        Lists.release(state.rows);
+        __djinn_free((void*)state.offsets);
+        __djinn_free((void*)state);
+    }
+
+    public unsafe Node render() {
+        RowsState* state = (RowsState*)__djinn_alloc_zeroed((size_long)sizeof(RowsState));
+        mut i32 count = this.count;
+        if (count < 0) {
+            count = 0;
+        }
+        state.offsets = (i32*)__djinn_alloc_zeroed((size_long)((count + 1) * (i32)sizeof(i32)));
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            mut i32 tall = this.row_height(i);
+            if (tall < 0) {
+                tall = 0;
+            }
+            state.offsets[i + 1] = state.offsets[i] + tall;
+        }
+        mut TextBuffer size = TextBuffer.create();
+        size.append("position:relative;height:");
+        size.append_number((i64)state.offsets[count]);
+        size.append("px");
+        Node space = Node.element("div").attr("class", "virtual-space");
+        Dom.set_attr(space.id, "style", size.data, size.length);
+        state.space = space.id;
+        state.rows = Lists.create(space.id);
+        Reactive.on_cleanup(() => VirtualRows.free(state));
+        if (this.height > 0) {
+            size.clear();
+            size.append("height:");
+            size.append_number((i64)this.height);
+            size.append("px");
+            Node box = Node.element("div").attr("class", "virtual").attr("role", "list");
+            Dom.set_attr(box.id, "style", size.data, size.length);
+            size.release();
+            box.child(space);
+            u32 id = box.id;
+            Dom.listen_mounted(id, "scroll", () => VirtualRows.sync(this, state, id));
+            VirtualRows.sync(this, state, id);
+            return box;
+        }
+        size.release();
+        space.attr("role", "list");
+        u32 id = space.id;
+        Dom.listen_mounted(Dom.document(), "scroll", () => VirtualRows.sync(this, state, id));
+        LayoutWatch.add_mounted(() => VirtualRows.sync(this, state, id));
+        VirtualRows.sync(this, state, id);
+        return space;
+    }
+}
