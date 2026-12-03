@@ -33,6 +33,14 @@ struct mut ScrollSystem {
     bool smooth;
     bool has_last;
     u32 last;
+    // the inertia after a flick: what moves (a container, or the page when 0) and its speed in device px per ms
+    bool fling;
+    u32 fling_id;
+    f32 fling_speed;
+    // where a finger that drags was lately (a ring of SAMPLES), for its speed when it lifts
+    f32* track_y;
+    u32* track_at;
+    u32 track_count;
 }
 
 // Scrolling. An element whose overflow is auto or scroll scrolls its content when it is taller (or wider) than
@@ -41,6 +49,9 @@ struct mut ScrollSystem {
 // Scroll.wheel with the wheel delta and the pointer position; Scroll.key handles PageUp / PageDown / Home / End /
 // arrows for the focused element.
 struct Scroll {
+    const f32 FRICTION = 325.0; // ms for the speed of a fling to fall by e
+    const u32 SAMPLES = 16;
+
     public static unsafe void touch() {
         Scroll.system().version = Scroll.system().version + 1;
     }
@@ -67,6 +78,8 @@ struct Scroll {
         system.page_goal_y = (f32)0.0;
         system.page_stretch = (f32)0.0;
         system.page_stretch_x = (f32)0.0;
+        system.fling = false;
+        system.track_count = 0;
         system.version = system.version + 1;
     }
 
@@ -111,6 +124,10 @@ struct Scroll {
         f32 factor = (f32)1.0 - Math.exp((f32)0.0 - (f32)step / (f32)90.0);
         mut bool moving = false;
         mut bool changed = false;
+        if (system.fling) {
+            Scroll.coast(step);
+            moving = true;
+        }
         mut u32 i = 0;
         while (i < system.count) {
             ScrollEntry* entry = &system.items[i];
@@ -260,6 +277,7 @@ struct Scroll {
         if (nx == entry.x && ny == entry.y) {
             return false;
         }
+        Scroll.forget(id);
         entry.x = nx;
         entry.y = ny;
         entry.goal_x = nx;
@@ -283,6 +301,7 @@ struct Scroll {
         if (nx == entry.goal_x && ny == entry.goal_y) {
             return false;
         }
+        Scroll.forget(id);
         entry.goal_x = nx;
         entry.goal_y = ny;
         Scroll.system().version = Scroll.system().version + 1;
@@ -298,6 +317,7 @@ struct Scroll {
             return false;
         }
         ScrollEntry* entry = Scroll.find(id, true);
+        Scroll.forget(id);
         entry.goal_x = Scroll.clamp(x, Scroll.max_x(id));
         entry.goal_y = Scroll.clamp(y, Scroll.max_y(id));
         Scroll.system().version = Scroll.system().version + 1;
@@ -412,6 +432,7 @@ struct Scroll {
         ScrollSystem* system = Scroll.system();
         f32 ny = Scroll.clamp(y, system.page_limit);
         if (ny != system.page_y || ny != system.page_goal_y) {
+            Scroll.forget(0);
             system.page_y = ny;
             system.page_goal_y = ny;
             system.version = system.version + 1;
@@ -435,6 +456,7 @@ struct Scroll {
     // Moves the page by a delta (gliding when smooth scrolling is on). True when it has somewhere to go.
     static unsafe bool page_move(f32 dx, f32 dy) {
         ScrollSystem* system = Scroll.system();
+        Scroll.forget(0);
         if (Scroll.gliding()) {
             f32 gx = Scroll.clamp(system.page_goal_x + dx, system.page_limit_x);
             f32 gy = Scroll.clamp(system.page_goal_y + dy, system.page_limit);
@@ -503,6 +525,16 @@ struct Scroll {
     // The mouse wheel at a point of the window (client pixels): the innermost scroll container under it that can
     // still move takes the delta, then the ones around it, then the page. Positive is down.
     public static unsafe bool wheel(f32 x, f32 y, f32 dy) {
+        return Scroll.push(x, y, dy, false);
+    }
+
+    // The same for a finger that drags: the content follows it at once, without the glide. (x, y) is where the drag
+    // began, so the same content keeps it when the finger leaves it.
+    public static unsafe bool drag(f32 x, f32 y, f32 dy) {
+        return Scroll.push(x, y, dy, true);
+    }
+
+    static unsafe bool push(f32 x, f32 y, f32 dy, bool direct) {
         u32 target = Hit.at(x, y);
         mut u32 holder = target;
         mut u32 edge = 0;
@@ -512,14 +544,24 @@ struct Scroll {
                 if (edge == 0 && Scroll.max_y(holder) > (f32)0.0) {
                     edge = holder;
                 }
-                bool room = (down && Scroll.goal_top(holder) < Scroll.max_y(holder)) || (!down && Scroll.goal_top(holder) > (f32)0.0);
-                if (room && Scroll.glide_by(holder, (f32)0.0, dy)) {
-                    return true;
+                if (direct) {
+                    if (Scroll.shift(holder, dy)) {
+                        return true;
+                    }
+                } else {
+                    bool room = (down && Scroll.goal_top(holder) < Scroll.max_y(holder)) || (!down && Scroll.goal_top(holder) > (f32)0.0);
+                    if (room && Scroll.glide_by(holder, (f32)0.0, dy)) {
+                        return true;
+                    }
                 }
             }
             holder = Dom.parent(holder);
         }
-        if (Scroll.page_by(dy)) {
+        if (direct) {
+            if (Scroll.shift_page(dy)) {
+                return true;
+            }
+        } else if (Scroll.page_by(dy)) {
             return true;
         }
         if (Scroll.gliding()) {
@@ -536,6 +578,200 @@ struct Scroll {
             return true;
         }
         return false;
+    }
+
+    // Moves the offset of a container at once by 'dy' (fractions are kept), its glide goal with it, and tells its
+    // listeners. False when it cannot move that way.
+    static unsafe bool shift(u32 id, f32 dy) {
+        ScrollEntry* entry = Scroll.find(id, true);
+        f32 limit = Scroll.max_y(id);
+        f32 from = Px.min(entry.y, limit);
+        f32 to = Scroll.clamp(from + dy, limit);
+        if (to == from) {
+            return false;
+        }
+        entry.y = to;
+        entry.goal_y = to;
+        Scroll.system().version = Scroll.system().version + 1;
+        Dom.dispatch(id, "scroll");
+        return true;
+    }
+
+    static unsafe bool shift_page(f32 dy) {
+        ScrollSystem* system = Scroll.system();
+        f32 from = Px.min(system.page_y, system.page_limit);
+        f32 to = Scroll.clamp(from + dy, system.page_limit);
+        if (to == from) {
+            return false;
+        }
+        system.page_y = to;
+        system.page_goal_y = to;
+        system.version = system.version + 1;
+        Scroll.page_moved();
+        return true;
+    }
+
+    static unsafe bool room(f32 offset, f32 limit, f32 speed) {
+        if (speed > (f32)0.0) {
+            return offset < limit;
+        }
+        return offset > (f32)0.0;
+    }
+
+    // A finger let go while it moved: what is under (x, y) and can move keeps going at 'speed' (device px per ms,
+    // positive is down) and slows down by friction, in 'advance'. Needs smooth scrolling (a host that calls
+    // Animation.advance every loop). False when nothing there can move that way.
+    public static unsafe bool fling(f32 x, f32 y, f32 speed) {
+        ScrollSystem* system = Scroll.system();
+        system.fling = false;
+        if (!system.smooth || speed == (f32)0.0) {
+            return false;
+        }
+        mut u32 holder = Hit.at(x, y);
+        while (holder != 0) {
+            if (Scroll.container(holder)) {
+                mut f32 offset = (f32)0.0;
+                ScrollEntry* entry = Scroll.find(holder, false);
+                if (entry != (ScrollEntry*)0) {
+                    offset = entry.y;
+                }
+                if (Scroll.room(offset, Scroll.max_y(holder), speed)) {
+                    break;
+                }
+            }
+            holder = Dom.parent(holder);
+        }
+        if (holder == 0 && !Scroll.room(system.page_y, system.page_limit, speed)) {
+            return false;
+        }
+        system.fling = true;
+        system.fling_id = holder;
+        system.fling_speed = speed;
+        system.version = system.version + 1;
+        return true;
+    }
+
+    public static unsafe bool flinging() {
+        return Scroll.system().fling;
+    }
+
+    // Stops a fling where it is (a finger came down). True when there was one.
+    public static unsafe bool stop_fling() {
+        ScrollSystem* system = Scroll.system();
+        bool was = system.fling;
+        system.fling = false;
+        return was;
+    }
+
+    // Stops the fling of one container (0: of the page): something else moves it now, or it is gone.
+    static unsafe void forget(u32 id) {
+        ScrollSystem* system = Scroll.system();
+        if (system.fling && system.fling_id == id) {
+            system.fling = false;
+        }
+    }
+
+    // A node was removed: its id will be reused.
+    static unsafe void released(u32 id) {
+        if (scroll_system != null) {
+            Scroll.forget(id);
+        }
+    }
+
+    // One step of the fling, 'step' ms long: the speed decays as exp(-t / FRICTION). At an end it pulls the rubber band
+    // and stops.
+    static unsafe void coast(u32 step) {
+        ScrollSystem* system = Scroll.system();
+        u32 id = system.fling_id;
+        f32 speed = system.fling_speed;
+        f32 decay = Math.exp((f32)0.0 - (f32)step / Scroll.FRICTION);
+        f32 distance = speed * Scroll.FRICTION * ((f32)1.0 - decay);
+        f32 left = speed * decay;
+        system.fling_speed = left;
+        f32 slow = (f32)0.05 * (f32)Styles.device_scale();
+        if (left < slow && left > (f32)0.0 - slow) {
+            system.fling = false;
+        }
+        mut f32 offset = system.page_y;
+        mut f32 limit = system.page_limit;
+        if (id != 0) {
+            if (!Scroll.container(id)) {
+                system.fling = false;
+                return;
+            }
+            ScrollEntry* entry = Scroll.find(id, true);
+            limit = Scroll.max_y(id);
+            offset = Px.min(entry.y, limit);
+        }
+        f32 wanted = offset + distance;
+        if (wanted > limit || wanted < (f32)0.0) {
+            system.fling = false;
+            if (Scroll.gliding()) {
+                if (id != 0) {
+                    ScrollEntry* entry = Scroll.find(id, true);
+                    entry.stretch = Scroll.pull(entry.stretch, left * (f32)40.0);
+                } else {
+                    system.page_stretch = Scroll.pull(system.page_stretch, left * (f32)40.0);
+                }
+                system.version = system.version + 1;
+            }
+        }
+        // last: the listeners of 'scroll' may start or stop things
+        if (id != 0) {
+            Scroll.shift(id, distance);
+        } else {
+            Scroll.shift_page(distance);
+        }
+    }
+
+    // Records where a finger is at 'now' (milliseconds); 'down' starts a new drag.
+    public static unsafe void track(f32 y, u32 now, bool down) {
+        ScrollSystem* system = Scroll.system();
+        if (system.track_y == (f32*)0) {
+            system.track_y = (f32*)__djinn_alloc_zeroed((size_long)(Scroll.SAMPLES * 4));
+            system.track_at = (u32*)__djinn_alloc_zeroed((size_long)(Scroll.SAMPLES * 4));
+        }
+        if (down) {
+            system.track_count = 0;
+        }
+        // several events read in one turn share a time: the newest place counts
+        if (system.track_count == 0 || system.track_at[(system.track_count - 1) % Scroll.SAMPLES] != now) {
+            system.track_count = system.track_count + 1;
+        }
+        u32 slot = (system.track_count - 1) % Scroll.SAMPLES;
+        system.track_y[slot] = y;
+        system.track_at[slot] = now;
+    }
+
+    // The speed to fling with when the finger lifts at 'now': its last 100 ms, in px per ms, positive when it moved up
+    // (the content goes down the page). 0 when it had come to rest.
+    public static unsafe f32 track_speed(u32 now) {
+        ScrollSystem* system = Scroll.system();
+        if (system.track_count < 2) {
+            return (f32)0.0;
+        }
+        u32 newest = (system.track_count - 1) % Scroll.SAMPLES;
+        u32 at = system.track_at[newest];
+        if (now - at > 80) {
+            return (f32)0.0;
+        }
+        mut u32 kept = system.track_count;
+        if (kept > Scroll.SAMPLES) {
+            kept = Scroll.SAMPLES;
+        }
+        mut u32 oldest = newest;
+        for (mut u32 back = 1; back < kept; back = back + 1) {
+            u32 slot = (system.track_count - 1 - back) % Scroll.SAMPLES;
+            if (at - system.track_at[slot] > 100) {
+                break;
+            }
+            oldest = slot;
+        }
+        u32 span = at - system.track_at[oldest];
+        if (span == 0) {
+            return (f32)0.0;
+        }
+        return (system.track_y[oldest] - system.track_y[newest]) / (f32)span;
     }
 
     // The horizontal wheel (or shift + wheel) the same way. Positive is right.

@@ -45,6 +45,7 @@ struct mut ImageEntry {
     u32* waiters;
     u32 waiter_count;
     u32 waiter_capacity;
+    u32 serial; // tells this request from an earlier one in the same slot
 }
 
 struct mut ImageSystem {
@@ -55,6 +56,8 @@ struct mut ImageSystem {
     u64 frame;
     u32 version;
     u32 pending;
+    u32 serial;
+    bool late; // a node watches a picture that had already settled: the next 'pump' tells it
 }
 
 // Pictures in the display list. A picture is decoded on a worker thread (PNG, JPEG, WebP, already reduced to the size the
@@ -94,9 +97,14 @@ struct Images {
         return Images.system().version;
     }
 
-    // How many pictures are still being decoded: a host that sleeps between events wakes up soon while this is above 0.
+    // How many pictures are still being decoded (plus one while a node waits to hear about a picture that was already
+    // there): a host that sleeps between events wakes up soon while this is above 0.
     public static unsafe u32 pending() {
-        return Images.system().pending;
+        ImageSystem* s = Images.system();
+        if (s.late) {
+            return s.pending + 1;
+        }
+        return s.pending;
     }
 
     // Marks the start of a frame: pictures asked for from now on are the ones the frame draws.
@@ -177,6 +185,8 @@ struct Images {
         }
         ImageEntry* e = &s.entries[slot - 1];
         e.state = Images.LOADING;
+        s.serial = s.serial + 1;
+        e.serial = s.serial;
         e.hash = Images.hash_of(source.data, source.length, w, h);
         e.key = Texts.copy(source.data, source.length);
         e.key_length = source.length;
@@ -230,6 +240,8 @@ struct Images {
         }
         ImageEntry* e = &s.entries[slot - 1];
         e.state = Images.LOADING;
+        s.serial = s.serial + 1;
+        e.serial = s.serial;
         e.hash = Images.hash_of(url.data, url.length, Images.HINT + w, h);
         e.key = Texts.copy(url.data, url.length);
         e.key_length = url.length;
@@ -283,6 +295,8 @@ struct Images {
             return 0;
         }
         ImageEntry* e = &s.entries[slot - 1];
+        s.serial = s.serial + 1;
+        e.serial = s.serial;
         e.hash = Images.hash_of(key.data, key.length, width, height);
         e.key = Texts.copy(key.data, key.length);
         e.key_length = key.length;
@@ -316,6 +330,8 @@ struct Images {
             }
             ImageEntry* e = &s.entries[slot - 1];
             e.state = Images.LOADING;
+            s.serial = s.serial + 1;
+            e.serial = s.serial;
             e.hash = Images.hash_of(source.data, source.length, Images.PROBE, Images.PROBE);
             e.key = Texts.copy(source.data, source.length);
             e.key_length = source.length;
@@ -395,14 +411,41 @@ struct Images {
         *bottom = (f32)(e.atlas_y + Images.GUTTER + e.height) / atlas;
     }
 
-    // Asks to be told (the 'load' or 'error' event on 'node', and a repaint) when the picture arrives.
+    // Asks to be told (the 'load' or 'error' event on 'node', and a repaint) about the picture of 'node': when it arrives,
+    // or on the next 'pump' when it is already there or has already failed. Asking again for the same picture does nothing.
     public static unsafe void watch(u32 handle, u32 node) {
+        Images.watch_as(handle, node, false);
+    }
+
+    // 'backdrop' is the node's background-image, which is remembered apart from the picture of the node itself.
+    public static unsafe void watch_as(u32 handle, u32 node, bool backdrop) {
         if (handle == 0) {
             return;
         }
-        ImageEntry* e = &Images.system().entries[handle - 1];
-        if (e.state != Images.LOADING) {
-            return;
+        ImageSystem* s = Images.system();
+        ImageEntry* e = &s.entries[handle - 1];
+        if (e.want_width == Images.PROBE) {
+            // the read of a size only restyles the node that waits for it
+            if (e.state != Images.LOADING) {
+                return;
+            }
+        } else {
+            DomNode* told = Dom.at(node);
+            if (backdrop) {
+                if (told.backdrop == e.serial) {
+                    return;
+                }
+                told.backdrop = e.serial;
+            } else {
+                if (told.picture == e.serial) {
+                    return;
+                }
+                told.picture = e.serial;
+            }
+            if (e.state != Images.LOADING) {
+                // not from here: this runs while the frame is painted, and a handler may change the page
+                s.late = true;
+            }
         }
         for (mut u32 i = 0; i < e.waiter_count; i = i + 1) {
             if (e.waiters[i] == node) {
@@ -626,6 +669,10 @@ struct Images {
         e.waiter_count = 0;
         for (mut u32 i = 0; i < count; i = i + 1) {
             u32 node = e.waiters[i];
+            // a node that has gone, or shows another picture by now, is not told about this one
+            if (!size_only && Dom.at(node).picture != e.serial && Dom.at(node).backdrop != e.serial) {
+                continue;
+            }
             bool settled = size_only && Texts.same(Dom.attr(node, "data-image"), "ready");
             if ((!size_only || loaded) && !settled) {
                 Dom.set_attr(node, "data-image", state.data, state.length);
@@ -641,10 +688,25 @@ struct Images {
         }
     }
 
+    // Tells the nodes that began to watch a picture after it had settled. True when there was one.
+    static unsafe bool tell_late(ImageSystem* s) {
+        if (!s.late) {
+            return false;
+        }
+        s.late = false;
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.waiter_count > 0 && (e.state == Images.READY || e.state == Images.FAILED)) {
+                Images.announce(e, e.state == Images.READY);
+            }
+        }
+        return true;
+    }
+
     // Takes the pictures the workers finished (call it between frames, on the UI thread). True when any arrived.
     public static unsafe bool pump() {
         ImageSystem* s = Images.system();
-        mut bool any = false;
+        mut bool any = Images.tell_late(s);
         mut i32 status = 0;
         mut i32 width = 0;
         mut i32 height = 0;
