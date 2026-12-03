@@ -21,7 +21,6 @@ unsafe static mut ptr images_system = null;
 struct mut ImageShelf {
     u32 y;
     u32 height;
-    u32 cursor;
     u32 live;
 }
 
@@ -46,6 +45,8 @@ struct mut ImageEntry {
     u32 waiter_count;
     u32 waiter_capacity;
     u32 serial; // tells this request from an earlier one in the same slot
+    bool crowded; // it was decoded but found no room: asked for again once there may be some
+    u32 releases_then; // 'releases' when that happened
 }
 
 struct mut ImageSystem {
@@ -57,6 +58,8 @@ struct mut ImageSystem {
     u32 version;
     u32 pending;
     u32 serial;
+    u32 releases; // pictures (not placeholders) that gave their room back, ever
+    bool packed; // nothing was released since the pictures were last packed
     bool late; // a node watches a picture that had already settled: the next 'pump' tells it
 }
 
@@ -176,8 +179,12 @@ struct Images {
         u32 h = Images.bucket(height);
         u32 found = Images.find(s, source.data, source.length, w, h);
         if (found != 0) {
-            s.entries[found - 1].used = s.frame;
-            return found;
+            ImageEntry* known = &s.entries[found - 1];
+            if (!known.crowded || !Images.room_may_be_back(s, known)) {
+                known.used = s.frame;
+                return found;
+            }
+            Images.drop_entry(s, known);
         }
         u32 slot = Images.free_slot(s);
         if (slot == 0) {
@@ -185,6 +192,7 @@ struct Images {
         }
         ImageEntry* e = &s.entries[slot - 1];
         e.state = Images.LOADING;
+        e.crowded = false;
         s.serial = s.serial + 1;
         e.serial = s.serial;
         e.hash = Images.hash_of(source.data, source.length, w, h);
@@ -424,6 +432,9 @@ struct Images {
         }
         ImageSystem* s = Images.system();
         ImageEntry* e = &s.entries[handle - 1];
+        if (e.crowded) {
+            return;
+        }
         if (e.want_width == Images.PROBE) {
             // the read of a size only restyles the node that waits for it
             if (e.state != Images.LOADING) {
@@ -482,7 +493,22 @@ struct Images {
         s.version = s.version + 1;
     }
 
-    // Gives the entry's place in the atlas back, if it has one; the end of its shelf moves back over it.
+    // Whether a picture that found no room may find it now: something gave room back since, or some picture was not
+    // drawn by the last frame.
+    static unsafe bool room_may_be_back(ImageSystem* s, ImageEntry* e) {
+        if (e.releases_then != s.releases) {
+            return true;
+        }
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* other = &s.entries[i];
+            if (other.state == Images.READY && other.shelf >= 0 && other.used + 1 < s.frame) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Gives the entry's place in the atlas back, if it has one.
     static unsafe void release_spot(ImageSystem* s, ImageEntry* e) {
         i32 index = e.shelf;
         if (index < 0) {
@@ -493,14 +519,10 @@ struct Images {
         if (shelf.live > 0) {
             shelf.live = shelf.live - 1;
         }
-        mut u32 end = 0;
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
-            ImageEntry* other = &s.entries[i];
-            if (other.state != Images.EMPTY && other.shelf == index && other.atlas_x + other.width + 2 > end) {
-                end = other.atlas_x + other.width + 2;
-            }
+        s.packed = false;
+        if (e.want_width < Images.HINT) {
+            s.releases = s.releases + 1;
         }
-        shelf.cursor = end;
         Images.trim(s);
     }
 
@@ -530,6 +552,9 @@ struct Images {
             shelf = Images.place(s, width + 2, height + 2, &x, &y);
         }
         if (shelf < 0 && e.want_width < Images.HINT && Images.drop_placeholders(s)) {
+            shelf = Images.place(s, width + 2, height + 2, &x, &y);
+        }
+        if (shelf < 0 && Images.pack(s)) {
             shelf = Images.place(s, width + 2, height + 2, &x, &y);
         }
         e.used = used;
@@ -582,6 +607,42 @@ struct Images {
         }
     }
 
+    // Where a spot 'width' px wide fits in shelf 'index', between the pictures in it: its x, or -1.
+    static unsafe i32 gap(ImageSystem* s, u32 index, u32 width) {
+        mut u32 x = 0;
+        mut bool moved = true;
+        while (moved && x + width <= Fonts.atlas().width) {
+            moved = false;
+            for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+                ImageEntry* e = &s.entries[i];
+                if (e.state != Images.EMPTY && e.shelf == (i32)index && e.atlas_x < x + width && e.atlas_x + e.width + 2 > x) {
+                    x = e.atlas_x + e.width + 2;
+                    moved = true;
+                }
+            }
+        }
+        if (x + width <= Fonts.atlas().width) {
+            return (i32)x;
+        }
+        return -1;
+    }
+
+    // Takes room in shelf 'index' when it is between 'height' and 'tallest' and has a gap wide enough.
+    static unsafe bool take(ImageSystem* s, u32 index, u32 width, u32 height, u32 tallest, u32* x, u32* y) {
+        ImageShelf* shelf = &s.shelves[index];
+        if (shelf.height < height || shelf.height > tallest) {
+            return false;
+        }
+        i32 at = Images.gap(s, index, width);
+        if (at < 0) {
+            return false;
+        }
+        *x = (u32)at;
+        *y = shelf.y;
+        shelf.live = shelf.live + 1;
+        return true;
+    }
+
     // A spot of width x height px (gutter included) in the image area: the shelf index, and the corner in x and y.
     static unsafe i32 place(ImageSystem* s, u32 width, u32 height, u32* x, u32* y) {
         Atlas* atlas = Fonts.atlas();
@@ -589,15 +650,7 @@ struct Images {
             return -1;
         }
         for (mut u32 i = 0; i < s.shelf_count; i = i + 1) {
-            ImageShelf* shelf = &s.shelves[i];
-            if (shelf.live == 0) {
-                shelf.cursor = 0;
-            }
-            if (shelf.height >= height && shelf.height <= height * 2 && shelf.cursor + width <= atlas.width) {
-                *x = shelf.cursor;
-                *y = shelf.y;
-                shelf.cursor = shelf.cursor + width;
-                shelf.live = shelf.live + 1;
+            if (Images.take(s, i, width, height, height * 2, x, y)) {
                 return (i32)i;
             }
         }
@@ -605,7 +658,6 @@ struct Images {
             ImageShelf* shelf = &s.shelves[s.shelf_count];
             shelf.y = s.next_y;
             shelf.height = height;
-            shelf.cursor = width;
             shelf.live = 1;
             *x = 0;
             *y = shelf.y;
@@ -613,18 +665,67 @@ struct Images {
             s.shelf_count = s.shelf_count + 1;
             return (i32)(s.shelf_count - 1);
         }
-        // no rows left for a new shelf: a much taller one with room left is better than nothing
+        // no rows left for a new shelf: a much taller one with room is better than nothing
         for (mut u32 i = 0; i < s.shelf_count; i = i + 1) {
-            ImageShelf* shelf = &s.shelves[i];
-            if (shelf.height >= height && shelf.cursor + width <= atlas.width) {
-                *x = shelf.cursor;
-                *y = shelf.y;
-                shelf.cursor = shelf.cursor + width;
-                shelf.live = shelf.live + 1;
+            if (Images.take(s, i, width, height, atlas.height, x, y)) {
                 return (i32)i;
             }
         }
         return -1;
+    }
+
+    // Moves the pictures of the atlas together, tallest first, so that the room scattered between them becomes whole rows
+    // again. Only between frames (what was painted refers to the old places). False when there is nothing to gain.
+    static unsafe bool pack(ImageSystem* s) {
+        if (s.packed) {
+            return false;
+        }
+        u32* order = (u32*)__djinn_alloc((size_long)(Images.CAPACITY * 4));
+        mut u32 count = 0;
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.state != Images.EMPTY && e.shelf >= 0) {
+                mut u32 at = count;
+                while (at > 0 && s.entries[order[at - 1]].height < e.height) {
+                    order[at] = order[at - 1];
+                    at = at - 1;
+                }
+                order[at] = i;
+                count = count + 1;
+                e.shelf = -1;
+            }
+        }
+        Atlas* atlas = Fonts.atlas();
+        size_long above = (size_long)(Fonts.GLYPH_ROWS * atlas.width * 4);
+        size_long area = (size_long)((atlas.height - Fonts.GLYPH_ROWS) * atlas.width * 4);
+        u8* before = (u8*)__djinn_alloc(area);
+        memcpy((void*)before, (void*)(atlas.pixels + above), area);
+        s.shelf_count = 0;
+        s.next_y = Fonts.GLYPH_ROWS;
+        for (mut u32 k = 0; k < count; k = k + 1) {
+            ImageEntry* e = &s.entries[order[k]];
+            mut u32 x = 0;
+            mut u32 y = 0;
+            i32 shelf = Images.place(s, e.width + 2, e.height + 2, &x, &y);
+            if (shelf < 0) {
+                Images.drop_entry(s, e);
+                continue;
+            }
+            for (mut u32 row = 0; row < e.height + 2; row = row + 1) {
+                u8* from = before + (size_long)(((e.atlas_y - Fonts.GLYPH_ROWS + row) * atlas.width + e.atlas_x) * 4);
+                u8* to = atlas.pixels + (size_long)(((y + row) * atlas.width + x) * 4);
+                memcpy((void*)to, (void*)from, (size_long)((e.width + 2) * 4));
+            }
+            e.atlas_x = x;
+            e.atlas_y = y;
+            e.shelf = shelf;
+        }
+        __djinn_free((void*)before);
+        __djinn_free((void*)order);
+        Fonts.mark(atlas, Fonts.GLYPH_ROWS, atlas.height);
+        s.packed = true;
+        s.version = s.version + 1;
+        return true;
     }
 
     // Copies the pixels into the atlas with a one pixel border that repeats the edge, so sampling never meets a neighbour.
@@ -737,6 +838,12 @@ struct Images {
             if (pixels != (u8*)0) {
                 djinn_image_free(pixels);
                 pixels = (u8*)0;
+            }
+            if (!loaded && status == 1) {
+                // decoded, but the pictures of this frame leave no room: no error to report, it is asked for again later
+                e.crowded = true;
+                e.releases_then = s.releases;
+                e.waiter_count = 0;
             }
             if (loaded) {
                 e.state = Images.READY;

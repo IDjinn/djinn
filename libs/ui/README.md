@@ -593,7 +593,9 @@ track pages.
   12 MP photo becomes a tile-sized bitmap and never a 48 MB one. No bitmap is larger than the picture area of the atlas
   (2046 x 1022): one that would be (a photo in a big box, a tall or very wide picture) is reduced further, its
   proportions kept, and drawn scaled up. The same happens, 3/4 at a time, to a picture that finds no room because of the
-  ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. The EXIF
+  ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. Before
+  that, the room scattered between pictures is used, and the pictures are moved together when needed. One that finds no
+  room at all is no error: the element keeps waiting, and it is asked for again once room may be there. The EXIF
   orientation of a JPEG is applied.
 - **Placeholders.** `<img src={path} placeholder="data:image/jpeg;base64,...">` shows a tiny picture sent along with the
   data (a server's 32 px version of a photo, usually under 1 KB) while the real one is on its way: with no `src` yet
