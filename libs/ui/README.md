@@ -572,7 +572,11 @@ track pages.
   the element shows its own background (the placeholder); a failed picture leaves it too.
 - **Decoded at the size it is shown.** `Images.acquire(src, width, height)` asks for the box size (in steps of 64 px, capped
   at 1022): a JPEG is scaled by 1/2, 1/4 or 1/8 while decoding, a WebP by the decoder and a PNG after decoding, so a
-  12 MP photo becomes a tile-sized bitmap and never a 48 MB one. The EXIF orientation of a JPEG is applied.
+  12 MP photo becomes a tile-sized bitmap and never a 48 MB one. No bitmap is larger than the picture area of the atlas
+  (2046 x 1022): one that would be (a photo in a big box, a tall or very wide picture) is reduced further, its
+  proportions kept, and drawn scaled up. The same happens, 3/4 at a time, to a picture that finds no room because of the
+  ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. The EXIF
+  orientation of a JPEG is applied.
 - **A preview while it decodes.** A JPEG or WebP is first decoded at 1/8 (libjpeg-turbo's DCT scaling, the WebP
   decoder's scaled output without its loop filter), enlarged with bilinear filtering to exactly the size of the final
   bitmap and drawn with the same `object-fit`, position and `border-radius`; the picture then replaces it in the same
@@ -581,7 +585,7 @@ track pages.
   - for a **PNG**: it has no reduced decode (stb_image gives the whole picture or nothing), so a preview would cost as
     much as the picture and only delay it;
   - when the source is already in the atlas at another size, or the box asked for is 64 x 64 px or less;
-  - when the picture's own decode is already 1/8, or would be larger than the picture area of the atlas.
+  - when the picture's own decode is already 1/8.
 
   **What it costs.** Even at 1/8 the decoder reads all the compressed data, and the preview is then enlarged, so it is
   not much earlier than the picture, and the picture arrives later by the time the preview took. Measured on a desktop

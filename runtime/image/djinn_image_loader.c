@@ -40,6 +40,8 @@ typedef struct job {
     size_t size;
     int max_width;
     int max_height;
+    int bound_width;
+    int bound_height;
     int cancelled;
     int probe;
     int preview;
@@ -71,10 +73,18 @@ static void append(job** head, job** tail, job* item)
 }
 
 static djinn_image_opener opener = NULL;
+static int bound_width = 0;
+static int bound_height = 0;
 
 void djinn_image_set_opener(djinn_image_opener fn)
 {
     opener = fn;
+}
+
+void djinn_image_set_bounds(int width, int height)
+{
+    bound_width = width;
+    bound_height = height;
 }
 
 static uint8_t* read_file(const char* path, size_t* size)
@@ -97,7 +107,8 @@ static uint8_t* read_file(const char* path, size_t* size)
 static void publish_preview(const job* item, const uint8_t* data, size_t size)
 {
     int width = 0, height = 0;
-    uint8_t* pixels = djinn_image_preview(data, size, item->max_width, item->max_height, &width, &height);
+    uint8_t* pixels = djinn_image_preview(data, size, item->max_width, item->max_height, item->bound_width, item->bound_height,
+        &width, &height);
     if (pixels == NULL) return;
     job* early = (job*)calloc(1, sizeof(job));
     if (early == NULL) { free(pixels); return; }
@@ -132,7 +143,8 @@ static void run(job* item)
         item->status = 4;
     } else {
         if (item->preview) publish_preview(item, data, size);
-        item->pixels = djinn_image_decode(data, size, item->max_width, item->max_height, &item->width, &item->height);
+        item->pixels = djinn_image_decode_within(data, size, item->max_width, item->max_height, item->bound_width,
+            item->bound_height, &item->width, &item->height);
         item->status = item->pixels ? 1 : 3;
     }
     if (item->bytes == NULL) free(data);
@@ -182,6 +194,8 @@ static void start(void)
 static uint64_t enqueue(job* item)
 {
     if (!started) start();
+    item->bound_width = bound_width;
+    item->bound_height = bound_height;
     LOCK(&lock);
     item->ticket = next_ticket++;
     uint64_t ticket = item->ticket;

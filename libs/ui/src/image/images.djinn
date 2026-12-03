@@ -6,9 +6,11 @@ namespace ui;
 public extern "C" {
     u64 djinn_image_request_file(i8* path, i32 max_width, i32 max_height, i32 preview);
     u64 djinn_image_request_probe(i8* path);
+    void djinn_image_set_bounds(i32 width, i32 height);
     u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height, i32 preview);
     void djinn_image_cancel(u64 ticket);
     u64 djinn_image_poll(i32* status, i32* width, i32* height, i32* stored_width, i32* stored_height, u8** pixels);
+    u8* djinn_image_shrink(u8* pixels, i32 width, i32 height, i32 new_width, i32 new_height);
     void djinn_image_free(u8* pixels);
 }
 
@@ -70,6 +72,7 @@ struct Images {
     const u32 SHELVES = 64;
     const u32 GUTTER = 1;
     const u32 LIMIT = 1022;
+    const u32 SMALLEST = 64;
     const u32 PROBE = 65535;
 
     static unsafe ImageSystem* system() {
@@ -80,6 +83,8 @@ struct Images {
             created.shelves = (ImageShelf*)__djinn_alloc_zeroed((size_long)(Images.SHELVES * sizeof(ImageShelf)));
             created.next_y = Fonts.GLYPH_ROWS;
             created.frame = 1;
+            // the largest picture the image area holds, its border included
+            djinn_image_set_bounds((i32)(Fonts.ATLAS - 2 * Images.GUTTER), (i32)(Fonts.ATLAS - Fonts.GLYPH_ROWS - 2 * Images.GUTTER));
         }
         return (ImageSystem*)images_system;
     }
@@ -443,12 +448,10 @@ struct Images {
     }
 
     // Puts the pixels of an entry in the atlas, dropping old pictures to make room. A final picture takes the place of
-    // its preview (the same size), so the swap moves nothing. False when there is no room.
+    // its preview (the same size), so the swap moves nothing. When the pictures of this frame leave no room for it, it
+    // goes in smaller (3/4 at a time). False when there is no room even for a small one.
     static unsafe bool keep(ImageSystem* s, ImageEntry* e, u8* pixels, u32 width, u32 height) {
-        if (e.shelf >= 0 && (e.width != width || e.height != height)) {
-            Images.release_spot(s, e);
-        }
-        if (e.shelf < 0) {
+        if (e.shelf < 0 || e.width != width || e.height != height) {
             u64 used = e.used;
             e.used = s.frame; // making room must not drop the entry the room is for
             mut u32 x = 0;
@@ -459,8 +462,22 @@ struct Images {
             }
             e.used = used;
             if (shelf < 0) {
-                return false;
+                u32 w = width * 3 / 4;
+                u32 h = height * 3 / 4;
+                if (w < Images.SMALLEST || h < Images.SMALLEST) {
+                    return false;
+                }
+                u8* smaller = djinn_image_shrink(pixels, (i32)width, (i32)height, (i32)w, (i32)h);
+                if (smaller == (u8*)0) {
+                    return false;
+                }
+                bool kept = Images.keep(s, e, smaller, w, h);
+                djinn_image_free(smaller);
+                return kept;
             }
+            // the old spot (a preview of another size) is given back only now: a picture that has to shrink ends at the
+            // size its preview shrank to, and takes its spot
+            Images.release_spot(s, e);
             e.width = width;
             e.height = height;
             e.atlas_x = x;
@@ -527,6 +544,17 @@ struct Images {
             s.next_y = s.next_y + height;
             s.shelf_count = s.shelf_count + 1;
             return (i32)(s.shelf_count - 1);
+        }
+        // no rows left for a new shelf: a much taller one with room left is better than nothing
+        for (mut u32 i = 0; i < s.shelf_count; i = i + 1) {
+            ImageShelf* shelf = &s.shelves[i];
+            if (shelf.height >= height && shelf.cursor + width <= atlas.width) {
+                *x = shelf.cursor;
+                *y = shelf.y;
+                shelf.cursor = shelf.cursor + width;
+                shelf.live = shelf.live + 1;
+                return (i32)i;
+            }
         }
         return -1;
     }
