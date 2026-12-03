@@ -1571,9 +1571,9 @@ void __djinn_mutex_destroy(void* mutex) { (void)mutex; }
 
 // Pictures: the browser shows <img> itself, so the image loader of the desktop runtime (libs/ui Images) has nothing to
 // decode here. A request answers ticket 0, which Images treats as a failed load; nothing ever finishes.
-uint64_t djinn_image_request_file(const char* path, int32_t max_width, int32_t max_height) { (void)path; (void)max_width; (void)max_height; return 0; }
+uint64_t djinn_image_request_file(const char* path, int32_t max_width, int32_t max_height, int32_t preview) { (void)path; (void)max_width; (void)max_height; (void)preview; return 0; }
 uint64_t djinn_image_request_probe(const char* path) { (void)path; return 0; }
-uint64_t djinn_image_request_bytes(const uint8_t* data, uint64_t size, int32_t max_width, int32_t max_height) { (void)data; (void)size; (void)max_width; (void)max_height; return 0; }
+uint64_t djinn_image_request_bytes(const uint8_t* data, uint64_t size, int32_t max_width, int32_t max_height, int32_t preview) { (void)data; (void)size; (void)max_width; (void)max_height; (void)preview; return 0; }
 void djinn_image_cancel(uint64_t ticket) { (void)ticket; }
 uint64_t djinn_image_poll(int32_t* status, int32_t* width, int32_t* height, int32_t* stored_width, int32_t* stored_height, uint8_t** pixels) { (void)status; (void)width; (void)height; (void)stored_width; (void)stored_height; (void)pixels; return 0; }
 void djinn_image_free(uint8_t* pixels) { (void)pixels; }

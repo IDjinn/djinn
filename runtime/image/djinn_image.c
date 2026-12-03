@@ -143,7 +143,16 @@ static void target_size(int w, int h, int max_w, int max_h, int* out_w, int* out
     *out_h = th < 1 ? 1 : th;
 }
 
-static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
+// The DCT scaling that still covers want_w x want_h: 1/8, 1/4, 1/2 or none.
+static unsigned jpeg_denom(int w, int h, int want_w, int want_h)
+{
+    for (int candidate = 8; candidate > 1; candidate /= 2)
+        if ((w + candidate - 1) / candidate >= want_w && (h + candidate - 1) / candidate >= want_h) return (unsigned)candidate;
+    return 1;
+}
+
+// 'forced' above 0 decodes at 1/forced whatever the limits ask for.
+static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max_h, unsigned forced, int* width, int* height)
 {
     struct jpeg_decompress_struct cinfo;
     jpeg_failure failure;
@@ -164,15 +173,8 @@ static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max
     cinfo.out_color_space = JCS_EXT_RGBA;
     int want_w, want_h;
     target_size((int)cinfo.image_width, (int)cinfo.image_height, max_w, max_h, &want_w, &want_h);
-    unsigned denom = 1;
-    for (unsigned candidate = 8; candidate > 1; candidate /= 2) {
-        if ((cinfo.image_width + candidate - 1) / candidate >= (unsigned)want_w && (cinfo.image_height + candidate - 1) / candidate >= (unsigned)want_h) {
-            denom = candidate;
-            break;
-        }
-    }
     cinfo.scale_num = 1;
-    cinfo.scale_denom = denom;
+    cinfo.scale_denom = forced > 0 ? forced : jpeg_denom((int)cinfo.image_width, (int)cinfo.image_height, want_w, want_h);
     jpeg_start_decompress(&cinfo);
     int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
     pixels = (uint8_t*)malloc((size_t)w * (size_t)h * 4);
@@ -188,7 +190,8 @@ static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max
     return pixels;
 }
 
-static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int* width, int* height)
+// 'rough' skips the loop filter and the smooth chroma upsampling (a preview is a blur anyway).
+static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max_h, int rough, int* width, int* height)
 {
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return NULL;
@@ -205,6 +208,8 @@ static uint8_t* decode_webp(const uint8_t* data, size_t size, int max_w, int max
         h = want_h;
     }
     config.options.use_threads = 0;
+    config.options.bypass_filtering = rough;
+    config.options.no_fancy_upsampling = rough;
     if (WebPDecode(data, size, &config) != VP8_STATUS_OK) {
         WebPFreeDecBuffer(&config.output);
         return NULL;
@@ -279,6 +284,121 @@ static uint8_t* orient(uint8_t* src, int w, int h, int orientation, int* out_w, 
     return dst;
 }
 
+// The pixels rotated upright (the given buffer is consumed); null when out of memory.
+static uint8_t* upright(uint8_t* pixels, int* width, int* height, int orientation)
+{
+    if (pixels == NULL || orientation <= 1) return pixels;
+    uint8_t* turned = orient(pixels, *width, *height, orientation, width, height);
+    free(pixels);
+    return turned;
+}
+
+static int opaque(const uint8_t* pixels, size_t count)
+{
+    uint8_t all = 255;
+    for (size_t i = 0; i < count; i++) all &= pixels[i * 4 + 3];
+    return all == 255;
+}
+
+// Where pixel i of 'to' falls among 'from' pixels (centres on centres): the one before it and the weight (0..255) of the next.
+static void sample_at(int i, int from, int to, int* index, uint32_t* weight)
+{
+    int64_t at = ((int64_t)(2 * i + 1) * from * 128) / to - 128;
+    if (at < 0) at = 0;
+    if (at > (int64_t)(from - 1) * 256) at = (int64_t)(from - 1) * 256;
+    *index = (int)(at >> 8);
+    *weight = (uint32_t)(at & 255);
+}
+
+// Bilinear up from sw x sh to dw x dh, in two passes per row: the two source rows are mixed into a line of premultiplied
+// values, then the line is sampled across. A JPEG is opaque, which spares the divisions.
+static uint8_t* enlarge(const uint8_t* src, int sw, int sh, int dw, int dh)
+{
+    int solid = opaque(src, (size_t)sw * (size_t)sh);
+    uint8_t* dst = (uint8_t*)malloc((size_t)dw * (size_t)dh * 4);
+    uint32_t* line = (uint32_t*)malloc((size_t)(sw + 1) * 4 * sizeof(uint32_t));
+    int* column = (int*)malloc((size_t)dw * sizeof(int));
+    uint32_t* mix = (uint32_t*)malloc((size_t)dw * sizeof(uint32_t));
+    if (!dst || !line || !column || !mix) {
+        free(dst);
+        free(line);
+        free(column);
+        free(mix);
+        return NULL;
+    }
+    for (int x = 0; x < dw; x++) sample_at(x, sw, dw, &column[x], &mix[x]);
+    for (int y = 0; y < dh; y++) {
+        int y0;
+        uint32_t down;
+        sample_at(y, sh, dh, &y0, &down);
+        const uint8_t* top = src + (size_t)y0 * (size_t)sw * 4;
+        const uint8_t* bottom = src + (size_t)(y0 + 1 < sh ? y0 + 1 : y0) * (size_t)sw * 4;
+        for (int i = 0; i < sw * 4; i += 4) {
+            uint32_t a = solid ? 1 : top[i + 3], c = solid ? 1 : bottom[i + 3];
+            for (int k = 0; k < 3; k++) line[i + k] = top[i + k] * a * (256 - down) + bottom[i + k] * c * down;
+            line[i + 3] = top[i + 3] * (256 - down) + bottom[i + 3] * down;
+        }
+        memcpy(line + sw * 4, line + (sw - 1) * 4, 4 * sizeof(uint32_t)); // the pixel after the last one repeats it
+        uint8_t* q = dst + (size_t)y * (size_t)dw * 4;
+        for (int x = 0; x < dw; x++, q += 4) {
+            const uint32_t* p = line + (size_t)column[x] * 4;
+            uint32_t right = mix[x], left = 256 - right;
+            uint32_t alpha = (uint32_t)(((uint64_t)p[3] * left + (uint64_t)p[7] * right + 32768) >> 16);
+            for (int k = 0; k < 3; k++) {
+                uint64_t sum = (uint64_t)p[k] * left + (uint64_t)p[k + 4] * right;
+                if (solid) {
+                    q[k] = (uint8_t)((sum + 32768) >> 16);
+                } else {
+                    uint64_t weight = (uint64_t)p[3] * left + (uint64_t)p[7] * right; // the sum of the alphas used
+                    q[k] = weight == 0 ? 0 : (uint8_t)((sum + weight / 2) / weight);
+                }
+            }
+            q[3] = (uint8_t)alpha;
+        }
+    }
+    free(line);
+    free(column);
+    free(mix);
+    return dst;
+}
+
+// A preview that would be larger than this is not made: the ui's atlas has no room for such a picture.
+#define DJINN_IMAGE_MAX_PREVIEW_PIXELS ((int64_t)2048 * 1024)
+
+uint8_t* djinn_image_preview(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
+{
+    int w = 0, h = 0, orientation = 1;
+    int format = djinn_image_probe(data, size, &w, &h, &orientation);
+    if (format != DJINN_IMAGE_JPEG && format != DJINN_IMAGE_WEBP) return NULL;
+    if (orientation >= 5) {
+        int t = max_width;
+        max_width = max_height;
+        max_height = t;
+    }
+    // the size djinn_image_decode will give (before the rotation)
+    int full_w, full_h;
+    target_size(w, h, max_width, max_height, &full_w, &full_h);
+    if (format == DJINN_IMAGE_JPEG) {
+        int denom = (int)jpeg_denom(w, h, full_w, full_h);
+        full_w = (w + denom - 1) / denom;
+        full_h = (h + denom - 1) / denom;
+    }
+    int small_w = (w + 7) / 8, small_h = (h + 7) / 8;
+    if (full_w <= small_w || full_h <= small_h) return NULL; // the picture itself is that cheap
+    if ((int64_t)full_w * full_h > DJINN_IMAGE_MAX_PREVIEW_PIXELS) return NULL;
+    int sw = 0, sh = 0;
+    uint8_t* small = format == DJINN_IMAGE_JPEG ? decode_jpeg(data, size, 0, 0, 8, &sw, &sh)
+                                                : decode_webp(data, size, small_w, small_h, 1, &sw, &sh);
+    if (small == NULL) return NULL;
+    uint8_t* pixels = enlarge(small, sw, sh, full_w, full_h);
+    free(small);
+    pixels = upright(pixels, &full_w, &full_h, orientation);
+    if (pixels == NULL) return NULL;
+    *width = full_w;
+    *height = full_h;
+    return pixels;
+}
+
 uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height)
 {
     int w = 0, h = 0, orientation = 1;
@@ -292,9 +412,9 @@ uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int
     uint8_t* pixels = NULL;
     int dw = 0, dh = 0;
     if (format == DJINN_IMAGE_JPEG) {
-        pixels = decode_jpeg(data, size, max_width, max_height, &dw, &dh);
+        pixels = decode_jpeg(data, size, max_width, max_height, 0, &dw, &dh);
     } else if (format == DJINN_IMAGE_WEBP) {
-        pixels = decode_webp(data, size, max_width, max_height, &dw, &dh);
+        pixels = decode_webp(data, size, max_width, max_height, 0, &dw, &dh);
     } else {
         int comp;
         pixels = stbi_load_from_memory(data, (int)size, &dw, &dh, &comp, 4);
@@ -310,16 +430,8 @@ uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int
             }
         }
     }
+    pixels = upright(pixels, &dw, &dh, orientation);
     if (pixels == NULL) return NULL;
-    if (orientation > 1) {
-        int nw, nh;
-        uint8_t* upright = orient(pixels, dw, dh, orientation, &nw, &nh);
-        free(pixels);
-        if (upright == NULL) return NULL;
-        pixels = upright;
-        dw = nw;
-        dh = nh;
-    }
     *width = dw;
     *height = dh;
     return pixels;

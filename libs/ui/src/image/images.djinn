@@ -4,9 +4,9 @@ import std::libc;
 namespace ui;
 
 public extern "C" {
-    u64 djinn_image_request_file(i8* path, i32 max_width, i32 max_height);
+    u64 djinn_image_request_file(i8* path, i32 max_width, i32 max_height, i32 preview);
     u64 djinn_image_request_probe(i8* path);
-    u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height);
+    u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height, i32 preview);
     void djinn_image_cancel(u64 ticket);
     u64 djinn_image_poll(i32* status, i32* width, i32* height, i32* stored_width, i32* stored_height, u8** pixels);
     void djinn_image_free(u8* pixels);
@@ -42,6 +42,7 @@ struct mut ImageEntry {
     u32* waiters;
     u32 waiter_count;
     u32 waiter_capacity;
+    bool preview;
 }
 
 struct mut ImageSystem {
@@ -52,6 +53,7 @@ struct mut ImageSystem {
     u64 frame;
     u32 version;
     u32 pending;
+    bool without_previews;
 }
 
 // Pictures in the display list. A picture is decoded on a worker thread (PNG, JPEG, WebP, already reduced to the size the
@@ -92,6 +94,16 @@ struct Images {
         return Images.system().pending;
     }
 
+    // Whether a JPEG or WebP shows a blurry 1/8 version while it decodes (on by default). Requests made from now on
+    // follow it; 'clear' leaves it as it is.
+    public static unsafe void set_previews(bool on) {
+        Images.system().without_previews = !on;
+    }
+
+    public static unsafe bool previews() {
+        return !Images.system().without_previews;
+    }
+
     // Marks the start of a frame: pictures asked for from now on are the ones the frame draws.
     public static unsafe void begin_frame() {
         ImageSystem* s = Images.system();
@@ -130,6 +142,17 @@ struct Images {
             }
         }
         return 0;
+    }
+
+    // Whether the pixels of this source are in the atlas, at any size.
+    static unsafe bool cached(ImageSystem* s, i8* key, u32 length) {
+        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.state == Images.READY && e.want_width != Images.PROBE && Texts.same_bytes(e.key, e.key_length, key, length)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static unsafe u32 free_slot(ImageSystem* s) {
@@ -184,11 +207,16 @@ struct Images {
             ask_w = (i32)w;
             ask_h = (i32)h;
         }
+        // a picture that is in the cache at another size was seen already: no blurry step on the way to the new one
+        mut i32 preview = 0;
+        if (!s.without_previews && !Images.cached(s, source.data, source.length)) {
+            preview = 1;
+        }
         e.ticket = 0;
         if (data != (u8*)0) {
-            e.ticket = djinn_image_request_bytes(data, (size_long)length, ask_w, ask_h);
+            e.ticket = djinn_image_request_bytes(data, (size_long)length, ask_w, ask_h, preview);
         } else {
-            e.ticket = djinn_image_request_file(e.key, ask_w, ask_h);
+            e.ticket = djinn_image_request_file(e.key, ask_w, ask_h, preview);
         }
         if (e.ticket == 0) {
             e.state = Images.FAILED;
@@ -302,6 +330,16 @@ struct Images {
         return handle != 0 && Images.system().entries[handle - 1].state == Images.LOADING;
     }
 
+    // Still decoding, with the blurry version in the atlas.
+    public static unsafe bool has_preview(u32 handle) {
+        return Images.is_loading(handle) && Images.system().entries[handle - 1].preview;
+    }
+
+    // There are pixels to draw: the picture, or its preview.
+    public static unsafe bool is_drawable(u32 handle) {
+        return Images.is_ready(handle) || Images.has_preview(handle);
+    }
+
     public static unsafe bool is_failed(u32 handle) {
         return handle == 0 || Images.system().entries[handle - 1].state == Images.FAILED;
     }
@@ -336,7 +374,7 @@ struct Images {
         return Images.system().entries[handle - 1].height;
     }
 
-    // The atlas rectangle of a ready picture as texture coordinates: left, top, right, bottom (0..1).
+    // The atlas rectangle of a drawable picture as texture coordinates: left, top, right, bottom (0..1).
     public static unsafe void uv(u32 handle, f32* left, f32* top, f32* right, f32* bottom) {
         ImageEntry* e = &Images.system().entries[handle - 1];
         f32 atlas = (f32)Fonts.ATLAS;
@@ -379,13 +417,7 @@ struct Images {
                 s.pending = s.pending - 1;
             }
         }
-        if (e.shelf >= 0) {
-            ImageShelf* shelf = &s.shelves[e.shelf];
-            if (shelf.live > 0) {
-                shelf.live = shelf.live - 1;
-            }
-            Images.trim(s);
-        }
+        Images.release_spot(s, e);
         __djinn_free((void*)e.key);
         __djinn_free((void*)e.waiters);
         e.key = (i8*)0;
@@ -393,8 +425,50 @@ struct Images {
         e.waiter_count = 0;
         e.waiter_capacity = 0;
         e.state = Images.EMPTY;
-        e.shelf = -1;
         s.version = s.version + 1;
+    }
+
+    // Gives the entry's place in the atlas back, if it has one.
+    static unsafe void release_spot(ImageSystem* s, ImageEntry* e) {
+        e.preview = false;
+        if (e.shelf < 0) {
+            return;
+        }
+        ImageShelf* shelf = &s.shelves[e.shelf];
+        e.shelf = -1;
+        if (shelf.live > 0) {
+            shelf.live = shelf.live - 1;
+        }
+        Images.trim(s);
+    }
+
+    // Puts the pixels of an entry in the atlas, dropping old pictures to make room. A final picture takes the place of
+    // its preview (the same size), so the swap moves nothing. False when there is no room.
+    static unsafe bool keep(ImageSystem* s, ImageEntry* e, u8* pixels, u32 width, u32 height) {
+        if (e.shelf >= 0 && (e.width != width || e.height != height)) {
+            Images.release_spot(s, e);
+        }
+        if (e.shelf < 0) {
+            u64 used = e.used;
+            e.used = s.frame; // making room must not drop the entry the room is for
+            mut u32 x = 0;
+            mut u32 y = 0;
+            mut i32 shelf = Images.place(s, width + 2, height + 2, &x, &y);
+            while (shelf < 0 && Images.evict(s)) {
+                shelf = Images.place(s, width + 2, height + 2, &x, &y);
+            }
+            e.used = used;
+            if (shelf < 0) {
+                return false;
+            }
+            e.width = width;
+            e.height = height;
+            e.atlas_x = x;
+            e.atlas_y = y;
+            e.shelf = shelf;
+        }
+        Images.store(Fonts.atlas(), pixels, width, height, e.atlas_x, e.atlas_y);
+        return true;
     }
 
     // Drops the least recently drawn picture that the current frame did not ask for. False when there is none.
@@ -514,67 +588,79 @@ struct Images {
         }
     }
 
-    // Takes the pictures the workers finished (call it between frames, on the UI thread). True when any arrived.
+    // Takes the pictures and previews the workers finished (call it between frames, on the UI thread). True when any arrived.
     public static unsafe bool pump() {
-        ImageSystem* s = Images.system();
         mut bool any = false;
+        while (true) {
+            u32 taken = Images.take(Images.system());
+            if (taken == 0) {
+                return any;
+            }
+            if (taken == 2) {
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // The same for one finished result only: a preview, or a picture. False when nothing new arrived.
+    public static unsafe bool pump_one() {
+        while (true) {
+            u32 taken = Images.take(Images.system());
+            if (taken != 1) {
+                return taken == 2;
+            }
+        }
+        return false;
+    }
+
+    // One result of the workers: 0 none is waiting, 1 it was of no use (a dropped picture), 2 something changed.
+    static unsafe u32 take(ImageSystem* s) {
         mut i32 status = 0;
         mut i32 width = 0;
         mut i32 height = 0;
         mut i32 stored_width = 0;
         mut i32 stored_height = 0;
         mut u8* pixels = (u8*)0;
-        while (true) {
-            u64 ticket = djinn_image_poll(&status, &width, &height, &stored_width, &stored_height, &pixels);
-            if (ticket == 0) {
-                break;
-            }
-            ImageEntry* e = Images.by_ticket(s, ticket);
-            if (e == (ImageEntry*)0) {
-                djinn_image_free(pixels);
-                continue;
-            }
-            if (s.pending > 0) {
-                s.pending = s.pending - 1;
-            }
-            e.stored_width = (u32)stored_width;
-            e.stored_height = (u32)stored_height;
-            mut bool loaded = false;
-            if (status == 4) {
-                loaded = true;
-            } else if (status == 1 && pixels != (u8*)0 && width > 0 && height > 0) {
-                u32 w = (u32)width;
-                u32 h = (u32)height;
-                mut u32 x = 0;
-                mut u32 y = 0;
-                mut i32 shelf = Images.place(s, w + 2, h + 2, &x, &y);
-                while (shelf < 0 && Images.evict(s)) {
-                    shelf = Images.place(s, w + 2, h + 2, &x, &y);
-                }
-                if (shelf >= 0) {
-                    Images.store(Fonts.atlas(), pixels, w, h, x, y);
-                    e.width = w;
-                    e.height = h;
-                    e.atlas_x = x;
-                    e.atlas_y = y;
-                    e.shelf = shelf;
-                    loaded = true;
-                }
-            }
-            if (pixels != (u8*)0) {
-                djinn_image_free(pixels);
-                pixels = (u8*)0;
-            }
-            if (loaded) {
-                e.state = Images.READY;
-            } else {
-                e.state = Images.FAILED;
-            }
-            s.version = s.version + 1;
-            any = true;
-            Images.announce(e, loaded);
+        u64 ticket = djinn_image_poll(&status, &width, &height, &stored_width, &stored_height, &pixels);
+        if (ticket == 0) {
+            return 0;
         }
-        return any;
+        ImageEntry* e = Images.by_ticket(s, ticket);
+        if (e == (ImageEntry*)0) {
+            djinn_image_free(pixels);
+            return 1;
+        }
+        e.stored_width = (u32)stored_width;
+        e.stored_height = (u32)stored_height;
+        bool decoded = (status == 1 || status == 5) && pixels != (u8*)0 && width > 0 && height > 0;
+        bool kept = decoded && Images.keep(s, e, pixels, (u32)width, (u32)height);
+        if (pixels != (u8*)0) {
+            djinn_image_free(pixels);
+        }
+        // a preview leaves the entry loading: no event, and the picture is still to come
+        if (status == 5) {
+            if (!kept) {
+                return 1;
+            }
+            e.preview = true;
+            s.version = s.version + 1;
+            return 2;
+        }
+        if (s.pending > 0) {
+            s.pending = s.pending - 1;
+        }
+        bool loaded = status == 4 || kept;
+        if (loaded) {
+            e.state = Images.READY;
+            e.preview = false;
+        } else {
+            Images.release_spot(s, e);
+            e.state = Images.FAILED;
+        }
+        s.version = s.version + 1;
+        Images.announce(e, loaded);
+        return 2;
     }
 
     // Takes pictures until none is being decoded (a still frame that must show them, a test). Gives up after a few seconds.

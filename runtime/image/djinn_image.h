@@ -18,12 +18,19 @@ int djinn_image_probe(const uint8_t* data, size_t size, int* width, int* height,
 // free the pixels with djinn_image_free.
 uint8_t* djinn_image_decode(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height);
 
+// A cheap first look at a JPEG (DCT scaled by 1/8) or a WebP (scaled to 1/8 by the decoder): enlarged with bilinear
+// filtering to exactly the size djinn_image_decode gives for the same limits, so the caller swaps one for the other.
+// Null for a PNG (it has no reduced decode), when the full decode is about that small anyway, or on failure.
+uint8_t* djinn_image_preview(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height);
+
 void djinn_image_free(uint8_t* pixels);
 
 // Asynchronous loading on worker threads (djinn_image_loader.c). A ticket (never 0) comes back at once; djinn_image_poll
-// collects finished requests one at a time (0 when none). status: 1 decoded, 2 unreadable file, 3 not a supported picture, 4 size only (a probe).
-uint64_t djinn_image_request_file(const char* path, int max_width, int max_height);
-uint64_t djinn_image_request_bytes(const uint8_t* data, size_t size, int max_width, int max_height);
+// collects finished requests one at a time (0 when none). status: 1 decoded, 2 unreadable file, 3 not a supported picture, 4 size only (a probe),
+// 5 a preview (pixels set): the same ticket comes again later with the picture. With 'preview' not 0 a status 5 comes first
+// where djinn_image_preview makes one; a request that fits 64 x 64 px never has one.
+uint64_t djinn_image_request_file(const char* path, int max_width, int max_height, int preview);
+uint64_t djinn_image_request_bytes(const uint8_t* data, size_t size, int max_width, int max_height, int preview);
 uint64_t djinn_image_request_probe(const char* path);
 void djinn_image_cancel(uint64_t ticket);
 
