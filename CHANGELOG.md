@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
 ### Added
+- UI: images. `<img>` and `background-image` show PNG, JPEG and WebP pictures, decoded off the UI thread, with `object-fit`. Pictures larger than the atlas are shown reduced, and `placeholder="data:image/...;base64,..."` shows a tiny picture while the real one is missing, loading or broken (native renderers).
+- UI: `<video>` with `Video.play/pause/seek` and its events. Android plays it with `MediaPlayer`, the web uses the DOM element; Windows draws only the poster.
+- UI: a portable `Media` API (permissions, paged listing, thumbnails, picker, delete, share) with backends for Android (MediaStore), Windows (`WinMedia`) and the web (file input and share). djinnc gains `--permission` and `permissions:` in `djinn.proj`.
+- UI: key-value `Storage` and persisted signals (`persisted<T>`), saved to a file on Windows and Android and to `localStorage` on the web. `Theme.set` and `Theme.toggle` remember the choice.
+- UI: `VirtualRows` (a virtual list of rows with different heights, native only), `LayoutWatch`, `Layout.viewport_height()`, `Dom.unlisten` and `Dom.listen_mounted`.
 - A language version: `language: "0.8"` in `djinn.proj` or `--lang=0.8`, and single features with `language-features:` or `--lang-feature=`. A change that would break existing code applies only to the sources that ask for it; declaring nothing means 0.7. The first feature, `namespace-externs`, changes nothing yet.
 - A project in language 0.8 is warned about keys of `djinn.proj` djinnc does not know.
 - A `.djlib` records the language it was built in (`--inspect-lib` shows it) and keeps it in every consumer.
@@ -29,6 +36,11 @@
 - VS Code extension: Build and Run make release builds, debug sessions debug builds; `djinn.build.debugInfo` is off by default.
 
 ### Fixed
+- UI: on Android, `Timers.every` and `Timers.after` did not run on an idle screen until it was touched, and a CSS transition or animation started by a timer stayed on its first frame.
+- UI: a click was lost when press and release hit different elements, as on a button that shrinks under the finger.
+- UI: `Dialog` added a `keydown` listener to the document on every render and never removed it.
+- UI: layout bugs in grid, styles and fonts, and a duplicate `android_main`.
+- VS Code extension: a large CPU profile (over about 536 MB of `perf script` output) did not open and showed no error.
 - `--gc-sections` did nothing for console programs linked with `--lld` on Windows.
 - The wasm host could not hydrate the indented page a debug build of the server writes.
 
