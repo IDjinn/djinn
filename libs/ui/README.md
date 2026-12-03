@@ -493,8 +493,43 @@ stay round, and `corner-shape: round` opts an element out), the same natively an
 
 ### Known gap: state shared between components
 There is no context, provider or store yet. A `signal<T>` is a global handle, so state is shared by passing the signal to the components that
-need it (or keeping it in a static, as `Router` does), but there is no scope for a subtree (`provide` / `inject`), no store with selectors or
-derived state, and no persistence. Navigation does not depend on it. This is planned (see the task list); it should be designed before apps grow.
+need it (or keeping it in a static, as `Router` does), but there is no scope for a subtree (`provide` / `inject`) and no store with selectors or
+derived state. Navigation does not depend on it. This is planned (see the task list); it should be designed before apps grow. Persistence is
+done: see [Storage and persistence](#storage-and-persistence).
+
+## Storage and persistence
+
+`Storage` (`src/store/storage.djinn`) keeps text values under keys across restarts, with the same API natively and on the web:
+
+```djinn
+signal<i32> count = persisted<i32>("counter/value", 0);   // read back at start, saved on every change
+signal<bool> dark = persisted<bool>("settings/dark", false);
+Storage.set_text("draft", text);  Storage.text("draft", "");  Storage.remove("draft");  Storage.clear("todos/");
+```
+
+- Reads never wait: they come from a cache. Natively a write marks the set and it is saved 400 ms later (`Storage.DELAY`) as one file,
+  `storage.djkv`, replaced atomically (`FileStorage`, `src/store/file_storage.djinn`); `Storage.flush()` saves at once. The Windows host keeps
+  it in `%LOCALAPPDATA%\<program name>` (`DJINN_UI_STORAGE` names another folder) and saves when the window closes; the Android host keeps it in
+  the app's private files folder and saves when the activity is paused or stopped (the system may kill it from then on without notice) and
+  before the loop goes idle. On the web it is `localStorage` under `dj:` keys, written at once.
+- `persisted<T>(key, fallback)` is a signal for a `bool`, an integer or a `str` (saved as `true` / `false`, decimal, or the text itself). A
+  missing key or a value of another type gives `fallback`, and the fallback itself is not written. Signals persisted under the same key follow
+  each other, and on the web so do two tabs (the `storage` event; `Storage.watch(key, fn)` hears it too). To change what a key holds, give it a
+  new name (`"todos@2"`).
+- `StorageKey.of("settings/volume")` makes a key once: its text is copied and its length and hash are kept (validity is checked once too),
+  so the calls that take it (`Storage.text(key, ...)`, `set_text`, `has`, `remove`, `watch_key`, `key.persisted<T>(fallback)`) neither
+  measure nor hash it again. `persisted<T>("...", ...)` makes one for itself. On the web a key is its text.
+- Server rendering (`render_to_string`, `render_document`) pauses Storage: the server's values are not the user's, so a page always shows
+  the fallbacks. A `[Client]` island adopts that HTML and takes the saved value right after, so adoption never reports a mismatch.
+- `Theme.set` / `Theme.toggle` keep the choice (`ui/theme`) and the app opens in it (`Theme.restore`, called when the app or the islands
+  mount). On the web the page shows the system theme until its script runs.
+- Limits: keys are 1 to 256 bytes without control characters, values are UTF-8 up to 1 MiB, the whole set 8 MiB (`Storage.set_limit`);
+  `set_text` returns false and changes nothing otherwise. A saved file that is damaged (or whose checksum does not match) is renamed to
+  `storage.djkv.bad`, Storage starts empty and `Storage.recovered()` says so. When `localStorage` refuses a write (private mode, a full
+  quota) the value is kept in memory for the visit and a warning says so.
+- Not for secrets: values are stored as they are, readable by anyone with the app's files or the page's origin (a `SecureStorage` over the
+  platform keystores is a later step). Not yet: slices and structs in `persisted`, IndexedDB for large values on the web, a store of records
+  with queries, an iOS host.
 
 ## Hotkeys
 
@@ -553,6 +588,7 @@ libs/ui/src
                      view (show/each/range/mount/islands), html (writer), html_safety, text_buffer
   input/             focus (Tab order, :focus state), input (keydown, key codes, default actions)
   app/               app (RenderMode, App.mount/render_to_string/run), static_pages
+  store/             storage (Storage: cache, format, watchers), persisted (persisted<T>), file_storage (native backend)
   tests/             reactive, view, html, safety, style, theme and layout tests (djinnc test libs/ui)
 ```
 

@@ -16,4 +16,5 @@ cd build/site
 ```
 
 A static site needs `app.js` and `djinn.<hash>.js` at its root (copy `public/*` into `out/`) and any static file server.
-The counter starts at 5 because the server sent `data-props="{&quot;start&quot;:5}"`.
+The counter starts at 5 because the server sent `data-props="{&quot;start&quot;:5}"`; it is a `persisted` signal, so the
+browser then shows the count it saved in `localStorage` on the last visit, and the theme button's choice is kept too.
