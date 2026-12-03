@@ -87,6 +87,78 @@ DJINNC="$compiler" DJINN_HOST_RUNTIME_LIB="$host_runtime" bash tools/android_bui
 apk="$out/app/android-hello-$abi.apk"
 [ -s "$apk" ] || fail "no APK"
 echo "ok android app built ($abi)"
+
+# timers on an idle screen: nothing animates and nothing is touched, so only the timers can wake the host
+mkdir -p "$out/timers-app/src"
+cat > "$out/timers-app/djinn.proj" <<'PROJ'
+project: "android-timers"
+version: "0.1.0"
+
+compiler:
+  library-mode: false
+  targets: [android]
+
+  output:
+    file: "libandroid-timers.so"
+    directory: "build"
+
+  libs: [
+    'std',
+    'ui_macros',
+    'ui',
+    'spirv',
+    'vulkan',
+    'android'
+  ]
+PROJ
+cat > "$out/timers-app/src/main.djinn" <<'SRC'
+import ui;
+import android;
+import std::types;
+import std::libc;
+
+namespace timers;
+
+struct App {
+    i32 unused;
+
+    public unsafe Node render() {
+        signal<i32> ticks = state(0);
+        Timers.after(2000, () => djinn_android_log("timers: once"));
+        Timers.every(3000, () => {
+            ticks.set(ticks.get() + 1);
+            djinn_android_log("timers: tick");
+        });
+        return html!{ <main class="page"><output>{ticks}</output></main> };
+    }
+}
+
+unsafe i32 main() {
+    App app = { .unused = 0 };
+    return AndroidHost.run<App>(app);
+}
+SRC
+DJINNC="$compiler" DJINN_HOST_RUNTIME_LIB="$host_runtime" bash tools/android_build.sh "$out/timers-app" --out "$out/timers" \
+    --abi "$abi" --apk --package dev.djinn.timers > "$out/timers.log" 2>&1 || { tail -20 "$out/timers.log"; fail "building the timers app"; }
+timers_apk="$out/timers/timers-app-$abi.apk"
+[ -s "$timers_apk" ] || fail "no timers APK"
+if [ -n "$adb_tool" ] && "$adb_tool" get-state > /dev/null 2>&1; then
+    timers_file="$timers_apk"
+    if command -v cygpath > /dev/null 2>&1; then timers_file="$(cygpath -m "$timers_apk")"; fi
+    "$adb_tool" logcat -c
+    "$adb_tool" install -r "$timers_file" > /dev/null || fail "install the timers app"
+    "$adb_tool" shell am start -n dev.djinn.timers/dev.djinn.DjinnActivity > /dev/null
+    fired=0
+    for _ in $(seq 1 20); do
+        log="$("$adb_tool" logcat -d -s djinn:I)"
+        if [ "$(echo "$log" | grep -c "timers: tick")" -ge 3 ] && echo "$log" | grep -q "timers: once"; then fired=1; break; fi
+        sleep 1
+    done
+    [ "$fired" = 1 ] || "$adb_tool" logcat -d -s djinn:I | tail -20
+    "$adb_tool" uninstall dev.djinn.timers > /dev/null
+    [ "$fired" = 1 ] || fail "timers did not fire on an idle screen"
+    echo "ok android timers fire on an idle screen"
+fi
 if [ -n "$adb_tool" ] && "$adb_tool" get-state > /dev/null 2>&1; then
     apk_file="$apk"
     if command -v cygpath > /dev/null 2>&1; then apk_file="$(cygpath -m "$apk")"; fi
