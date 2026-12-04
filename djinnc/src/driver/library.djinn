@@ -11,6 +11,8 @@ unsafe static mut ptr library_bitcode = null;
 unsafe static mut ptr library_bitcode_sizes = null;
 unsafe static mut ptr<i8> library_pending_bitcode = null;
 unsafe static mut u64 library_pending_bitcode_size = 0;
+unsafe static mut ptr<i8> library_pending_macro_object = null;
+unsafe static mut i32 library_pending_macro_object_size = 0;
 
 struct Staged {
     ptr<u8> kinds;
@@ -59,6 +61,8 @@ struct Library {
     // the same sections stored as `u32 raw size` + an LZ4 block; readers that do not know the kinds ignore them
     const i32 SECTION_INTERFACE_LZ4 = 5;
     const i32 SECTION_BITCODE_LZ4 = 6;
+    // only in libraries with procedural macros: the object the macro JIT loads instead of SECTION_OBJECT
+    const i32 SECTION_MACRO_OBJECT = 7;
     const i32 FLAG_STD = 1;
     // section checksums and the interface hash use the vectorizable text hash instead of FNV-1a (older libraries use FNV-1a)
     const i32 FLAG_TEXT_HASH = 2;
@@ -113,6 +117,67 @@ struct Library {
     public static unsafe void set_bitcode(ptr<i8> data, u64 size) {
         library_pending_bitcode = data;
         library_pending_bitcode_size = size;
+    }
+
+    // Emits the self-contained object of the procedural macros; Library.write stores it next to the library object.
+    public static unsafe bool build_macro_object(CodeGenerator* gen, Options* options) {
+        ByteBuffer* path = ByteBuffer.create();
+        path.append(options.output);
+        path.append(".macros.obj");
+        if (Target.is_windows()) {
+            ObjectWriter.request_data_imports();
+        }
+        ptr module = gen.clone_for_macros(options.dependencies);
+        bool written = ObjectWriter.run_passes(module, (ptr)0, "globaldce")
+            && ObjectWriter.emit(module, path.cstr(), options.opt_level, LlvmConst.CODEGEN_OBJECT_FILE, false);
+        LLVMDisposeModule(module);
+        if (!written) {
+            return false;
+        }
+        library_pending_macro_object = Files.read_bytes(path.cstr(), &library_pending_macro_object_size);
+        remove(path.cstr());
+        if (library_pending_macro_object == null) {
+            logger_error(Log.get(), "cannot read the object '%s'", path.cstr());
+            return false;
+        }
+        return true;
+    }
+
+    // The macro JIT of a consumer loads the macro object when the library has one, else the library object.
+    static unsafe void add_macro_object(ptr<i8> data, i32 length, i32 object_offset, i32 object_size) {
+        mut i32 offset = 0;
+        mut i32 size = 0;
+        if (!Library.section(data, length, Library.SECTION_MACRO_OBJECT, &offset, &size)) {
+            offset = object_offset;
+            size = object_size;
+        }
+        Library.macro_objects().push((ptr)(data + offset));
+        Library.macro_object_sizes().push((ptr)(u64)size);
+    }
+
+    // Lends the code of '<lib dir>/std.djlib' to the macro JIT, when there is one built for the host by this compiler.
+    static unsafe void add_host_std_for_macros(ptr<i8> directory) {
+        ByteBuffer* path = ByteBuffer.create();
+        path.append(directory);
+        path.append("/std.djlib");
+        mut i32 length = 0;
+        ptr<i8> data = Files.read_bytes(path.cstr(), &length);
+        if (data == null || length < Library.HEADER_SIZE || Library.get_u32(data, 28) != Version.packed()) {
+            return;
+        }
+        mut i32 manifest_offset = 0;
+        mut i32 manifest_size = 0;
+        mut i32 object_offset = 0;
+        mut i32 object_size = 0;
+        if (!Library.section(data, length, Library.SECTION_MANIFEST, &manifest_offset, &manifest_size)
+            || !Library.section(data, length, Library.SECTION_OBJECT, &object_offset, &object_size)) {
+            return;
+        }
+        LibraryManifest* manifest = LibraryManifest.read(data, manifest_offset, manifest_size);
+        if (Strings.equals(manifest.triple, manifest.triple_length, Target.host_triple())) {
+            Library.macro_objects().push((ptr)(data + object_offset));
+            Library.macro_object_sizes().push((ptr)(u64)object_size);
+        }
     }
 
     static unsafe PointerList* macro_objects() {
@@ -843,9 +908,13 @@ struct Library {
         }
         ptr<i8> bitcode = library_pending_bitcode;
         i32 bitcode_length = (i32)library_pending_bitcode_size;
+        ptr<i8> macro_object = library_pending_macro_object;
         mut i32 section_count = 3;
         if (bitcode != null) {
-            section_count = 4;
+            section_count = section_count + 1;
+        }
+        if (macro_object != null) {
+            section_count = section_count + 1;
         }
         // Interface and bitcode are stored compressed when that is smaller; the object stays raw (the linker needs it
         // extracted on disk), and so does the small manifest.
@@ -889,12 +958,16 @@ struct Library {
             } else if (s == 2) {
                 data = object;
                 size = object_length;
-            } else if (s == 3) {
+            } else if (s == 3 && bitcode != null) {
                 data = bitcode_stored.data;
                 size = bitcode_stored.length;
                 if (bitcode_stored.length != bitcode_length) {
                     kind = Library.SECTION_BITCODE_LZ4;
                 }
+            } else if (s >= 3) {
+                data = macro_object;
+                size = library_pending_macro_object_size;
+                kind = Library.SECTION_MACRO_OBJECT;
             }
             Library.put_u32(out, (u32)kind);
             Library.put_u32(out, 0);
@@ -910,6 +983,9 @@ struct Library {
         out.append_slice(object, object_length);
         if (bitcode != null) {
             out.append_slice(bitcode_stored.data, bitcode_stored.length);
+        }
+        if (macro_object != null) {
+            out.append_slice(macro_object, library_pending_macro_object_size);
         }
         if (Library.same_content(options.output, out.data, out.length)) {
             // nothing changed (interface, object, bitcode and manifest are byte for byte the same): keep the
@@ -1416,8 +1492,7 @@ struct Library {
             return -1;
         }
         if (macros_only) {
-            Library.macro_objects().push((ptr)(data + object_offset));
-            Library.macro_object_sizes().push((ptr)(u64)object_size);
+            Library.add_macro_object(data, length, object_offset, object_size);
             return Library.read_packed_files(path, data, interface_offset, interface_size, options, diagnostics_list, true, library_contracts, library_language);
         }
 
@@ -1433,8 +1508,7 @@ struct Library {
         }
 
         if (Target.is_native()) {
-            Library.macro_objects().push((ptr)(data + object_offset));
-            Library.macro_object_sizes().push((ptr)(u64)object_size);
+            Library.add_macro_object(data, length, object_offset, object_size);
         }
         if (options.run || options.check_only) {
             Library.resident().push((ptr)(data + object_offset));
@@ -1609,6 +1683,11 @@ struct Library {
         Library.number_field(out, "interface:  ", interface_size, " bytes (declaration tokens, no source text)");
         Library.stored_note(out, stored, stored_length, Library.SECTION_INTERFACE_LZ4);
         Library.number_field(out, "object:     ", object_size, " bytes (compiled code)");
+        i32 macro_offset = 0;
+        i32 macro_size = 0;
+        if (Library.section(data, length, Library.SECTION_MACRO_OBJECT, &macro_offset, &macro_size)) {
+            Library.number_field(out, "macros:     ", macro_size, " bytes (code the procedural macros run)");
+        }
         i32 bitcode_offset = 0;
         i32 bitcode_size = 0;
         if (Library.section(data, length, Library.SECTION_BITCODE, &bitcode_offset, &bitcode_size)) {
