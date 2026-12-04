@@ -6,6 +6,14 @@
 - `--cpu` names of AArch64 give their features (`sve`, `sve2`, `dotprod`, `i8mm`, ...) to `[Target]` checks and `std::simd`, as x86 names already did; before, only `neon` counted (#236).
 - Tests: a `std::simd` matrix over lane types and shapes against the Djinn bodies at `-O0`, `-O2`, x86-64-v2/v3 and WebAssembly (`tests/djinnc/simd_matrix.sh`), and assembly checks per target (`tests/djinnc/simd_asm.sh`).
 - The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
+- `constexpr` evaluates `i128` and `u128`: arithmetic in every overflow mode, shifts up to 127 bits, bitwise operators, comparisons and conversions, with the same results as at run time. `%` on floats is evaluated too.
+
+### Fixed
+- A folded negative `i128` constant reached the program as a positive number, and an `i128` could not be initialized with a literal above the `i64` range.
+- An integer literal larger than 64 bits wrapped without a word; it is now error `E1003`.
+- `++` and `--` in a `constexpr` function ignored the overflow mode, and saturating `MIN / -1` was a compile error although it gives `MAX_VALUE` at run time.
+- `-0.0` and `0.0` are one key in a `map`: their hashes differed.
+- Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
 
 ### Fixed
 - At `-O0` on x86, a value holding three or more `bf16` (a `vector<bf16, 3>`) returned by a function and passed straight into a call could arrive with other lanes, a bug of the fast instruction selector of LLVM 21. Programs that use `bf16` are built without it (#236).

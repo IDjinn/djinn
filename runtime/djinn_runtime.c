@@ -158,7 +158,10 @@ void* __djinn_malloc_aligned(size_t size, size_t alignment)
     DJINN_ASSERT(size > 0, "Size need be greater than zero!");
     DJINN_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0, "Alignment need be a power of two!");
     if (alignment < sizeof(void*)) alignment = sizeof(void*);
-    void* raw = calloc(1, size + alignment + sizeof(void*));
+    // a size that wraps around would give a block far smaller than the caller writes into
+    const int fits = alignment <= SIZE_MAX - sizeof(void*) && size <= SIZE_MAX - sizeof(void*) - alignment;
+    void* raw = fits ? calloc(1, size + alignment + sizeof(void*)) : NULL;
+    if (raw == NULL) __djinn_hook_fire(DJINN_HOOK_OUT_OF_MEMORY, "Out of memory", NULL, 0);
     DJINN_ASSERT(raw, "Out of memory");
     djinn_stat_alloc(raw);
     uintptr_t address = ((uintptr_t)raw + sizeof(void*) + alignment - 1) & ~((uintptr_t)alignment - 1);
