@@ -6,6 +6,8 @@ namespace ui;
 public extern "C" {
     u64 djinn_image_request_file(i8* path, i32 max_width, i32 max_height);
     u64 djinn_image_request_probe(i8* path);
+    void djinn_image_polled_part(f32* part);
+    u64 djinn_image_request_cover(i8* path, i32 width, i32 height, i32 slack, i32 anchor_x, i32 anchor_y);
     u64 djinn_image_request_placeholder(i8* url, size_long length, i32 max_width, i32 max_height);
     void djinn_image_set_bounds(i32 width, i32 height);
     u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height);
@@ -47,6 +49,12 @@ struct mut ImageEntry {
     u32 serial; // tells this request from an earlier one in the same slot
     bool crowded; // it was decoded but found no room: asked for again once there may be some
     u32 releases_then; // 'releases' when that happened
+    u32 crop; // 0: the whole picture; else only what 'cover' shows, 1 + anchor_x * 1001 + anchor_y (per mille)
+    f32 crop_left; // the part of the picture the pixels hold, as fractions of it (once it arrived); four in a row
+    f32 crop_top;
+    f32 crop_width;
+    f32 crop_height;
+    bool given; // its bytes came from the program: the key may name no file
 }
 
 struct mut ImageSystem {
@@ -61,6 +69,12 @@ struct mut ImageSystem {
     u32 releases; // pictures (not placeholders) that gave their room back, ever
     bool packed; // nothing was released since the pictures were last packed
     bool late; // a node watches a picture that had already settled: the next 'pump' tells it
+    f32 screens; // see 'set_screens'
+    u32 screen_width; // what 'fit_screen' was told, 0 x 0 before
+    u32 screen_height;
+    u32 largest; // the longest side the atlas may have
+    u32 capacity; // pictures (entries) and shelves there is room to remember, in step with the picture area
+    u32 shelf_limit;
 }
 
 // Pictures in the display list. A picture is decoded on a worker thread (PNG, JPEG, WebP, already reduced to the size the
@@ -73,10 +87,14 @@ struct Images {
     const u32 LOADING = 1;
     const u32 READY = 2;
     const u32 FAILED = 3;
-    const u32 CAPACITY = 512;
-    const u32 SHELVES = 64;
+    const u32 FEWEST_PICTURES = 512;
+    const u32 AREA_PER_PICTURE = 4096; // px of the picture area for each picture that can be remembered
+    const u32 ROWS_PER_SHELF = 16;
     const u32 GUTTER = 1;
-    const u32 LIMIT = 1022;
+    const u32 STEP = 8; // the box of a 'cover' picture is asked for in steps of this many px
+    const u32 SURE_SIDE = 4096; // the side every Vulkan device takes an image of: the atlas' limit until one says more
+    const u32 PLACEHOLDER_SIDE = 1024; // the largest box a placeholder is enlarged for (it takes at most 384 px a side)
+    const u32 ATLAS_STEP = 512; // the atlas grows in rows of this many
     const u32 PROBE = 65535;
     const u32 SMALLEST = 64;
     const u32 HINT = 65536; // added to the wanted width of a placeholder's entry
@@ -85,14 +103,118 @@ struct Images {
         if (images_system == null) {
             images_system = (ptr)__djinn_alloc_zeroed((size_long)sizeof(ImageSystem));
             ImageSystem* created = (ImageSystem*)images_system;
-            created.entries = (ImageEntry*)__djinn_alloc_zeroed((size_long)(Images.CAPACITY * sizeof(ImageEntry)));
-            created.shelves = (ImageShelf*)__djinn_alloc_zeroed((size_long)(Images.SHELVES * sizeof(ImageShelf)));
             created.next_y = Fonts.GLYPH_ROWS;
             created.frame = 1;
-            // the largest picture the image area holds, its border included
-            djinn_image_set_bounds((i32)(Fonts.ATLAS - 2 * Images.GUTTER), (i32)(Fonts.ATLAS - Fonts.GLYPH_ROWS - 2 * Images.GUTTER));
+            created.screens = (f32)2.0;
+            created.largest = Images.SURE_SIDE;
+            Images.make_tables(created);
+            Images.bound();
         }
         return (ImageSystem*)images_system;
+    }
+
+    // The largest picture the image area holds, its border not counted.
+    public static unsafe u32 most_width() {
+        return Fonts.atlas().width - 2 * Images.GUTTER;
+    }
+
+    public static unsafe u32 most_height() {
+        return Fonts.atlas().height - Fonts.GLYPH_ROWS - 2 * Images.GUTTER;
+    }
+
+    // The entries and shelves for the atlas as it is: all of them empty.
+    static unsafe void make_tables(ImageSystem* s) {
+        Atlas* atlas = Fonts.atlas();
+        u32 rows = atlas.height - Fonts.GLYPH_ROWS;
+        mut u32 capacity = (u32)((u64)rows * (u64)atlas.width / (u64)Images.AREA_PER_PICTURE);
+        if (capacity < Images.FEWEST_PICTURES) {
+            capacity = Images.FEWEST_PICTURES;
+        }
+        __djinn_free((void*)s.entries);
+        __djinn_free((void*)s.shelves);
+        s.capacity = capacity;
+        s.shelf_limit = rows / Images.ROWS_PER_SHELF;
+        s.entries = (ImageEntry*)__djinn_alloc_zeroed((size_long)(capacity * sizeof(ImageEntry)));
+        s.shelves = (ImageShelf*)__djinn_alloc_zeroed((size_long)(s.shelf_limit * sizeof(ImageShelf)));
+    }
+
+    static unsafe void bound() {
+        djinn_image_set_bounds((i32)Images.most_width(), (i32)Images.most_height());
+    }
+
+    // How many screens of pictures the atlas is sized to hold (see 'fit_screen'), 2 unless set. More keeps more pictures
+    // sharp while they scroll, at 4 bytes a pixel in memory (and again on the GPU); 0 keeps the atlas as it is. Set it
+    // before the host starts.
+    public static unsafe void set_screens(f32 screens) {
+        Images.system().screens = screens;
+    }
+
+    static u64 rows_up(u64 value) {
+        u64 step = (u64)Images.ATLAS_STEP;
+        return (value + step - 1) / step * step;
+    }
+
+    // Sizes the atlas for a screen of width x height px, so that its pictures are not reduced or left waiting for room:
+    // the picture area holds 'set_screens' screens and a picture as tall as the screen's longer side. It starts at
+    // 2048 x 2048 and grows in height; in width only for a screen wider than it either way up, or when the height alone
+    // cannot hold three quarters of the screens asked for. It stays within the device's longest side and never shrinks
+    // (turning the screen changes nothing). A host calls it before it makes its renderer; pictures already decoded are
+    // decoded again.
+    public static unsafe void fit_screen(u32 width, u32 height) {
+        ImageSystem* s = Images.system();
+        s.screen_width = width;
+        s.screen_height = height;
+        Images.refit(s);
+    }
+
+    // The longest side the device takes an image of (a renderer tells it before it makes the atlas; 4096 until then).
+    public static unsafe void set_largest_side(u32 side) {
+        ImageSystem* s = Images.system();
+        if (side >= Fonts.ATLAS) {
+            s.largest = side;
+            Images.refit(s);
+        }
+    }
+
+    static unsafe void refit(ImageSystem* s) {
+        u32 width = s.screen_width;
+        u32 height = s.screen_height;
+        if (!(s.screens > (f32)0.0) || width == 0 || height == 0) {
+            return;
+        }
+        mut u32 longer = width;
+        mut u32 shorter = height;
+        if (height > longer) {
+            longer = height;
+            shorter = width;
+        }
+        u64 wanted = (u64)((f64)width * (f64)height * (f64)s.screens);
+        u64 largest = (u64)s.largest;
+        u64 glyphs = (u64)Fonts.GLYPH_ROWS;
+        Atlas* atlas = Fonts.atlas();
+        mut u64 wide = (u64)atlas.width;
+        while (wide * 2 <= largest && (wide < (u64)shorter + 2 || wide * (largest - glyphs) < wanted / 4 * 3)) {
+            wide = wide * 2;
+        }
+        mut u64 rows = wanted / wide;
+        if ((u64)longer + 2 > rows) {
+            rows = (u64)longer + 2;
+        }
+        mut u64 tall = Images.rows_up(glyphs + rows);
+        if (tall > largest) {
+            tall = largest;
+        }
+        if (tall < (u64)atlas.height) {
+            tall = (u64)atlas.height;
+        }
+        if (wide == (u64)atlas.width && tall == (u64)atlas.height) {
+            return;
+        }
+        Images.clear();
+        if (Fonts.resize_atlas((u32)wide, (u32)tall)) {
+            Images.make_tables(s);
+            Images.bound();
+        }
     }
 
     // Changes with every picture that arrived or was dropped; a host repaints when it moves.
@@ -116,21 +238,22 @@ struct Images {
         s.frame = s.frame + 1;
     }
 
-    static unsafe u32 hash_of(i8* data, u32 length, u32 width, u32 height) {
+    static unsafe u32 hash_of(i8* data, u32 length, u32 width, u32 height, u32 crop) {
         mut u32w h = 2166136261w;
         for (mut u32 i = 0; i < length; i = i + 1) {
             h = (h ^ (u32w)(u8)data[i]) * 16777619w;
         }
         h = (h ^ (u32w)width) * 16777619w;
         h = (h ^ (u32w)height) * 16777619w;
+        h = (h ^ (u32w)crop) * 16777619w;
         return (u32)h;
     }
 
     // Sizes are asked for in steps of 64 px, so a small change of the box reuses the same decode.
-    static u32 bucket(u32 value) {
+    static u32 bucket(u32 value, u32 most) {
         mut u32 v = value;
-        if (v > Images.LIMIT) {
-            v = Images.LIMIT;
+        if (v > most) {
+            v = most;
         }
         if (v == 0) {
             return 0;
@@ -138,11 +261,11 @@ struct Images {
         return ((v + 63) / 64) * 64;
     }
 
-    static unsafe u32 find(ImageSystem* s, i8* key, u32 length, u32 width, u32 height) {
-        u32 hash = Images.hash_of(key, length, width, height);
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+    static unsafe u32 find(ImageSystem* s, i8* key, u32 length, u32 width, u32 height, u32 crop) {
+        u32 hash = Images.hash_of(key, length, width, height, crop);
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* e = &s.entries[i];
-            if (e.state != Images.EMPTY && e.hash == hash && e.want_width == width && e.want_height == height
+            if (e.state != Images.EMPTY && e.hash == hash && e.want_width == width && e.want_height == height && e.crop == crop
                 && Texts.same_bytes(e.key, e.key_length, key, length)) {
                 return i + 1;
             }
@@ -151,7 +274,7 @@ struct Images {
     }
 
     static unsafe u32 free_slot(ImageSystem* s) {
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             if (s.entries[i].state == Images.EMPTY) {
                 return i + 1;
             }
@@ -165,19 +288,63 @@ struct Images {
     // Asks for the picture at a file path (or the key of bytes given to 'acquire_bytes') sized for a box of width x height
     // px: 0 x 0 keeps the stored size. Returns a handle (never 0 unless the cache is full of pictures drawn this frame).
     public static unsafe u32 acquire(str source, u32 width, u32 height) {
-        return Images.acquire_from(source, (u8*)0, 0, width, height);
+        return Images.acquire_from(source, (u8*)0, 0, Images.bucket(width, Images.most_width()),
+            Images.bucket(height, Images.most_height()), 0);
+    }
+
+    // The picture for a box of width x height px that it covers ('object-fit: cover'), placed by px and py (0..1, 0.5 in
+    // the middle): only the part that shows is kept, so a wide or tall picture takes no more room than the box. 'uv' then
+    // spans that part (see 'to_kept'); 'stored_width' stays the size of the whole picture.
+    public static unsafe u32 acquire_cover(str source, u32 width, u32 height, f32 px, f32 py) {
+        if (width == 0 || height == 0 || !(px >= (f32)0.0 && px <= (f32)1.0 && py >= (f32)0.0 && py <= (f32)1.0)) {
+            return Images.acquire(source, width, height);
+        }
+        // bytes the program gave under this name cannot be asked for again, so they are used as they are
+        ImageSystem* s = Images.system();
+        u32 plain = Images.find(s, source.data, source.length, Images.bucket(width, Images.most_width()),
+            Images.bucket(height, Images.most_height()), 0);
+        if (plain != 0 && s.entries[plain - 1].given) {
+            return Images.acquire(source, width, height);
+        }
+        mut u64 w = (u64)width;
+        mut u64 h = (u64)height;
+        u64 most_w = (u64)Images.most_width();
+        u64 most_h = (u64)Images.most_height();
+        // a box beyond the image area is asked for smaller, in its own proportions
+        if (w > most_w) {
+            h = h * most_w / w;
+            w = most_w;
+        }
+        if (h > most_h) {
+            w = w * most_h / h;
+            h = most_h;
+        }
+        w = Images.step_up(w, most_w);
+        h = Images.step_up(h, most_h);
+        u32 crop = 1 + (u32)(px * (f32)1000.0 + (f32)0.5) * 1001 + (u32)(py * (f32)1000.0 + (f32)0.5);
+        return Images.acquire_from(source, (u8*)0, 0, (u32)w, (u32)h, crop);
+    }
+
+    static u64 step_up(u64 value, u64 most) {
+        mut u64 stepped = (value + (u64)Images.STEP - 1) / (u64)Images.STEP * (u64)Images.STEP;
+        if (stepped == 0) {
+            stepped = (u64)Images.STEP;
+        }
+        if (stepped > most) {
+            stepped = most;
+        }
+        return stepped;
     }
 
     // The same for bytes the caller has already (a thumbnail from the media store, a download); 'key' names them.
     public static unsafe u32 acquire_bytes(str key, u8* data, u32 length, u32 width, u32 height) {
-        return Images.acquire_from(key, data, length, width, height);
+        return Images.acquire_from(key, data, length, Images.bucket(width, Images.most_width()),
+            Images.bucket(height, Images.most_height()), 0);
     }
 
-    static unsafe u32 acquire_from(str source, u8* data, u32 length, u32 width, u32 height) {
+    static unsafe u32 acquire_from(str source, u8* data, u32 length, u32 w, u32 h, u32 crop) {
         ImageSystem* s = Images.system();
-        u32 w = Images.bucket(width);
-        u32 h = Images.bucket(height);
-        u32 found = Images.find(s, source.data, source.length, w, h);
+        u32 found = Images.find(s, source.data, source.length, w, h, crop);
         if (found != 0) {
             ImageEntry* known = &s.entries[found - 1];
             if (!known.crowded || !Images.room_may_be_back(s, known)) {
@@ -195,11 +362,14 @@ struct Images {
         e.crowded = false;
         s.serial = s.serial + 1;
         e.serial = s.serial;
-        e.hash = Images.hash_of(source.data, source.length, w, h);
+        e.hash = Images.hash_of(source.data, source.length, w, h, crop);
         e.key = Texts.copy(source.data, source.length);
         e.key_length = source.length;
         e.want_width = w;
         e.want_height = h;
+        Images.whole(e);
+        e.crop = crop;
+        e.given = data != (u8*)0;
         e.used = s.frame;
         e.shelf = -1;
         e.waiter_count = 0;
@@ -212,6 +382,9 @@ struct Images {
         e.ticket = 0;
         if (data != (u8*)0) {
             e.ticket = djinn_image_request_bytes(data, (size_long)length, ask_w, ask_h);
+        } else if (crop != 0) {
+            e.ticket = djinn_image_request_cover(e.key, ask_w, ask_h, (i32)Images.STEP - 1, (i32)((crop - 1) / 1001),
+                (i32)((crop - 1) % 1001));
         } else {
             e.ticket = djinn_image_request_file(e.key, ask_w, ask_h);
         }
@@ -235,9 +408,9 @@ struct Images {
     // decoded on a worker, ahead of the pictures that wait. Returns a handle like 'acquire'.
     public static unsafe u32 placeholder(str url, u32 width, u32 height) {
         ImageSystem* s = Images.system();
-        u32 w = Images.bucket(width);
-        u32 h = Images.bucket(height);
-        u32 found = Images.find(s, url.data, url.length, Images.HINT + w, h);
+        u32 w = Images.bucket(width, Images.PLACEHOLDER_SIDE);
+        u32 h = Images.bucket(height, Images.PLACEHOLDER_SIDE);
+        u32 found = Images.find(s, url.data, url.length, Images.HINT + w, h, 0);
         if (found != 0) {
             s.entries[found - 1].used = s.frame;
             return found;
@@ -250,11 +423,12 @@ struct Images {
         e.state = Images.LOADING;
         s.serial = s.serial + 1;
         e.serial = s.serial;
-        e.hash = Images.hash_of(url.data, url.length, Images.HINT + w, h);
+        e.hash = Images.hash_of(url.data, url.length, Images.HINT + w, h, 0);
         e.key = Texts.copy(url.data, url.length);
         e.key_length = url.length;
         e.want_width = Images.HINT + w;
         e.want_height = h;
+        Images.whole(e);
         e.used = s.frame;
         e.shelf = -1;
         e.waiter_count = 0;
@@ -273,10 +447,10 @@ struct Images {
     // one copy. With null pixels it only looks the picture up (0 when it is not in the atlas, e.g. evicted).
     public static unsafe u32 acquire_pixels(str key, u8* pixels, u32 width, u32 height) {
         ImageSystem* s = Images.system();
-        if (width == 0 || height == 0 || width > Images.LIMIT || height > Images.LIMIT) {
+        if (width == 0 || height == 0 || width > Images.most_width() || height > Images.most_height()) {
             return 0;
         }
-        u32 found = Images.find(s, key.data, key.length, width, height);
+        u32 found = Images.find(s, key.data, key.length, width, height, 0);
         if (found != 0) {
             ImageEntry* e = &s.entries[found - 1];
             e.used = s.frame;
@@ -305,11 +479,12 @@ struct Images {
         ImageEntry* e = &s.entries[slot - 1];
         s.serial = s.serial + 1;
         e.serial = s.serial;
-        e.hash = Images.hash_of(key.data, key.length, width, height);
+        e.hash = Images.hash_of(key.data, key.length, width, height, 0);
         e.key = Texts.copy(key.data, key.length);
         e.key_length = key.length;
         e.want_width = width;
         e.want_height = height;
+        Images.whole(e);
         e.used = s.frame;
         e.waiter_count = 0;
         e.ticket = 0;
@@ -330,7 +505,7 @@ struct Images {
     // known: the first call reads just the header on a worker, and 'node' is told (it restyles) when the size arrived.
     public static unsafe bool natural(str source, u32 node, u32* width, u32* height) {
         ImageSystem* s = Images.system();
-        mut u32 found = Images.find(s, source.data, source.length, Images.PROBE, Images.PROBE);
+        mut u32 found = Images.find(s, source.data, source.length, Images.PROBE, Images.PROBE, 0);
         if (found == 0) {
             u32 slot = Images.free_slot(s);
             if (slot == 0) {
@@ -340,11 +515,12 @@ struct Images {
             e.state = Images.LOADING;
             s.serial = s.serial + 1;
             e.serial = s.serial;
-            e.hash = Images.hash_of(source.data, source.length, Images.PROBE, Images.PROBE);
+            e.hash = Images.hash_of(source.data, source.length, Images.PROBE, Images.PROBE, 0);
             e.key = Texts.copy(source.data, source.length);
             e.key_length = source.length;
             e.want_width = Images.PROBE;
             e.want_height = Images.PROBE;
+            Images.whole(e);
             e.used = s.frame;
             e.shelf = -1;
             e.waiter_count = 0;
@@ -412,11 +588,61 @@ struct Images {
     // The atlas rectangle of a ready picture as texture coordinates: left, top, right, bottom (0..1).
     public static unsafe void uv(u32 handle, f32* left, f32* top, f32* right, f32* bottom) {
         ImageEntry* e = &Images.system().entries[handle - 1];
-        f32 atlas = (f32)Fonts.ATLAS;
-        *left = (f32)(e.atlas_x + Images.GUTTER) / atlas;
-        *top = (f32)(e.atlas_y + Images.GUTTER) / atlas;
-        *right = (f32)(e.atlas_x + Images.GUTTER + e.width) / atlas;
-        *bottom = (f32)(e.atlas_y + Images.GUTTER + e.height) / atlas;
+        f32 across = (f32)Fonts.atlas().width;
+        f32 down = (f32)Fonts.atlas().height;
+        *left = (f32)(e.atlas_x + Images.GUTTER) / across;
+        *top = (f32)(e.atlas_y + Images.GUTTER) / down;
+        *right = (f32)(e.atlas_x + Images.GUTTER + e.width) / across;
+        *bottom = (f32)(e.atlas_y + Images.GUTTER + e.height) / down;
+    }
+
+    static unsafe void whole(ImageEntry* e) {
+        e.crop = 0;
+        e.given = false;
+        e.crop_left = (f32)0.0;
+        e.crop_top = (f32)0.0;
+        e.crop_width = (f32)1.0;
+        e.crop_height = (f32)1.0;
+    }
+
+    static f32 inside(f32 value) {
+        return Px.max((f32)0.0, Px.min((f32)1.0, value));
+    }
+
+    // Turns a part of the whole picture (left, top, right, bottom as fractions) into fractions of the pixels held, which
+    // 'uv' spans. False when some of it was cut away (the result is then held at the edges).
+    public static unsafe bool to_kept(u32 handle, f32* part) {
+        ImageEntry* e = &Images.system().entries[handle - 1];
+        f32 slack = (f32)0.01;
+        bool held = part[0] >= e.crop_left - slack && part[1] >= e.crop_top - slack
+            && part[2] <= e.crop_left + e.crop_width + slack && part[3] <= e.crop_top + e.crop_height + slack;
+        part[0] = Images.inside((part[0] - e.crop_left) / e.crop_width);
+        part[1] = Images.inside((part[1] - e.crop_top) / e.crop_height);
+        part[2] = Images.inside((part[2] - e.crop_left) / e.crop_width);
+        part[3] = Images.inside((part[3] - e.crop_top) / e.crop_height);
+        return held;
+    }
+
+    // Another decode of the same picture that is in the atlas, to show while 'handle' is on its way (a box that changed
+    // size): 0 when there is none.
+    public static unsafe u32 stand_in(u32 handle) {
+        if (handle == 0) {
+            return 0;
+        }
+        ImageSystem* s = Images.system();
+        ImageEntry* wanted = &s.entries[handle - 1];
+        if (wanted.state != Images.LOADING) {
+            return 0;
+        }
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
+            ImageEntry* e = &s.entries[i];
+            if (e.state == Images.READY && e.want_width < Images.PROBE
+                && Texts.same_bytes(e.key, e.key_length, wanted.key, wanted.key_length)) {
+                e.used = s.frame;
+                return i + 1;
+            }
+        }
+        return 0;
     }
 
     // Asks to be told (the 'load' or 'error' event on 'node', and a repaint) about the picture of 'node': when it arrives,
@@ -499,7 +725,7 @@ struct Images {
         if (e.releases_then != s.releases) {
             return true;
         }
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* other = &s.entries[i];
             if (other.state == Images.READY && other.shelf >= 0 && other.used + 1 < s.frame) {
                 return true;
@@ -529,7 +755,7 @@ struct Images {
     // Drops every placeholder that is in the atlas (they are quick to make again). False when there is none.
     static unsafe bool drop_placeholders(ImageSystem* s) {
         mut bool any = false;
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* e = &s.entries[i];
             if (e.state == Images.READY && e.want_width >= Images.HINT) {
                 Images.drop_entry(s, e);
@@ -585,7 +811,7 @@ struct Images {
     static unsafe bool evict(ImageSystem* s) {
         mut u32 victim = 0;
         mut u64 oldest = s.frame;
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* e = &s.entries[i];
             if (e.state != Images.EMPTY && e.used < oldest) {
                 oldest = e.used;
@@ -613,7 +839,7 @@ struct Images {
         mut bool moved = true;
         while (moved && x + width <= Fonts.atlas().width) {
             moved = false;
-            for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+            for (mut u32 i = 0; i < s.capacity; i = i + 1) {
                 ImageEntry* e = &s.entries[i];
                 if (e.state != Images.EMPTY && e.shelf == (i32)index && e.atlas_x < x + width && e.atlas_x + e.width + 2 > x) {
                     x = e.atlas_x + e.width + 2;
@@ -654,7 +880,7 @@ struct Images {
                 return (i32)i;
             }
         }
-        if (s.shelf_count < Images.SHELVES && s.next_y + height <= atlas.height) {
+        if (s.shelf_count < s.shelf_limit && s.next_y + height <= atlas.height) {
             ImageShelf* shelf = &s.shelves[s.shelf_count];
             shelf.y = s.next_y;
             shelf.height = height;
@@ -680,9 +906,9 @@ struct Images {
         if (s.packed) {
             return false;
         }
-        u32* order = (u32*)__djinn_alloc((size_long)(Images.CAPACITY * 4));
+        u32* order = (u32*)__djinn_alloc((size_long)(s.capacity * 4));
         mut u32 count = 0;
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* e = &s.entries[i];
             if (e.state != Images.EMPTY && e.shelf >= 0) {
                 mut u32 at = count;
@@ -748,7 +974,7 @@ struct Images {
     }
 
     static unsafe ImageEntry* by_ticket(ImageSystem* s, u64 ticket) {
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             if (s.entries[i].state == Images.LOADING && s.entries[i].ticket == ticket) {
                 return &s.entries[i];
             }
@@ -795,7 +1021,7 @@ struct Images {
             return false;
         }
         s.late = false;
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* e = &s.entries[i];
             if (e.waiter_count > 0 && (e.state == Images.READY || e.state == Images.FAILED)) {
                 Images.announce(e, e.state == Images.READY);
@@ -829,6 +1055,7 @@ struct Images {
             }
             e.stored_width = (u32)stored_width;
             e.stored_height = (u32)stored_height;
+            djinn_image_polled_part(&e.crop_left);
             mut bool loaded = false;
             if (status == 4) {
                 loaded = true;
@@ -870,7 +1097,7 @@ struct Images {
     // Forgets every picture (tests, and a host that lost its window).
     public static unsafe void clear() {
         ImageSystem* s = Images.system();
-        for (mut u32 i = 0; i < Images.CAPACITY; i = i + 1) {
+        for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             if (s.entries[i].state != Images.EMPTY) {
                 Images.drop_entry(s, &s.entries[i]);
             }

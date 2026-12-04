@@ -20,6 +20,7 @@ typedef CONDITION_VARIABLE loader_cond;
 #define COND_SIGNAL(c) WakeConditionVariable(c)
 #else
 #include <pthread.h>
+#include <unistd.h>
 typedef pthread_mutex_t loader_lock;
 typedef pthread_cond_t loader_cond;
 #define LOCK_INIT(l) pthread_mutex_init(l, NULL)
@@ -30,7 +31,8 @@ typedef pthread_cond_t loader_cond;
 #define COND_SIGNAL(c) pthread_cond_signal(c)
 #endif
 
-#define WORKERS 2
+#define FEWEST_WORKERS 2
+#define MOST_WORKERS 4 // each holds a decoded picture while it works
 #define MAX_FILE_BYTES ((size_t)256 * 1024 * 1024)
 
 typedef struct job {
@@ -43,6 +45,11 @@ typedef struct job {
     int bound_width;
     int bound_height;
     int placeholder;
+    int cover;
+    int slack;
+    int anchor_x;
+    int anchor_y;
+    float part[4];
     int cancelled;
     int probe;
     int done;
@@ -73,12 +80,18 @@ static void append(job** head, job** tail, job* item)
 }
 
 static djinn_image_opener opener = NULL;
+static float polled_part[4] = { 0.0f, 0.0f, 1.0f, 1.0f }; // of the thread that polls
 static int bound_width = 0;
 static int bound_height = 0;
 
 void djinn_image_set_opener(djinn_image_opener fn)
 {
     opener = fn;
+}
+
+void djinn_image_polled_part(float* part)
+{
+    memcpy(part, polled_part, sizeof(polled_part));
 }
 
 void djinn_image_set_bounds(int width, int height)
@@ -123,6 +136,9 @@ static void run(job* item)
     } else {
         if (item->placeholder)
             item->pixels = djinn_image_placeholder(data, size, item->max_width, item->max_height, &item->width, &item->height);
+        else if (item->cover)
+            item->pixels = djinn_image_decode_cover(data, size, item->max_width, item->max_height, item->slack, item->anchor_x,
+                item->anchor_y, item->bound_width, item->bound_height, &item->width, &item->height, item->part);
         else
             item->pixels = djinn_image_decode_within(data, size, item->max_width, item->max_height, item->bound_width,
                 item->bound_height, &item->width, &item->height);
@@ -155,13 +171,29 @@ static void* worker(void* unused)
     return 0;
 }
 
+// Half of the processors, so decoding leaves room for the thread that draws.
+static int worker_count(void)
+{
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    long processors = (long)info.dwNumberOfProcessors;
+#else
+    long processors = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    long count = processors / 2;
+    if (count < FEWEST_WORKERS) return FEWEST_WORKERS;
+    return count > MOST_WORKERS ? MOST_WORKERS : (int)count;
+}
+
 static void start(void)
 {
     if (started) return;
     LOCK_INIT(&lock);
     COND_INIT(&wake);
     started = 1;
-    for (int i = 0; i < WORKERS; i++) {
+    int workers = worker_count();
+    for (int i = 0; i < workers; i++) {
 #ifdef _WIN32
         HANDLE thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
         if (thread) CloseHandle(thread);
@@ -204,6 +236,24 @@ uint64_t djinn_image_request_file(const char* path, int max_width, int max_heigh
     item->path = copy;
     item->max_width = max_width;
     item->max_height = max_height;
+    return enqueue(item);
+}
+
+uint64_t djinn_image_request_cover(const char* path, int width, int height, int slack, int anchor_x, int anchor_y)
+{
+    if (path == NULL || width <= 0 || height <= 0) return 0;
+    job* item = (job*)calloc(1, sizeof(job));
+    size_t length = strlen(path) + 1;
+    char* copy = (char*)malloc(length);
+    if (!item || !copy) { free(item); free(copy); return 0; }
+    memcpy(copy, path, length);
+    item->path = copy;
+    item->max_width = width;
+    item->max_height = height;
+    item->cover = 1;
+    item->slack = slack;
+    item->anchor_x = anchor_x;
+    item->anchor_y = anchor_y;
     return enqueue(item);
 }
 
@@ -323,6 +373,12 @@ uint64_t djinn_image_poll(int* status, int* width, int* height, int* stored_widt
     *stored_width = item->stored_width;
     *stored_height = item->stored_height;
     *pixels = item->pixels;
+    if (item->cover && item->status == 1) {
+        memcpy(polled_part, item->part, sizeof(polled_part));
+    } else {
+        polled_part[0] = polled_part[1] = 0.0f;
+        polled_part[2] = polled_part[3] = 1.0f;
+    }
     free(item->path);
     free(item->bytes);
     free(item);
