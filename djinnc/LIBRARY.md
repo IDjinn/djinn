@@ -103,7 +103,7 @@ still guards the layout itself.
 | 0 | 8 | magic `DJINNLIB` |
 | 8 | 4 | format version (1). Readers must reject a greater value |
 | 12 | 4 | header size (128). Readers skip to this offset |
-| 16 | 4 | flags. bit 0: built with `--std`. bit 1: checksums use the text hash (see below); without it they are FNV-1a-64 |
+| 16 | 4 | flags. bit 0: built with `--std`. bit 1: checksums use the text hash (see below); without it they are FNV-1a-64. bit 3: built with `--sanitize=address` or `thread` (`--run` refuses it) |
 | 20 | 4 | section count |
 | 24 | 4 | section table offset (128) |
 | 28 | 4 | compiler version, `major<<16 \| minor<<8 \| patch` of the compiler that wrote the library (1814 = 0.7.22), for comparison |
@@ -123,7 +123,7 @@ Section table: one 32 byte entry per section: `u32 kind, u32 pad, u64 offset, u6
 | 5 | interface, compressed | `u32 raw size` + an LZ4 block that decodes to the interface section (written instead of kind 2 when smaller) |
 | 6 | bitcode, compressed | same for the bitcode section (instead of kind 4) |
 | 4 | bitcode | LLVM bitcode of the self-contained exported functions that are small or `[ForceInline]` (see below), always written in library mode. Readers that do not know the kind ignore it |
-| 7 | macro object | native object file the procedural macro JIT loads instead of kind 3; only in native libraries that declare procedural macros |
+| 7 | macro object | native object file the procedural macro JIT loads instead of kind 3; only in native libraries that declare procedural macros or are built with `--sanitize=address` or `thread`. It is hardened like JIT code and never instrumented |
 
 The format version stays 1. A library whose interface is the older minified text (no `DJI1` magic) is rejected with a message to build it again; a file with a greater version is rejected as unsupported. The interface is the token stream of the declarations, not text. It starts with the magic `DJI1` and holds, as varints:
 the atom table (every distinct identifier and literal once, most frequent first so common ones take one byte), the phrase

@@ -51,7 +51,14 @@ struct ObjectWriter {
 
     static unsafe void add_function_attribute(ptr module, ptr<i8> name) {
         u32 kind = LLVMGetEnumAttributeKindForName(name, (u64)strlen(name));
-        ptr attribute = LLVMCreateEnumAttribute(LLVMGetModuleContext(module), kind, 0);
+        ObjectWriter.add_to_definitions(module, LLVMCreateEnumAttribute(LLVMGetModuleContext(module), kind, 0));
+    }
+
+    static unsafe void add_string_attribute(ptr module, ptr<i8> name, ptr<i8> value) {
+        ObjectWriter.add_to_definitions(module, LLVMCreateStringAttribute(LLVMGetModuleContext(module), name, (u32)strlen(name), value, (u32)strlen(value)));
+    }
+
+    static unsafe void add_to_definitions(ptr module, ptr attribute) {
         for (mut ptr function = LLVMGetFirstFunction(module); function != null; function = LLVMGetNextFunction(function)) {
             if (LLVMIsDeclaration(function) == 0) {
                 LLVMAddAttributeAtIndex(function, AttributeIndex.FUNCTION, attribute);
@@ -65,17 +72,21 @@ struct ObjectWriter {
         if (harden_code < HardenLevel.STANDARD || Target.is_wasm()) {
             return;
         }
-        if (Target.is_x64() && !Linker.is_windows()) {
+        if (Target.is_x64() && !Target.is_windows()) {
             ObjectWriter.add_flag(module, "cf-protection-branch", 1);
         }
-        if (Target.is_arm64() && !Linker.is_windows()) {
+        if (Target.is_arm64() && !Target.is_windows()) {
             ObjectWriter.add_flag(module, "branch-target-enforcement", 1);
             ObjectWriter.add_flag(module, "sign-return-address", 1);
             ObjectWriter.add_flag(module, "sign-return-address-all", 0);
             ObjectWriter.add_flag(module, "sign-return-address-with-bkey", 0);
+            // the flags mark the object and cover the functions LLVM makes up; the others are protected by attribute
+            ObjectWriter.add_string_attribute(module, "branch-target-enforcement", "");
+            ObjectWriter.add_string_attribute(module, "sign-return-address", "non-leaf");
+            ObjectWriter.add_string_attribute(module, "sign-return-address-key", "a_key");
         }
         if (harden_code == HardenLevel.STRICT && !jit) {
-            if (Linker.is_windows() && !Target.is_android()) {
+            if (Target.is_windows()) {
                 ObjectWriter.add_flag(module, "cfguard", 2);
             }
             if (Target.is_android() && Target.is_arm64()) {
@@ -97,13 +108,7 @@ struct ObjectWriter {
         if (harden_code == HardenLevel.STRICT) {
             name = "sspreq";
         }
-        u32 kind = LLVMGetEnumAttributeKindForName(name, (u64)strlen(name));
-        ptr attribute = LLVMCreateEnumAttribute(LLVMGetModuleContext(module), kind, 0);
-        for (mut ptr function = LLVMGetFirstFunction(module); function != null; function = LLVMGetNextFunction(function)) {
-            if (LLVMIsDeclaration(function) == 0) {
-                LLVMAddAttributeAtIndex(function, AttributeIndex.FUNCTION, attribute);
-            }
-        }
+        ObjectWriter.add_function_attribute(module, name);
     }
 
     static ptr<i8> cpu_name() {
@@ -169,13 +174,7 @@ struct ObjectWriter {
         if (Strings.same(level, "Oz")) {
             name = "minsize";
         }
-        u32 kind = LLVMGetEnumAttributeKindForName(name, (u64)strlen(name));
-        ptr attribute = LLVMCreateEnumAttribute(LLVMGetModuleContext(module), kind, 0);
-        for (mut ptr function = LLVMGetFirstFunction(module); function != null; function = LLVMGetNextFunction(function)) {
-            if (LLVMIsDeclaration(function) == 0) {
-                LLVMAddAttributeAtIndex(function, AttributeIndex.FUNCTION, attribute);
-            }
-        }
+        ObjectWriter.add_function_attribute(module, name);
     }
 
     public static void request_inlined_text_folding() {
@@ -310,6 +309,16 @@ struct ObjectWriter {
     }
 
     public static unsafe bool emit(ptr module, ptr<i8> path, ptr<i8> level, i32 kind, bool drop_dependencies) {
+        return ObjectWriter.emit_for(module, path, level, kind, drop_dependencies, false);
+    }
+
+    // The object of the procedural macros is only ever loaded by the JIT: it is hardened like JIT code and carries no
+    // sanitizer instrumentation, whose runtime djinnc does not have.
+    public static unsafe bool emit_for_jit(ptr module, ptr<i8> path, ptr<i8> level) {
+        return ObjectWriter.emit_for(module, path, level, LlvmConst.CODEGEN_OBJECT_FILE, false, true);
+    }
+
+    static unsafe bool emit_for(ptr module, ptr<i8> path, ptr<i8> level, i32 kind, bool drop_dependencies, bool jit) {
         if (!Target.initialize_backend()) {
             return false;
         }
@@ -326,7 +335,7 @@ struct ObjectWriter {
         mut i32 relocation = LlvmConst.RELOC_DEFAULT;
         if (Target.is_wasm()) {
             relocation = LlvmConst.RELOC_STATIC;
-        } else if (!Linker.is_windows() || Target.is_android()) {
+        } else if (!Target.is_windows()) {
             relocation = LlvmConst.RELOC_PIC;
         }
         ptr machine = ObjectWriter.create_machine(target, triple, ObjectWriter.cpu_name(), ObjectWriter.feature_list(), codegen, relocation, LlvmConst.CODE_MODEL_DEFAULT);
@@ -335,9 +344,17 @@ struct ObjectWriter {
             return false;
         }
 
+        // without the flag the module counts as not position independent: LLVM then reads the stack guard of the loader
+        // directly, which on AArch64 does not link into a shared library
+        if (relocation == LlvmConst.RELOC_PIC) {
+            ObjectWriter.add_flag(module, "PIC Level", 2);
+        }
         ObjectWriter.size_attributes(module, level);
-        ObjectWriter.hardening_attributes(module, false);
-        ptr<i8> pipeline = ObjectWriter.with_sanitizers(module, ObjectWriter.pipeline(level, drop_dependencies, true));
+        ObjectWriter.hardening_attributes(module, jit);
+        mut ptr<i8> pipeline = ObjectWriter.pipeline(level, drop_dependencies, true);
+        if (!jit) {
+            pipeline = ObjectWriter.with_sanitizers(module, pipeline);
+        }
         if (!ObjectWriter.run_passes(module, machine, pipeline)) {
             LLVMDisposeTargetMachine(machine);
             return false;

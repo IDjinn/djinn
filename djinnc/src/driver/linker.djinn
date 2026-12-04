@@ -13,6 +13,11 @@ struct Sanitizer {
     const i32 ADDRESS = 1;
     const i32 UNDEFINED = 2;
     const i32 THREAD = 4;
+
+    // Whether the mask instruments the code djinnc generates (undefined only concerns the C runtime).
+    public static bool instruments(i32 mask) {
+        return (mask & (Sanitizer.ADDRESS | Sanitizer.THREAD)) != 0;
+    }
 }
 
 struct Linker {
@@ -151,8 +156,13 @@ struct Linker {
 
     static i32 link_ld_lld(Options* options, ptr<i8> object_path) {
         ptr<i8> lld = Process.env_or("DJINN_LD_LLD", "ld.lld");
-        ptr<i8> crt = Process.env_or("DJINN_CRT_DIR", "/usr/lib/x86_64-linux-gnu");
-        ptr<i8> loader = Process.env_or("DJINN_DYNAMIC_LINKER", "/lib64/ld-linux-x86-64.so.2");
+        bool arm64 = Target.is_arm64();
+        ptr<i8> crt = Process.env_or("DJINN_CRT_DIR", arm64 ? "/usr/lib/aarch64-linux-gnu" : "/usr/lib/x86_64-linux-gnu");
+        ptr<i8> loader = Process.env_or("DJINN_DYNAMIC_LINKER", arm64 ? "/lib/ld-linux-aarch64.so.1" : "/lib64/ld-linux-x86-64.so.2");
+        ByteBuffer* user_args = options.link_args;
+        bool shared = options.output_kind == OutputKind.SHARED_LIBRARY || strstr(user_args.cstr(), "-shared") != null;
+        // a position independent executable at 'basic' and above, which starts at Scrt1.o; a shared object has no start
+        bool pie = !shared && Linker.harden_level(options) >= HardenLevel.BASIC;
 
         ByteBuffer* command = ByteBuffer.create();
         command.append("\"");
@@ -161,15 +171,21 @@ struct Linker {
         if (options.gc_sections) {
             command.append(" --gc-sections");
         }
-        if (options.output_kind == OutputKind.SHARED_LIBRARY) {
-            command.append(" -shared \"");
-        } else {
-            command.append(" -dynamic-linker \"");
-            command.append(loader);
-            command.append("\" \"");
-            command.append(crt);
-            command.append("/crt1.o\" \"");
+        if (pie) {
+            command.append(" -pie");
         }
+        if (options.output_kind == OutputKind.SHARED_LIBRARY) {
+            command.append(" -shared");
+        }
+        command.append(" -dynamic-linker \"");
+        command.append(loader);
+        command.append("\"");
+        if (!shared) {
+            command.append(" \"");
+            command.append(crt);
+            command.append(pie ? "/Scrt1.o\"" : "/crt1.o\"");
+        }
+        command.append(" \"");
         command.append(crt);
         command.append("/crti.o\" \"");
         command.append(object_path);
@@ -177,7 +193,7 @@ struct Linker {
         command.append(options.runtime_lib);
         command.append("\" -L\"");
         command.append(crt);
-        command.append("\" -L/usr/lib -L/lib/x86_64-linux-gnu -lc -lm \"");
+        command.append("\" -L/usr/lib -lc -lm \"");
         command.append(crt);
         command.append("/crtn.o\"");
         if (Linker.harden_level(options) >= HardenLevel.BASIC) {
@@ -634,6 +650,11 @@ struct Linker {
         } else {
             Linker.append_runtime_sources(command, options.runtime_dir);
             command.append(" -O2");
+            // the default of the driver, -fPIE, makes relocations that a shared object cannot have
+            ByteBuffer* extra = options.link_args;
+            if (!Linker.is_windows() && (options.output_kind == OutputKind.SHARED_LIBRARY || strstr(extra.cstr(), "-shared") != null)) {
+                command.append(" -fPIC");
+            }
             if (Linker.harden_level(options) >= HardenLevel.STANDARD && !Linker.is_windows()) {
                 command.append(" -fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE");
                 if (options.sanitize == 0) {
