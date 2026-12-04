@@ -84,7 +84,7 @@ public i32 generic_struct(i32 value) {
 }
 
 public i32 std_instance(u16 value) {
-    mut array<u16> items = {};
+    mut array<u16> items = array<u16>();
     items.push(value);
     return (i32)items.get(0);
 }

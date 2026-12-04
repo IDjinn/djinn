@@ -19,6 +19,29 @@ impl TypeChecker {
         this.error_code(at, DiagnosticErrors.UNSAFE_REQUIRED, message.cstr());
     }
 
+    // Moving a pointer, safe or raw, can leave the object it points into: only 'unsafe' code vouches for the result.
+    void require_unsafe_arithmetic(Node* at, u32 pointer) {
+        if (Types.is_raw_pointer(pointer)) {
+            this.require_unsafe(at, "pointer arithmetic on a raw pointer");
+        } else {
+            this.require_unsafe(at, "pointer arithmetic (a 'T*' points at one value; use 'arr<T>', 'slice<T>' or 'str' to walk memory)");
+        }
+    }
+
+    // A 'T*' may be read in safe code, so one built from a pointer that promises less memory, or none, needs 'unsafe':
+    // from 'void*', or from another element type unless both are integers of the same width.
+    bool reinterprets_memory(u32 target, u32 source) {
+        if (!Types.is_pointer(target) || !Types.is_pointer(source) || Types.is_raw_pointer(target) || Types.is_void(Types.element(target))) {
+            return false;
+        }
+        u32 wanted = Types.element(target);
+        u32 held = Types.element(source);
+        if (wanted == held) {
+            return false;
+        }
+        return !(Types.is_integer(wanted) && Types.is_integer(held) && Types.bits(wanted) == Types.bits(held));
+    }
+
     // A [Target("avx2")] function runs instructions the CPU may not have: the caller promises them with the same
     // features, or takes the risk in 'unsafe' after checking the CPU (std::simd::Cpu).
     unsafe void require_target_features(Node* call, FunctionInfo* callee) {
@@ -41,15 +64,30 @@ impl TypeChecker {
         this.require_unsafe(call, message.cstr());
     }
 
+    // The pointer a 'T*?' holds, so that the rules for casting pointers reach it too; any other type is itself.
+    u32 held_pointer(u32 type) {
+        u32 payload = this.symbols.nullable_payload(type);
+        return payload != 0 && Types.is_pointer(payload) ? payload : type;
+    }
+
     void check_pointer_cast(Node* node, u32 target, u32 source) {
         if (Types.is_float(target) && (Types.is_pointer(source) || this.symbols.nullable_payload(source) != 0)) {
             this.error_pointer_to_float(node, target, source);
         }
-        if (Types.is_pointer(target) && Types.is_integer(source)) {
+        u32 made = this.held_pointer(target);
+        u32 given = this.held_pointer(source);
+        // '(str)bytes' converts as the implicit conversion does, measuring the text; any other pointer is only retyped.
+        if (Types.is_pointer(given) && (target == this.core_type("str") || target == this.core_type("string"))
+            && !this.mark_text_conversion(node.first(), given, target)) {
+            this.require_unsafe(node, "casting a pointer to text");
+        }
+        if (Types.is_pointer(made) && Types.is_integer(source)) {
             this.require_unsafe(node, "converting an integer to a pointer");
         }
-        if (Types.is_raw_pointer(source) && Types.is_pointer(target) && !Types.is_raw_pointer(target)) {
+        if (Types.is_raw_pointer(given) && Types.is_pointer(made) && !Types.is_raw_pointer(made)) {
             this.require_unsafe(node, "converting a raw pointer to a typed pointer");
+        } else if (this.reinterprets_memory(made, given)) {
+            this.require_unsafe(node, "casting to a pointer of another type, which safe code could read out of bounds,");
         }
         if (Types.is_pointer(target) && Types.is_pointer(source) && Types.element(target) != Types.element(source)
             && !Types.is_void(Types.element(target)) && (this.reaches_refinement(target) || this.reaches_refinement(source))) {
