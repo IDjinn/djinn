@@ -14,7 +14,7 @@ Tests (need the same compiler in `DJINNC`):
 DJINNC=<djinnc> python tests/smoke.py
 ```
 
-Full documentation: `docs/content/docs/advanced/language-server.mdx`. The VS Code client lives in `tools/vscode-djinn`.
+Full documentation: `docs/content/docs/tooling/language-server.mdx`. The VS Code client lives in `tools/vscode-djinn`.
 
 ## Diagnostics
 
