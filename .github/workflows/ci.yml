@@ -65,6 +65,17 @@ jobs:
       - name: Android targets (NDK on the runner)
         run: DJINN_HOST_RUNTIME_LIB="${{ steps.toolchain.outputs.runtime-lib }}" bash tests/djinnc/android.sh build/bootstrap/stage2/djinnc runtime
 
+      # There is no published arm64 djinnc: the arm64 job links this one and builds the compiler with it.
+      - name: Cross-compile djinnc for Linux arm64
+        run: |
+          build/bootstrap/stage2/djinnc djinnc --target aarch64-unknown-linux-gnu --no-link -o build/arm64/djinnc             --runtime-dir "$PWD/runtime" --runtime-lib "${{ steps.toolchain.outputs.runtime-lib }}"
+
+      - name: Upload the arm64 compiler IR
+        uses: actions/upload-artifact@v4
+        with:
+          name: djinnc-arm64-ir
+          path: build/arm64/djinnc.ll
+
       - name: Upload binaries
         if: always()
         uses: actions/upload-artifact@v4
@@ -129,6 +140,43 @@ jobs:
             chmod +x build/bootstrap/stage2/djinnc
             env DJINN_NDK="$ANDROID_NDK_HOME" DJINN_HOST_RUNTIME_LIB="$PWD/build/runtime/libdjinn_runtime.a" LD_LIBRARY_PATH=/usr/lib/llvm-21/lib bash tests/djinnc/android.sh build/bootstrap/stage2/djinnc runtime
 
+  linux-arm64:
+    name: djinnc on Linux arm64 (bootstrap, hardening, sanitizers)
+    needs: djinnc
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      DJINN_USE_LLD: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: toolchain
+        uses: ./.github/actions/setup-toolchain
+        with:
+          download-seed: "false"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: djinnc-arm64-ir
+          path: build/arm64
+
+      - name: Build djinnc (link the cross-compiled IR, then compile itself)
+        run: |
+          clang -O1 build/arm64/djinnc.ll "${{ steps.toolchain.outputs.runtime-lib }}"             -L/usr/lib/llvm-21/lib -lLLVM-21 -lm -fuse-ld=lld -o build/arm64/djinnc_cross
+          build/arm64/djinnc_cross djinnc -o build/arm64/stage1 --runtime-dir "$PWD/runtime"             --runtime-lib "${{ steps.toolchain.outputs.runtime-lib }}" --lld
+
+      - name: Fixpoint
+        run: bash tests/djinnc/fixpoint.sh build/arm64/stage1 runtime "${{ steps.toolchain.outputs.runtime-lib }}"
+
+      - name: Hardening, sanitizers and JIT
+        run: |
+          lib="${{ steps.toolchain.outputs.runtime-lib }}"
+          mkdir -p build/unit/libs
+          bash tools/build_std.sh build/arm64/stage1 "$PWD/build/unit/libs/std.djlib" --runtime-dir runtime --runtime-lib "$lib" --lld
+          bash tests/djinnc/hardening.sh build/arm64/stage1 "$lib"
+          bash tests/djinnc/jit_harden.sh build/arm64/stage1 "$lib"
+          bash tests/djinnc/proj_options.sh build/arm64/stage1 "$lib"
+
   djinnc-windows:
     name: djinnc bootstrap and conformance (Windows)
     runs-on: windows-2025
@@ -155,6 +203,11 @@ jobs:
 
       - name: Conformance
         run: bash tests/conformance/ctest.sh "${{ steps.toolchain.outputs.seed }}"
+
+      # Control Flow Guard only exists here: strict libraries in the JIT.
+      - name: Hardening in the JIT
+        run: |
+          bash tests/djinnc/jit_harden.sh "$PWD/build/bootstrap/stage2/djinnc.exe" "${{ steps.toolchain.outputs.runtime-lib }}"
 
       - name: Upload logs
         if: always()

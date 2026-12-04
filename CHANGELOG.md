@@ -10,6 +10,12 @@
 - `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
 
 ### Fixed
+- On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
+- `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
+- Linux arm64 and Android arm64: `--harden=standard` and `strict` marked the object as using BTI and PAC but emitted neither in the program's functions (#195).
+- Cross-compiling from Windows to Linux or Android left out the position independent code and the branch markers of the target (#195).
+- Linux: `--lld` now links a position independent executable at `--harden=basic` and above, links `-shared` objects, and has arm64 defaults; `-shared` with the runtime compiled from source links (#195).
+- Runtime: ThreadSanitizer reported a data race in the runtime itself when a program ended (#195).
 - Libraries honor `[ForceInline]` across the boundary: the bitcode section keeps such a function whatever its size, so an optimized consumer inlines it. Building a library warns when the body cannot cross (a coroutine, or a reference to a symbol internal to the library). Libraries must be built again to benefit.
 - On Windows, `--run` printed some floats halfway between two shortest forms differently from the built program (`(f32)1765629.25` as `1765629.3` instead of `1765629.2`).
 - A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
