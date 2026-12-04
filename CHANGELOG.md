@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
+
 ### Fixed
 - Libraries honor `[ForceInline]` across the boundary: the bitcode section keeps such a function whatever its size, so an optimized consumer inlines it. Building a library warns when the body cannot cross (a coroutine, or a reference to a symbol internal to the library). Libraries must be built again to benefit.
 - Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
