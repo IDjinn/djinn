@@ -41,6 +41,251 @@ i32 main() {
         Verify.source(source).runs(Expected.exit(0));
     }
 
+    // The oracle is the definition of the text: the first printf precision whose output reads back.
+    // Linked only: in the JIT on Windows printf resolves to one that rounds ties away from zero.
+    [Test]
+    void shortest_text_matches_the_precision_search() {
+        str source = """
+extern "C" {
+    i32 memcmp(void* left, void* right, u64 count);
+    i32 puts(i8* text);
+}
+
+unsafe bool reads_back(i8* raw, f64 magnitude, i32 precision, i32 single) {
+    snprintf(raw, 32, "%.*e", precision, magnitude);
+    if (single != 0) {
+        return (f64)strtof(raw, (void*)0) == magnitude;
+    }
+    return strtod(raw, (void*)0) == magnitude;
+}
+
+unsafe i32 reference(i8* out, f64 value, i32 single) {
+    if (value != value) {
+        memcpy(out, "NaN", 3);
+        return 3;
+    }
+    mut i32 n = 0;
+    mut f64 magnitude = value;
+    if (value < 0.0 || (value == 0.0 && 1.0 / value < 0.0)) {
+        out[n] = 45;
+        n = n + 1;
+        magnitude = 0.0 - value;
+    }
+    if (magnitude > 1.7976931348623157e308) {
+        memcpy(out + n, "Infinity", 8);
+        return n + 8;
+    }
+    if (magnitude == 0.0) {
+        out[n] = 48;
+        return n + 1;
+    }
+    i8* raw = out + 64;
+    i8* digits = out + 96;
+    mut i32 limit = 17;
+    if (single != 0) {
+        limit = 9;
+    }
+    mut i32 precision = 0;
+    while (precision < limit - 1 && !reads_back(raw, magnitude, precision, single)) {
+        precision = precision + 1;
+    }
+    snprintf(raw, 32, "%.*e", precision, magnitude);
+    mut i32 digit_count = 0;
+    mut i32 at = 0;
+    while (raw[at] != 101) {
+        if (raw[at] != 46) {
+            digits[digit_count] = raw[at];
+            digit_count = digit_count + 1;
+        }
+        at = at + 1;
+    }
+    at = at + 1;
+    bool negative_exponent = raw[at] == 45;
+    at = at + 1;
+    mut i32 exponent = 0;
+    while (raw[at] != 0) {
+        exponent = exponent * 10 + (raw[at] - 48);
+        at = at + 1;
+    }
+    if (negative_exponent) {
+        exponent = 0 - exponent;
+    }
+    while (digit_count > 1 && digits[digit_count - 1] == 48) {
+        digit_count = digit_count - 1;
+    }
+    if (exponent > -5 && exponent < 15) {
+        if (exponent >= 0) {
+            i32 whole = exponent + 1;
+            for (mut i32 i = 0; i < whole; i = i + 1) {
+                if (i < digit_count) {
+                    out[n] = digits[i];
+                } else {
+                    out[n] = 48;
+                }
+                n = n + 1;
+            }
+            if (digit_count > whole) {
+                out[n] = 46;
+                n = n + 1;
+                for (mut i32 i = whole; i < digit_count; i = i + 1) {
+                    out[n] = digits[i];
+                    n = n + 1;
+                }
+            }
+        } else {
+            out[n] = 48;
+            out[n + 1] = 46;
+            n = n + 2;
+            for (mut i32 i = 0; i < 0 - exponent - 1; i = i + 1) {
+                out[n] = 48;
+                n = n + 1;
+            }
+            for (mut i32 i = 0; i < digit_count; i = i + 1) {
+                out[n] = digits[i];
+                n = n + 1;
+            }
+        }
+    } else {
+        out[n] = digits[0];
+        n = n + 1;
+        if (digit_count > 1) {
+            out[n] = 46;
+            n = n + 1;
+            for (mut i32 i = 1; i < digit_count; i = i + 1) {
+                out[n] = digits[i];
+                n = n + 1;
+            }
+        }
+        out[n] = 69;
+        n = n + 1;
+        mut i32 shown = exponent;
+        if (exponent < 0) {
+            out[n] = 45;
+            shown = 0 - exponent;
+        } else {
+            out[n] = 43;
+        }
+        n = n + 1;
+        if (shown >= 100) {
+            out[n] = (i8)(48 + shown / 100);
+            n = n + 1;
+        }
+        out[n] = (i8)(48 + (shown / 10) % 10);
+        out[n + 1] = (i8)(48 + shown % 10);
+        n = n + 2;
+    }
+    return n;
+}
+
+struct Differences {
+    mut i64 count;
+    mut i64 checked;
+}
+
+unsafe void compare(Differences* found, f64 value, i32 single) {
+    i8* expected = (i8*)__djinn_alloc(192);
+    i8* actual = (i8*)__djinn_alloc(64);
+    i32 wanted = reference(expected, value, single);
+    i32 got = __djinn_format_f64(actual, value, single);
+    found.checked = found.checked + 1;
+    if (got != wanted || memcmp(actual, expected, (u64)wanted) != 0) {
+        found.count = found.count + 1;
+        if (found.count <= 10) {
+            expected[wanted] = 0;
+            actual[got] = 0;
+            i8* line = (i8*)__djinn_alloc(256);
+            u64 bits = 0;
+            memcpy(&bits, &value, 8);
+            snprintf(line, 256, "single=%d bits=%016llx expected %s got %s", single, bits, expected, actual);
+            puts(line);
+            __djinn_free(line);
+        }
+    }
+    __djinn_free(expected);
+    __djinn_free(actual);
+}
+
+unsafe void double_bits(Differences* found, u64 bits) {
+    mut f64 value = 0.0;
+    memcpy(&value, &bits, 8);
+    compare(found, value, 0);
+}
+
+unsafe void single_bits(Differences* found, u32 bits) {
+    mut f32 value = (f32)0.0;
+    memcpy(&value, &bits, 4);
+    compare(found, (f64)value, 1);
+}
+
+u64 next(u64 state) {
+    mut u64 x = state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+unsafe i32 main() {
+    Differences found = { .count = 0, .checked = 0 };
+    mut u64 state = 0x9E3779B97F4A7C15;
+    i32 rounds = 200000;
+    for (mut i32 i = 0; i < rounds; i = i + 1) {
+        state = next(state);
+        double_bits(&found, state);
+        single_bits(&found, (u32)(state >> 32));
+    }
+    for (mut i32 i = 0; i < 2046 + 52; i = i + 1) {
+        mut u64 power = (u64)1 << (u64)(i % 52);
+        if (i >= 52) {
+            power = (u64)(i - 51) << 52;
+        }
+        double_bits(&found, power - 1);
+        double_bits(&found, power);
+        double_bits(&found, power + 1);
+        double_bits(&found, power | 0x8000000000000000);
+    }
+    for (mut i32 i = 0; i < 254 + 23; i = i + 1) {
+        mut u32 power = (u32)1 << (u32)(i % 23);
+        if (i >= 23) {
+            power = (u32)(i - 22) << 23;
+        }
+        single_bits(&found, power - 1);
+        single_bits(&found, power);
+        single_bits(&found, power + 1);
+        single_bits(&found, power | 0x80000000);
+    }
+    for (mut i32 i = 0; i < 20000; i = i + 1) {
+        state = next(state);
+        double_bits(&found, (u64)i);
+        double_bits(&found, 0x000FFFFFFFFFFFFF - (u64)i);
+        double_bits(&found, state & 0x000FFFFFFFFFFFFF);
+        double_bits(&found, state & 0x800000000000FFFF);
+        single_bits(&found, (u32)i);
+        single_bits(&found, 0x007FFFFF - (u32)i);
+        single_bits(&found, (u32)(state & 0x807FFFFF));
+    }
+    mut f64 scale = 1.0;
+    for (mut i32 i = 0; i < 24; i = i + 1) {
+        for (mut i32 n = 1; n < 1000; n = n + 1) {
+            compare(&found, (f64)n * scale, 0);
+            compare(&found, (f64)n / scale, 0);
+            compare(&found, (f64)(f32)((f64)n * scale), 1);
+            compare(&found, (f64)(f32)((f64)n / scale), 1);
+        }
+        scale = scale * 10.0;
+    }
+    i8* line = (i8*)__djinn_alloc(128);
+    snprintf(line, 128, "checked %lld values, %lld differences", found.checked, found.count);
+    puts(line);
+    if (found.count != 0) {
+        return 1;
+    }
+    return 0;
+}
+""";
+        Verify.source(source).runs_linked(Expected.exit(0));
+    }
+
     [Test]
     void interpolation_prints_shortest_round_trip() {
         str source = """
@@ -65,6 +310,7 @@ i32 main() {
     f64 tiny = 5.0e-324;
     f32 single_pi = 3.14159;
     f64 pi = 3.14159;
+    f32 halfway = (f32)1765629.25;
     if (differs($"{sum(0.1, 0.2)}", "0.30000000000000004", 19) != 0) { return 1; }
     if (differs($"{1234567.0}", "1234567", 7) != 0) { return 2; }
     if (differs($"{1.0e16}", "1E+16", 5) != 0) { return 3; }
@@ -87,6 +333,7 @@ i32 main() {
     if (differs($"{pi:10}", "   3.14159", 10) != 0) { return 20; }
     if (differs($"{single_pi:010}", "0003.14159", 10) != 0) { return 21; }
     if (differs($"{pi:-12.3}", "3.142       ", 12) != 0) { return 22; }
+    if (differs($"{halfway}", "1765629.2", 9) != 0) { return 23; }
     return 0;
 }
 """;

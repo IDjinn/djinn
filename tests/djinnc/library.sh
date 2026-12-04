@@ -308,6 +308,49 @@ plain=$("$compiler" --inspect-lib "$out/fast_o0.djlib" --sections-only | grep -o
 debug=$("$compiler" --inspect-lib "$out/fast_g.djlib" --sections-only | grep -o 'bitcode: *[0-9]*' | grep -o '[0-9]*$')
 [ $((debug * 10)) -le $((plain * 12)) ] && [ $((plain * 10)) -le $((debug * 12)) ] || fail "the bitcode must not depend on -g (plain $plain bytes, -g $debug bytes)"
 
+# [ForceInline] keeps a body in the bitcode past the size limit
+{
+    printf 'namespace forcedlib;\n\nunsafe static mut i32 hits = 0;\n'
+    for name in forced_steps plain_steps counted_steps; do
+        attribute="[ForceInline] "
+        [ "$name" = plain_steps ] && attribute=""
+        printf '\n%spublic i32 %s(i32 x) {\n    mut i32 a = x;\n' "$attribute" "$name"
+        for _ in $(seq 1 30); do printf '    a = a + 1;\n'; done
+        [ "$name" = counted_steps ] && printf '    hits = hits + 1;\n'
+        printf '    return a;\n}\n'
+    done
+    printf '\n[ForceInline] public async task<i32> forced_wait(i32 x) {\n    return x;\n}\n'
+} > "$out/forcedlib.djinn"
+cat > "$out/forcedapp.djinn" <<'SOURCE'
+namespace app;
+import forcedlib;
+
+extern "C" {
+    i32 rand();
+}
+
+i32 main() {
+    i32 seed = rand() & 1023;
+    return forced_steps(seed) + plain_steps(seed) + counted_steps(seed) - 3 * seed - 90;
+}
+SOURCE
+for level in -O0 -O3 "-O0 -g"; do
+    # shellcheck disable=SC2086
+    "$compiler" "$out/forcedlib.djinn" --library --no-async-elision -o "$out/forced.djlib" $level "${flags[@]}" > "$out/forced.log" 2>&1 || { cat "$out/forced.log"; fail "forced library must build ($level)"; }
+    grep -q "cannot inline \[ForceInline\] '.*forced_wait" "$out/forced.log" || { cat "$out/forced.log"; fail "a [ForceInline] body that cannot cross must be reported ($level)"; }
+    if grep -q "cannot inline \[ForceInline\] '.*_steps" "$out/forced.log"; then fail "a portable [ForceInline] body must not be reported ($level)"; fi
+    for consumer in -O1 -O3; do
+        "$compiler" "$out/forcedapp.djinn" --lib "$out/forced.djlib" --emit-ir -o "$out/ir_forced" "$consumer" "${flags[@]}" > "$out/forced_ir.log" 2>&1 || { cat "$out/forced_ir.log"; fail "consumer of the forced library must compile"; }
+        if grep -q "call .*forced_steps" "$out/ir_forced.ll"; then fail "[ForceInline] above the limit must be inlined ($level, consumer $consumer)"; fi
+        grep -q "call .*plain_steps" "$out/ir_forced.ll" || fail "a large function without [ForceInline] must stay a call ($level, consumer $consumer)"
+        if grep -q "call .*counted_steps" "$out/ir_forced.ll"; then fail "a body using a global of the library must be inlined ($level, consumer $consumer)"; fi
+    done
+    "$compiler" "$out/forcedapp.djinn" --lib "$out/forced.djlib" -o "$out/forcedapp$exe" -O3 "${flags[@]}" > "$out/forced_app.log" 2>&1 || { cat "$out/forced_app.log"; fail "the forced app must link"; }
+    status=0
+    "$out/forcedapp$exe" || status=$?
+    [ "$status" = 0 ] || fail "the forced app must exit with 0, got $status"
+done
+
 # incremental rebuild: the same sources keep the existing file (same bytes and timestamp), a change rewrites it
 "$compiler" "$out/fastlib.djinn" --library -o "$out/again.djlib" -O3 "${flags[@]}" > "$out/again.log" 2>&1 || { cat "$out/again.log"; fail "library again must build"; }
 cp -p "$out/again.djlib" "$out/again.keep"
@@ -319,6 +362,122 @@ sed 's/ 3 + 1/ 5 + 1/' "$out/fastlib.djinn" > "$out/fastlib2.djinn"
 cmp -s "$out/fastlib.djinn" "$out/fastlib2.djinn" && fail "the incremental test needs a different source"
 "$compiler" "$out/fastlib2.djinn" --library -o "$out/again.djlib" -O3 "${flags[@]}" > "$out/again3.log" 2>&1 || { cat "$out/again3.log"; fail "library again must rebuild after a change"; }
 cmp -s "$out/again.djlib" "$out/again.keep" && fail "a changed library must be rewritten"
+
+# --- libraries built on other libraries: recorded, loaded transitively, and checked
+deps="$out/deps"
+mkdir -p "$deps/libs" "$deps/elsewhere"
+cat > "$deps/base.djinn" <<'SOURCE'
+namespace base;
+
+macro twice {
+    (expression v) => { (v) * 2 }
+}
+
+public i32 seven() {
+    return 7;
+}
+SOURCE
+cat > "$deps/mid.djinn" <<'SOURCE'
+namespace mid;
+import base;
+
+public T plus_base<T>(T value) {
+    return value + (T)twice!(seven());
+}
+
+public i32 eight() {
+    return seven() + 1;
+}
+SOURCE
+cat > "$deps/top.djinn" <<'SOURCE'
+namespace top;
+import mid;
+
+public i32 total(i32 x) {
+    return plus_base<i32>(x) + eight();
+}
+SOURCE
+cat > "$deps/app.djinn" <<'SOURCE'
+import top;
+
+i32 main() {
+    return total(20);
+}
+SOURCE
+build_dep() { # <name> <source> <out directory> <flags...>
+    name="$1"; source="$2"; into="$3"; shift 3
+    "$compiler" "$source" --library -o "$into/$name.djlib" "$@" "${flags[@]}" > "$deps/$name.log" 2>&1 || { cat "$deps/$name.log"; fail "library $name must build"; }
+}
+dep_app() { # <expected status> <consumer flags...>
+    expected="$1"; shift
+    "$compiler" "$deps/app.djinn" -o "$deps/app$exe" "$@" "${flags[@]}" > "$deps/app.log" 2>&1 || { cat "$deps/app.log"; fail "the app over dependent libraries must build ($*)"; }
+    status=0
+    "$deps/app$exe" || status=$?
+    [ "$status" = "$expected" ] || fail "the app over dependent libraries must exit with $expected, got $status ($*)"
+}
+dep_error() { # <message> <consumer flags...>
+    message="$1"; shift
+    if "$compiler" "$deps/app.djinn" -o "$deps/bad$exe" "$@" "${flags[@]}" > "$deps/bad.log" 2>&1; then fail "the app must be refused: $message"; fi
+    grep -q -- "$message" "$deps/bad.log" || { cat "$deps/bad.log"; fail "the diagnostic must say: $message"; }
+}
+build_dep base "$deps/base.djinn" "$deps/libs"
+build_dep mid "$deps/mid.djinn" "$deps/libs" --lib "$deps/libs/base.djlib"
+build_dep top "$deps/top.djinn" "$deps/libs" --lib "$deps/libs/mid.djlib"
+"$compiler" --inspect-lib "$deps/libs/mid.djlib" --sections-only | grep -q "depends: *base (interface hash [0-9]*)" || fail "--inspect-lib must list the dependencies"
+"$compiler" --inspect-lib "$deps/libs/base.djlib" --sections-only | grep -q "depends:" && fail "a library built on nothing must not list a dependency"
+"$compiler" --inspect-lib "$deps/libs/top.djlib" --sections-only | grep -q "depends: *base" && fail "only the libraries asked for are recorded"
+# the consumer names the top library alone, or all of them in any order, or one twice
+dep_app 42 --lib "$deps/libs/top.djlib"
+dep_app 42 --lib "$deps/libs/top.djlib" --lib "$deps/libs/base.djlib" --lib "$deps/libs/mid.djlib"
+dep_app 42 --lib "$deps/libs/top.djlib" --lib "$deps/libs/top.djlib"
+dep_app 42 --lib "$deps/libs/top.djlib" -O3
+"$compiler" "$deps/app.djinn" --lib "$deps/libs/top.djlib" --run "${flags[@]}" > "$deps/run.log" 2>&1 && fail "--run must return the status of the program"
+status=0
+"$compiler" "$deps/app.djinn" --lib "$deps/libs/top.djlib" --run "${flags[@]}" > "$deps/run.log" 2>&1 || status=$?
+[ "$status" = 42 ] || { cat "$deps/run.log"; fail "--run over dependent libraries must exit with 42, got $status"; }
+# a dependency that is not beside the library is looked up in the library directory
+cp "$deps/libs/top.djlib" "$deps/elsewhere/"
+dep_app 42 --lib "$deps/elsewhere/top.djlib" --lib-dir "$deps/libs"
+dep_error "needs the library 'mid', which was not found" --lib "$deps/elsewhere/top.djlib" --lib-dir "$deps/nowhere"
+mv "$deps/libs/base.djlib" "$deps/base.keep"
+dep_error "needs the library 'base', which was not found" --lib "$deps/libs/top.djlib" --lib-dir "$deps/nowhere"
+grep -q "mid.djlib' is needed by '.*top.djlib'" "$deps/bad.log" || { cat "$deps/bad.log"; fail "the diagnostic must say who needs the library"; }
+# a dependency written by another compiler version is refused, naming the library that needs it
+cp "$deps/base.keep" "$deps/libs/base.djlib"
+python_patch "$deps/base.keep" "$deps/libs/base.djlib" 28 "000200"
+python_patch "$deps/base.keep" "$deps/libs/base.djlib" 104 "0000000000000000"
+dep_error "written by djinnc 0.2.0" --lib "$deps/libs/top.djlib" --lib-dir "$deps/nowhere"
+grep -q "base.djlib' is needed by '.*mid.djlib'" "$deps/bad.log" || { cat "$deps/bad.log"; fail "the version diagnostic must say who needs the library"; }
+# a changed body keeps the interface; a changed declaration does not
+sed 's/return 7;/return 8;/' "$deps/base.djinn" > "$deps/base_body.djinn"
+mkdir -p "$deps/variant"
+cp "$deps/base_body.djinn" "$deps/variant/base.djinn"
+build_dep base "$deps/variant/base.djinn" "$deps/libs"
+dep_app 45 --lib "$deps/libs/top.djlib"
+printf '\npublic i32 extra() {\n    return 1;\n}\n' >> "$deps/variant/base.djinn"
+build_dep base "$deps/variant/base.djinn" "$deps/libs"
+dep_error "built against another interface of the library 'base'" --lib "$deps/libs/top.djlib"
+dep_error "built against another interface of the library 'base'" --lib "$deps/libs/base.djlib" --lib "$deps/libs/top.djlib"
+build_dep mid "$deps/mid.djinn" "$deps/libs" --lib "$deps/libs/base.djlib"
+build_dep top "$deps/top.djinn" "$deps/libs" --lib "$deps/libs/mid.djlib"
+dep_app 45 --lib "$deps/libs/top.djlib"
+# a library cannot be built on itself, directly or through others
+if "$compiler" "$deps/base.djinn" --library -o "$deps/libs/base.djlib" --lib "$deps/libs/top.djlib" "${flags[@]}" > "$deps/cycle.log" 2>&1; then fail "a dependency cycle must be refused"; fi
+grep -q "library dependency cycle: base -> top -> mid -> base" "$deps/cycle.log" || { cat "$deps/cycle.log"; fail "the cycle must be spelled out"; }
+if [ -f "$root/build/unit/libs/std.djlib" ]; then
+    "$compiler" --inspect-lib "$out/demo.djlib" --sections-only | grep -q "depends:" && fail "the std is recorded by its flag, not as a dependency"
+fi
+
+# while cross-compiling, a library built for the target may depend on one that only has a host build (its macros)
+if [ -n "$exe" ]; then cross_triple=x86_64-unknown-linux-gnu; else cross_triple=x86_64-pc-windows-msvc; fi
+cross="$deps/cross"
+mkdir -p "$cross/$cross_triple"
+printf 'namespace shapes;\n\nmacro twice {\n    (expression v) => { (v) * 2 }\n}\n' > "$cross/shapes.djinn"
+printf 'namespace drawing;\nimport shapes;\n\npublic i32 doubled(i32 x) {\n    return twice!(x);\n}\n' > "$cross/drawing.djinn"
+printf 'import drawing;\n\ni32 main() {\n    return doubled(3);\n}\n' > "$cross/app.djinn"
+build_dep shapes "$cross/shapes.djinn" "$cross"
+build_dep drawing "$cross/drawing.djinn" "$cross/$cross_triple" --lib "$cross/shapes.djlib" --target "$cross_triple"
+"$compiler" "$cross/app.djinn" --lib "$cross/drawing.djlib" --lib-dir "$deps/nowhere" --target "$cross_triple" --emit-ir -o "$cross/ir" "${flags[@]}" > "$cross/app.log" 2>&1 || { cat "$cross/app.log"; fail "a cross build must find the host build of a macro dependency"; }
 
 # --- supported platforms: `targets:` in djinn.proj, stored in the library and checked by consumers
 if [ -n "$exe" ]; then host=windows; other=linux; other_triple=x86_64-unknown-linux-gnu; else host=linux; other=windows; other_triple=x86_64-pc-windows-msvc; fi

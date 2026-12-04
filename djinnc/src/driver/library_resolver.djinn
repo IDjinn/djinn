@@ -1,0 +1,198 @@
+namespace djinnc;
+
+// Loads the libraries of a program and the ones they were built on, each once and after its own dependencies.
+struct LibraryResolver {
+    Options* options;
+    PointerList* diagnostics_list;
+    PointerList* known;
+    // the libraries being loaded, outermost first: a dependency on one of them is a cycle
+    PointerList* chain;
+
+    public static unsafe bool load_all(Options* options, PointerList* diagnostics_list) {
+        LibraryResolver* resolver = (LibraryResolver*)Memory.zalloc(sizeof(LibraryResolver));
+        resolver.options = options;
+        resolver.diagnostics_list = diagnostics_list;
+        resolver.known = PointerList.create();
+        resolver.chain = PointerList.create();
+        PointerList* libraries = options.libraries;
+        PointerList* requested = PointerList.create();
+        for (mut i32 i = 0; i < libraries.length; i = i + 1) {
+            LibraryCandidate* candidate = LibraryCandidate.peek(Library.for_target(options, (ptr<i8>)libraries.get(i)));
+            requested.push((ptr)candidate);
+            PointerList* known = resolver.known;
+            known.push((ptr)candidate);
+        }
+        if (options.library) {
+            PointerList* chain = resolver.chain;
+            chain.push((ptr)Library.base_name(options.output));
+        }
+        for (mut i32 i = 0; i < requested.length; i = i + 1) {
+            LibraryCandidate* candidate = (LibraryCandidate*)requested.get(i);
+            if (!resolver.visit(candidate)) {
+                return false;
+            }
+            // the std is recorded by a header flag
+            if (candidate.name != null && !Strings.same(candidate.name, "std")) {
+                LibraryResolver.remember(options, candidate);
+            }
+        }
+        return true;
+    }
+
+    static unsafe void remember(Options* options, LibraryCandidate* candidate) {
+        PointerList* built_on = options.built_on;
+        for (mut i32 i = 0; i < built_on.length; i = i + 1) {
+            LibraryDependency* dependency = (LibraryDependency*)built_on.get(i);
+            if (Strings.same(dependency.name, candidate.name)) {
+                return;
+            }
+        }
+        built_on.push((ptr)LibraryDependency.create(candidate.name, candidate.interface_hash));
+    }
+
+    unsafe bool visit(LibraryCandidate* candidate) {
+        if (candidate.loaded || this.loaded_twin(candidate)) {
+            return true;
+        }
+        PointerList* chain = this.chain;
+        PointerList* dependencies = candidate.dependencies;
+        if (candidate.name != null) {
+            chain.push((ptr)candidate.name);
+        }
+        for (mut i32 i = 0; i < dependencies.length; i = i + 1) {
+            LibraryDependency* dependency = (LibraryDependency*)dependencies.get(i);
+            // on the web a library with bindings is compiled from them, as its 'libs:' entry asks
+            if (Target.is_js() && WebLibraries.has_bindings(this.options, dependency.name)) {
+                continue;
+            }
+            if (chain.contains_string(dependency.name)) {
+                this.report_cycle(candidate, dependency);
+                return false;
+            }
+            LibraryCandidate* found = this.find(candidate, dependency);
+            if (found == null) {
+                return false;
+            }
+            if (!this.visit(found)) {
+                logger_error(Log.get(), "'%s' is needed by '%s'", found.path, candidate.path);
+                return false;
+            }
+        }
+        if (candidate.name != null) {
+            chain.truncate(chain.length - 1);
+        }
+        if (Library.load(this.options, candidate.path, this.diagnostics_list) < 0) {
+            return false;
+        }
+        candidate.loaded = true;
+        return true;
+    }
+
+    // The same library named twice, or reached through two paths.
+    unsafe bool loaded_twin(LibraryCandidate* candidate) {
+        PointerList* known = this.known;
+        for (mut i32 i = 0; i < known.length; i = i + 1) {
+            LibraryCandidate* other = (LibraryCandidate*)known.get(i);
+            if (other.loaded && candidate.name != null && Strings.same(other.name, candidate.name) && other.interface_hash == candidate.interface_hash) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void report_cycle(LibraryCandidate* candidate, LibraryDependency* dependency) {
+        PointerList* chain = this.chain;
+        ByteBuffer* path = ByteBuffer.create();
+        mut bool inside = false;
+        for (mut i32 i = 0; i < chain.length; i = i + 1) {
+            ptr<i8> name = (ptr<i8>)chain.get(i);
+            inside = inside || Strings.same(name, dependency.name);
+            if (inside) {
+                path.append(name);
+                path.append(" -> ");
+            }
+        }
+        path.append(dependency.name);
+        logger_error(Log.get(), "library dependency cycle: %s ('%s' needs '%s')", path.cstr(), candidate.path, dependency.name);
+    }
+
+    // The library 'parent' was built on: one that was asked for or already found, else the file next to the parent,
+    // in the library directory or in the installed toolchain. Null after saying why.
+    unsafe LibraryCandidate* find(LibraryCandidate* parent, LibraryDependency* dependency) {
+        PointerList* known = this.known;
+        mut ptr<i8> other = (ptr<i8>)0;
+        for (mut i32 i = 0; i < known.length; i = i + 1) {
+            LibraryCandidate* candidate = (LibraryCandidate*)known.get(i);
+            if (candidate.name == null || !Strings.same(candidate.name, dependency.name)) {
+                continue;
+            }
+            if (this.satisfies(candidate, dependency)) {
+                return candidate;
+            }
+            other = candidate.path;
+        }
+        if (other == null) {
+            ByteBuffer* sibling = ByteBuffer.create();
+            sibling.append(Linker.directory_of(parent.path));
+            sibling.append(dependency.name);
+            sibling.append(".djlib");
+            ptr<i8> located = Project.locate_library(this.options, dependency.name);
+            PointerList* places = PointerList.create();
+            places.push((ptr)Library.for_target(this.options, sibling.cstr()));
+            places.push((ptr)sibling.cstr());
+            places.push((ptr)Library.for_target(this.options, located));
+            places.push((ptr)located);
+            if (Target.is_cross(this.options.target)) {
+                // the host build of a macro library, beside the <triple>/ directory of a library built for the target
+                places.push((ptr)this.above(parent.path, dependency.name));
+            }
+            mut LibraryCandidate* unreadable = (LibraryCandidate*)0;
+            for (mut i32 i = 0; i < places.length; i = i + 1) {
+                ptr<i8> place = (ptr<i8>)places.get(i);
+                if (!Library.file_exists(place)) {
+                    continue;
+                }
+                LibraryCandidate* candidate = LibraryCandidate.peek(place);
+                if (candidate.name == null) {
+                    unreadable = candidate;
+                } else if (this.satisfies(candidate, dependency)) {
+                    known.push((ptr)candidate);
+                    return candidate;
+                } else {
+                    other = place;
+                }
+            }
+            if (other == null && unreadable != null) {
+                return unreadable;
+            }
+        }
+        if (other == null) {
+            logger_error(Log.get(), "'%s' needs the library '%s', which was not found next to it or in the library directory; pass it with --lib or see --lib-dir", parent.path, dependency.name);
+        } else {
+            logger_error(Log.get(), "'%s' was built against another interface of the library '%s' than '%s' has; build '%s' again", parent.path, dependency.name, other, parent.path);
+        }
+        return (LibraryCandidate*)0;
+    }
+
+    // While cross-compiling, a library built on the host build of a dependency (its macros) is also satisfied by the
+    // build for the target, found in <dir>/<triple>/ above the host one.
+    unsafe bool satisfies(LibraryCandidate* candidate, LibraryDependency* dependency) {
+        if (candidate.interface_hash == dependency.interface_hash) {
+            return true;
+        }
+        if (!Target.is_cross(this.options.target)) {
+            return false;
+        }
+        ptr<i8> host = this.above(candidate.path, dependency.name);
+        return Library.file_exists(host) && LibraryCandidate.peek(host).interface_hash == dependency.interface_hash;
+    }
+
+    unsafe ptr<i8> above(ptr<i8> path, ptr<i8> name) {
+        ByteBuffer* result = ByteBuffer.create();
+        result.append(Linker.directory_of(path));
+        result.append("../");
+        result.append(name);
+        result.append(".djlib");
+        return result.cstr();
+    }
+}
