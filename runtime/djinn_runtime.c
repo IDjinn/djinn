@@ -284,6 +284,34 @@ void __djinn_jit_security_check(uint64_t value)
     }
 }
 
+// Control Flow Guard of Windows: what the JIT gives code built with /guard:cf (a --harden=strict library) in place of
+// the functions the loader would choose. Code the JIT loads is not registered as a call target, so they check nothing.
+// On x64 the dispatch function receives the target in rax; the check function receives it in a register and returns.
+#if defined(_WIN32) && defined(__x86_64__)
+__attribute__((naked)) static void jit_guard_dispatch(void)
+{
+    __asm__("jmpq *%rax");
+}
+#else
+static void jit_guard_dispatch(void)
+{
+}
+#endif
+
+static void jit_guard_check(void)
+{
+}
+
+void* __djinn_jit_guard_dispatch(void)
+{
+    return (void*)&jit_guard_dispatch;
+}
+
+void* __djinn_jit_guard_check(void)
+{
+    return (void*)&jit_guard_check;
+}
+
 // Stands in for the coroutine wrappers every program generates, in the JIT that runs procedural macros.
 void __djinn_proc_stub(void)
 {

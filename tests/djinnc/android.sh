@@ -59,6 +59,33 @@ readelf="$(ls "$DJINN_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-readelf* | head -
 "$readelf" -h "$out/libhello.so" | grep -q "Machine:.*AArch64" || fail "libhello.so is not AArch64"
 echo "ok android .so output"
 
+# every hardening level links, as a program and as a shared library, and the protections are in the code
+for level in off basic standard strict; do
+    for abi in arm64-v8a x86_64; do
+        case "$abi" in arm64-v8a) triple=aarch64-linux-android26 ;; x86_64) triple=x86_64-linux-android26 ;; esac
+        android=("$out/hello.djinn" --target "$triple" --runtime-dir "$runtime" --runtime-lib "$out/rt-$abi/libdjinn_runtime.a" --harden=$level)
+        "$compiler" "${android[@]}" -o "$out/$level-$abi" > "$out/$level-$abi.log" 2>&1 || { cat "$out/$level-$abi.log"; fail "--harden=$level must link for $triple"; }
+        "$compiler" "${android[@]}" -o "$out/lib$level-$abi.so" > "$out/$level-$abi.log" 2>&1 || { cat "$out/$level-$abi.log"; fail "--harden=$level must link a shared library for $triple"; }
+        "$compiler" "${android[@]}" --emit-asm -o "$out/$level-$abi-asm" > "$out/$level-$abi.log" 2>&1 || { cat "$out/$level-$abi.log"; fail "--harden=$level --emit-asm for $triple"; }
+        asm="$(ls "$out/$level-$abi-asm"* | head -1)"
+        case "$abi" in arm64-v8a) markers='paciasp|[[:space:]]bti[[:space:]]|hint[[:space:]]+#(25|34)' ;; x86_64) markers='endbr64' ;; esac
+        case "$level" in
+            off|basic) grep -qE "$markers" "$asm" && fail "--harden=$level must not add branch markers ($abi)" ;;
+            *) grep -qE "$markers" "$asm" || fail "--harden=$level must add branch markers ($abi)" ;;
+        esac
+        if [ "$abi" = arm64-v8a ]; then
+            shadow='str[[:space:]]+x30, \[x18\]'
+            case "$level" in
+                strict) grep -qE "$shadow" "$asm" || fail "--harden=strict must use the shadow call stack" ;;
+                *) grep -qE "$shadow" "$asm" && fail "--harden=$level must not use the shadow call stack" ;;
+            esac
+        fi
+    done
+done
+"$compiler" "$out/hello.djinn" --target aarch64-linux-android26 --runtime-dir "$runtime" --runtime-lib "$out/rt-arm64-v8a/libdjinn_runtime.a"     --sanitize=address -o "$out/sanitized" > "$out/sanitized.log" 2>&1 && fail "--sanitize must be rejected for Android"
+grep -q "sanitize needs the clang driver" "$out/sanitized.log" || { cat "$out/sanitized.log"; fail "--sanitize must explain the error for Android"; }
+echo "ok android hardening levels"
+
 # the environment check reports what is missing
 bash tools/android_doctor.sh > "$out/doctor.log" 2>&1 || true
 grep -q "ndk" "$out/doctor.log" || fail "doctor prints nothing about the NDK"

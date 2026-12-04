@@ -1,0 +1,62 @@
+namespace djinnc;
+
+// The object of a library as the JIT loads it. One built with Control Flow Guard (--harden=strict on Windows) calls
+// through pointers that the loader fills in a linked program. The JIT (RuntimeDyld on COFF) cannot define them: it reaches
+// a symbol of another object through a jump stub, so reading the pointer would read the stub. An '__imp_' name gets a
+// pointer slot instead, so the symbols are renamed to ones for the pass-through functions of the runtime
+// (Jit.define_security_symbols): code the JIT loads is not registered as a call target, so nothing is checked.
+struct JitObjects {
+    public static unsafe ptr buffer(ptr<i8> data, i32 size) {
+        mut ptr<i8> source = data;
+        if (Linker.is_windows()) {
+            source = JitObjects.redirect_control_flow_guard(data, size);
+        }
+        return LLVMCreateMemoryBufferWithMemoryRangeCopy(source, (u64)size, "library");
+    }
+
+    static unsafe i32 word(ptr<i8> data, i32 offset) {
+        ptr<u8> bytes = (ptr<u8>)(data + offset);
+        return (i32)bytes[0] | ((i32)bytes[1] << 8) | ((i32)bytes[2] << 16) | ((i32)bytes[3] << 24);
+    }
+
+    // Returns 'data', or a patched copy of it when the string table of the COFF object names a guard pointer.
+    static unsafe ptr<i8> redirect_control_flow_guard(ptr<i8> data, i32 size) {
+        if (size < 20) {
+            return data;
+        }
+        i32 symbols = JitObjects.word(data, 8);
+        i32 count = JitObjects.word(data, 12);
+        if (symbols <= 0 || count <= 0 || count > (size - symbols) / 18) {
+            return data;
+        }
+        i32 table = symbols + count * 18;
+        if (table > size - 4) {
+            return data;
+        }
+        i32 length = JitObjects.word(data, table);
+        if (length < 4 || length > size - table || data[table + length - 1] != 0) {
+            return data;
+        }
+        mut ptr<i8> patched = data;
+        mut i32 at = table + 4;
+        while (at < table + length) {
+            ptr<i8> name = data + at;
+            i32 name_length = strlen(name);
+            mut ptr<i8> replacement = (ptr<i8>)0;
+            if (Strings.same(name, "__guard_dispatch_icall_fptr")) {
+                replacement = "__imp___djinn_cfg_dispatch";
+            } else if (Strings.same(name, "__guard_check_icall_fptr")) {
+                replacement = "__imp___djinn_cfg_check";
+            }
+            if (replacement != null) {
+                if (patched == data) {
+                    patched = (ptr<i8>)Memory.zalloc((u64)size);
+                    memcpy((ptr)patched, (ptr)data, (u64)size);
+                }
+                memcpy((ptr)(patched + at), (ptr)replacement, (u64)(strlen(replacement) + 1));
+            }
+            at = at + name_length + 1;
+        }
+        return patched;
+    }
+}

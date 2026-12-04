@@ -135,7 +135,7 @@ typedef struct
     int thread_count;      /* worker threads actually running */
     int configured_threads; /* resolved setting (0 = auto became the logical core count) */
     djinn_task_queue_t queue;
-    volatile int shutdown;
+    _Atomic int shutdown;
 } djinn_thread_pool_t;
 
 typedef struct djinn_io_request
@@ -201,7 +201,7 @@ typedef struct
     pthread_mutex_t socket_mutex;
 #endif
 
-    volatile int running;
+    _Atomic int running; // read by the I/O threads while the main thread shuts the runtime down
 } djinn_runtime_t;
 
 typedef struct
@@ -241,6 +241,8 @@ uint64_t __djinn_call_proc(void* address, const char* data, uint64_t length, cha
 void __djinn_proc_stub(void);
 void* __djinn_jit_security_cookie_address(void);
 void __djinn_jit_security_check(uint64_t value);
+void* __djinn_jit_guard_dispatch(void);
+void* __djinn_jit_guard_check(void);
 void __djinn_call_method(void* address, void* target);
 void* __djinn_call_entry_handle(void* address);
 void* __djinn_call_method_handle(void* address, void* target);

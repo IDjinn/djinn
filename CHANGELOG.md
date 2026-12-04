@@ -13,6 +13,15 @@
 - `-0.0` and `0.0` are one key in a `map`: their hashes differed.
 - Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
 
+### Fixed
+- On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
+- `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
+- Linux arm64 and Android arm64: `--harden=standard` and `strict` marked the object as using BTI and PAC but emitted neither in the program's functions (#195).
+- Cross-compiling from Windows to Linux or Android left out the position independent code and the branch markers of the target (#195).
+- Linux: `--lld` now links a position independent executable at `--harden=basic` and above, links `-shared` objects, and has arm64 defaults; `-shared` with the runtime compiled from source links (#195).
+- Runtime: ThreadSanitizer reported a data race in the runtime itself when a program ended (#195).
+- Linux arm64: linking with `--lld`, and `--run`, failed with undefined `__aarch64_*` and `__clear_cache`; the runtime no longer needs libgcc for them (#195).
+
 ## [0.8.2] - 2026-12-04
 
 ### Added
