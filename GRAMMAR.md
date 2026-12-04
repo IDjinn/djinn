@@ -440,6 +440,10 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
   interpolation) needs `unsafe` too, and the `data` of `arr<T>`, `str` and `string` is a raw pointer. A `T*` does not start as null in safe code, and
   the fields of `str`, `string`, `arr`, the std collections and an `[UnsafeFields]` struct are changed or filled in only by
   their own methods or in `unsafe`. `T?` is `optional<T>` (`T*?` uses the pointer niche), `T[]` is `arr<T>`, `i8[n]` is a stack array (any primitive or struct type: `Point[n]` gives a `Point*`).
+- `[Dereferenceable(n)]` / `[DereferenceableOrNull(n)]` (the first `n` bytes behind a `T*` or `ptr` can be read; the
+  second also admits null), `[NoUndef]` and `[NoFree]` go on parameters, and on a function for its result (`NoFree` on a
+  function keeps its own meaning). Nothing checks them and nothing infers them from `T*`: a false promise is undefined
+  behaviour, even when safe code makes the call. `n` is a literal; add `[Align(a)]` so that loads can be moved.
 - A method of a struct must be called on a whole, aligned object: the optimizer assumes `this` is never null and all of it
   can be read, so calling a method through a null or too short pointer made in `unsafe` code is undefined behavior, even
   when the method reads no field. `async` methods carry no such assumption.
