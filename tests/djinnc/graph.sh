@@ -209,6 +209,7 @@ for attempt in $(seq 1 120); do
     grep -q "^watch: waiting for changes" "$out/watch.log" 2>/dev/null && break
     sleep 1
 done
+grep -q "^watch: waiting for changes" "$out/watch.log" || { kill "$watch_pid" 2>/dev/null; cat "$out/watch.log"; fail "watch: the waiting line must show while it waits"; }
 grep -q "^1 passed, 0 failed, 1 total" "$out/watch.log" || { kill "$watch_pid" 2>/dev/null; cat "$out/watch.log"; fail "watch: the first run must pass"; }
 printf 'import testing;
 
