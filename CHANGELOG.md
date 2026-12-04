@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
+
 ### Changed
 - `f64` and `f32` become text with the Schubfach algorithm, written in Djinn, instead of a search with `snprintf` and `strtod`. The text is the same as before; in a release build on Windows formatting a value that is not a small integer takes about 100 times less time.
 - `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
