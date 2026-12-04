@@ -4,9 +4,12 @@
 
 ### Changed
 - `f64` and `f32` become text with the Schubfach algorithm, written in Djinn, instead of a search with `snprintf` and `strtod`. The text is the same as before; in a release build on Windows formatting a value that is not a small integer takes about 100 times less time.
+- `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
 
 ### Fixed
 - On Windows, `--run` printed some floats halfway between two shortest forms differently from the built program (`(f32)1765629.25` as `1765629.3` instead of `1765629.2`).
+- A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
+- `tools/build_std.sh` no longer fails when the ignored cache directory `std/.djinn/` exists.
 - Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
 
 ## [0.8.1] - 2026-12-03
