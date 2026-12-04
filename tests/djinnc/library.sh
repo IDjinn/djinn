@@ -308,6 +308,49 @@ plain=$("$compiler" --inspect-lib "$out/fast_o0.djlib" --sections-only | grep -o
 debug=$("$compiler" --inspect-lib "$out/fast_g.djlib" --sections-only | grep -o 'bitcode: *[0-9]*' | grep -o '[0-9]*$')
 [ $((debug * 10)) -le $((plain * 12)) ] && [ $((plain * 10)) -le $((debug * 12)) ] || fail "the bitcode must not depend on -g (plain $plain bytes, -g $debug bytes)"
 
+# [ForceInline] keeps a body in the bitcode past the size limit
+{
+    printf 'namespace forcedlib;\n\nunsafe static mut i32 hits = 0;\n'
+    for name in forced_steps plain_steps counted_steps; do
+        attribute="[ForceInline] "
+        [ "$name" = plain_steps ] && attribute=""
+        printf '\n%spublic i32 %s(i32 x) {\n    mut i32 a = x;\n' "$attribute" "$name"
+        for _ in $(seq 1 30); do printf '    a = a + 1;\n'; done
+        [ "$name" = counted_steps ] && printf '    hits = hits + 1;\n'
+        printf '    return a;\n}\n'
+    done
+    printf '\n[ForceInline] public async task<i32> forced_wait(i32 x) {\n    return x;\n}\n'
+} > "$out/forcedlib.djinn"
+cat > "$out/forcedapp.djinn" <<'SOURCE'
+namespace app;
+import forcedlib;
+
+extern "C" {
+    i32 rand();
+}
+
+i32 main() {
+    i32 seed = rand() & 1023;
+    return forced_steps(seed) + plain_steps(seed) + counted_steps(seed) - 3 * seed - 90;
+}
+SOURCE
+for level in -O0 -O3 "-O0 -g"; do
+    # shellcheck disable=SC2086
+    "$compiler" "$out/forcedlib.djinn" --library --no-async-elision -o "$out/forced.djlib" $level "${flags[@]}" > "$out/forced.log" 2>&1 || { cat "$out/forced.log"; fail "forced library must build ($level)"; }
+    grep -q "cannot inline \[ForceInline\] '.*forced_wait" "$out/forced.log" || { cat "$out/forced.log"; fail "a [ForceInline] body that cannot cross must be reported ($level)"; }
+    if grep -q "cannot inline \[ForceInline\] '.*_steps" "$out/forced.log"; then fail "a portable [ForceInline] body must not be reported ($level)"; fi
+    for consumer in -O1 -O3; do
+        "$compiler" "$out/forcedapp.djinn" --lib "$out/forced.djlib" --emit-ir -o "$out/ir_forced" "$consumer" "${flags[@]}" > "$out/forced_ir.log" 2>&1 || { cat "$out/forced_ir.log"; fail "consumer of the forced library must compile"; }
+        if grep -q "call .*forced_steps" "$out/ir_forced.ll"; then fail "[ForceInline] above the limit must be inlined ($level, consumer $consumer)"; fi
+        grep -q "call .*plain_steps" "$out/ir_forced.ll" || fail "a large function without [ForceInline] must stay a call ($level, consumer $consumer)"
+        if grep -q "call .*counted_steps" "$out/ir_forced.ll"; then fail "a body using a global of the library must be inlined ($level, consumer $consumer)"; fi
+    done
+    "$compiler" "$out/forcedapp.djinn" --lib "$out/forced.djlib" -o "$out/forcedapp$exe" -O3 "${flags[@]}" > "$out/forced_app.log" 2>&1 || { cat "$out/forced_app.log"; fail "the forced app must link"; }
+    status=0
+    "$out/forcedapp$exe" || status=$?
+    [ "$status" = 0 ] || fail "the forced app must exit with 0, got $status"
+done
+
 # incremental rebuild: the same sources keep the existing file (same bytes and timestamp), a change rewrites it
 "$compiler" "$out/fastlib.djinn" --library -o "$out/again.djlib" -O3 "${flags[@]}" > "$out/again.log" 2>&1 || { cat "$out/again.log"; fail "library again must build"; }
 cp -p "$out/again.djlib" "$out/again.keep"
