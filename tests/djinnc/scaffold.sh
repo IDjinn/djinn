@@ -21,9 +21,9 @@ fail() { echo "FAIL $1"; exit 1; }
 
 "$tool" new app --target=executable </dev/null >/dev/null || fail "new executable"
 [ -f app/djinn.proj ] && [ -f app/src/main.djinn ] || fail "new executable writes djinn.proj and src/main.djinn"
-grep -q "library-mode: false" app/djinn.proj || fail "executable project is not a library"
+grep -q 'type: "executable"' app/djinn.proj || fail "executable project is not a library"
 "$tool" new lib --target=library </dev/null >/dev/null || fail "new library"
-grep -q "library-mode: true" lib/djinn.proj || fail "library project sets library-mode"
+grep -q 'type: "library"' lib/djinn.proj || fail "library project sets its output type"
 "$tool" new site --target=web </dev/null >/dev/null || fail "new web"
 grep -q "targets: \[web\]" site/djinn.proj && [ -f site/index.html ] || fail "web project has targets and index.html"
 [ -f site/style.css ] && grep -q "ui-base" site/style.css && grep -q "style.css" site/index.html || fail "web project writes the default theme as style.css and links it"

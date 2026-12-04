@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `djinn.proj` says what a project builds under `output:`: `type:` is `executable`, `library`, `static-library`, `shared-library` or `object` (`--type` on the command line), and `target:` the machine (`wasm`, `web` or a triple). The static, shared and object outputs are for foreign programs and expose their `[Export]` functions under C names. `library-mode: true` still builds a library; `djinnc new` writes `type:`.
+- VS Code: a `.djlib` opens as the report of `djinnc --inspect-lib`; **Djinn: Set Project Output...** and **Djinn: Build As...** choose the output type and machine, and tasks take `outputType` and `machine`.
 - `[Dereferenceable(n)]` and `[DereferenceableOrNull(n)]` on pointer parameters and on the result of a function, `[NoUndef]` on parameters and results, and `[NoFree]` on pointer parameters. They are promises to the optimizer: a false one is undefined behaviour, and one the type cannot carry is dropped with a warning (`E8000`).
 - `--cpu` names of AArch64 give their features (`sve`, `sve2`, `dotprod`, `i8mm`, ...) to `[Target]` checks and `std::simd`, as x86 names already did; before, only `neon` counted (#236).
 - Tests: a `std::simd` matrix over lane types and shapes against the Djinn bodies at `-O0`, `-O2`, x86-64-v2/v3 and WebAssembly (`tests/djinnc/simd_matrix.sh`), and assembly checks per target (`tests/djinnc/simd_asm.sh`).

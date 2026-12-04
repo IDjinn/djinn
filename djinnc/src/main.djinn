@@ -123,9 +123,11 @@ unsafe i32 run_compiler() {
 
     if (options.library_view) {
         options.library = true;
+        options.output_kind = OutputKind.LIBRARY;
     }
-    if (options.library && !options.output_set) {
-        options.output = "a.djlib";
+    // 'a.out' stands for a program; what else has no name gets one with the extension of its kind
+    if (options.output_kind != OutputKind.EXECUTABLE && !options.output_set && Strings.same(options.output, "a.out")) {
+        options.output = OutputKind.with_extension("a", options.output_kind, Target.triple());
     }
     if (!LibraryResolver.load_all(options, diagnostics_list)) {
         return 1;
@@ -240,6 +242,7 @@ unsafe i32 run_compiler() {
     inspect_symbols.generate_disabled = options.no_generate;
     inspect_symbols.strict_externs = options.strict_externs;
     gen.library_mode = options.library;
+    gen.foreign_output = OutputKind.is_foreign(options.output_kind);
     gen.keep_frames = options.stack_frames;
     gen.verify_ranges = options.verify_ranges || getenv("DJINN_VERIFY_RANGES") != null;
     gen.range_opt = (options.optimize || gen.verify_ranges) && !options.no_range_opt;
@@ -257,6 +260,17 @@ unsafe i32 run_compiler() {
         stage = "checking";
     }
     BuildProgress.show(20, stage);
+    if (gen.foreign_output && !options.check_only) {
+        bool shared = options.output_kind == OutputKind.SHARED_LIBRARY;
+        if (Target.is_js() || (shared && (Target.is_wasm() || (!Target.is_native() && !Target.is_android())))) {
+            logger_error(Log.get(), "'%s' cannot be built for %s", OutputKind.name(options.output_kind), Target.triple());
+            return 1;
+        }
+        if (options.run) {
+            logger_error(Log.get(), "--run needs an executable, not '%s'", OutputKind.name(options.output_kind));
+            return 1;
+        }
+    }
     if (Target.is_js() && !options.check_only) {
         if (!gen.check(program)) {
             WebLibraries.report_unbound(options);
@@ -390,7 +404,17 @@ unsafe i32 run_compiler() {
         return 0;
     }
 
-    if (options.opt_level != null && !Strings.same(options.opt_level, "O0")) {
+    if (gen.foreign_output) {
+        i32 exported = gen.export_functions(options.output_kind == OutputKind.SHARED_LIBRARY && Target.is_windows());
+        if (exported < 0) {
+            return 1;
+        }
+        if (exported == 0) {
+            logger_warn(Log.get(), "nothing is exported: mark the functions foreign code calls with [Export]");
+        }
+    }
+    // a foreign output always hides what it does not export, so it does not clash with the program that links it
+    if (gen.foreign_output || (options.opt_level != null && !Strings.same(options.opt_level, "O0"))) {
         PointerList* library_objects = Library.objects();
         if (library_objects.length > 0) {
             gen.export_core();
@@ -404,9 +428,12 @@ unsafe i32 run_compiler() {
         natvis_path.append(".natvis");
         debug.write_natvis(natvis_path.cstr());
     }
+    bool object_only = options.output_kind == OutputKind.OBJECT;
     ByteBuffer* object_path = ByteBuffer.create();
     object_path.append(options.output);
-    object_path.append(".obj");
+    if (!object_only) {
+        object_path.append(".obj");
+    }
     if (!gen.write_object(object_path.cstr(), options.opt_level)) {
         return 1;
     }
@@ -414,6 +441,28 @@ unsafe i32 run_compiler() {
     monitor.lap("object");
     if (BuildProgress.lines()) {
         logger_info(Log.get(), "wrote object '%s'", object_path.cstr());
+    }
+    if (object_only || options.output_kind == OutputKind.STATIC_LIBRARY) {
+        mut i32 status = 0;
+        if (object_only) {
+            PointerList* left_out = Library.objects();
+            if (left_out.length > 0) {
+                logger_warn(Log.get(), "the object does not contain the code of the %d .djlib libraries it uses; a static-library does", left_out.length);
+            }
+        } else {
+            BuildProgress.show(90, "archiving");
+            status = Linker.archive(options, object_path.cstr());
+            remove(object_path.cstr());
+        }
+        Library.cleanup();
+        monitor.lap("link");
+        if (status != 0) {
+            logger_error(Log.get(), "archiving failed (exit %d)", status);
+            return 1;
+        }
+        BuildProgress.finish(options);
+        monitor.finish();
+        return 0;
     }
     if (!Target.is_native() && !Target.is_wasm() && !Target.is_android()) {
         BuildProgress.close();

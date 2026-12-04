@@ -314,11 +314,31 @@ i32 main() {
         mut ptr<i8> output_directory = (ptr<i8>)0;
         mut i32 start = 0;
         mut i32 open_list = ProjectList.NONE;
+        // the indentation of 'output:' while its keys are being read, -1 outside it
+        mut i32 output_section = -1;
+        mut i32 output_kind = OutputKind.UNKNOWN;
+        mut bool library_mode = false;
+        mut ptr<i8> output_target = (ptr<i8>)0;
         for (mut i32 i = 0; i <= length; i = i + 1) {
             if (i == length || manifest[i] == 10) {
                 i32 first = Project.skip_blanks(manifest, start, i);
+                bool content = first < i && manifest[first] != 13 && manifest[first] != 35;
+                if (content && output_section >= 0 && first - start <= output_section) {
+                    output_section = -1;
+                }
                 if (open_list != ProjectList.NONE) {
                     open_list = Project.read_items(options, manifest, first, i, open_list, directory);
+                } else if (Strings.starts_with(manifest, first, i, "output:")) {
+                    output_section = first - start;
+                } else if (output_section >= 0 && Strings.starts_with(manifest, first, i, "type:")) {
+                    ptr<i8> kind_text = Project.read_word(manifest, first + 5, i);
+                    output_kind = OutputKind.parse(kind_text);
+                    if (output_kind == OutputKind.UNKNOWN) {
+                        logger_error(Log.get(), "unknown output type '%s' in djinn.proj (expected %s)", kind_text, OutputKind.expected());
+                        options.ok = false;
+                    }
+                } else if (output_section >= 0 && Strings.starts_with(manifest, first, i, "target:")) {
+                    output_target = Project.read_word(manifest, first + 7, i);
                 } else if (Strings.starts_with(manifest, first, i, "libs:")) {
                     options.use_std = false;
                     open_list = Project.read_items(options, manifest, first + 5, i, ProjectList.LIBS, directory);
@@ -349,7 +369,7 @@ i32 main() {
                 } else if (Strings.starts_with(manifest, first, i, "windowed:")) {
                     options.windowed = Strings.same(Project.read_value(manifest, first + 9, i), "true");
                 } else if (Strings.starts_with(manifest, first, i, "library-mode:")) {
-                    options.library = Strings.same(Project.read_value(manifest, first + 13, i), "true");
+                    library_mode = Strings.same(Project.read_value(manifest, first + 13, i), "true");
                 } else if (Strings.starts_with(manifest, first, i, "contracts:")) {
                     ptr<i8> contracts_text = Project.read_value(manifest, first + 10, i);
                     i32 contracts_mode = ContractMode.parse(contracts_text);
@@ -456,6 +476,19 @@ i32 main() {
             }
         }
 
+        // 'library-mode: true' is the older way of saying 'type: "library"'
+        if (!options.output_kind_set) {
+            if (output_kind != OutputKind.UNKNOWN) {
+                options.output_kind = output_kind;
+            } else if (library_mode) {
+                options.output_kind = OutputKind.LIBRARY;
+            }
+        }
+        // tests run on this machine, whatever the project is built for
+        if (options.target == null && output_target != null && !options.test_command && !Strings.same(output_target, "native")) {
+            options.target = output_target;
+        }
+
         if (!options.output_set && output_file != null) {
             ByteBuffer* output = ByteBuffer.create();
             if (output_directory != null) {
@@ -464,7 +497,27 @@ i32 main() {
             }
             output.append(output_file);
             options.output = output.cstr();
+            ptr<i8> triple = Target.normalize(options.target);
+            bool added = options.output_kind != OutputKind.EXECUTABLE || output_target != null;
+            if (added && !options.test_command) {
+                options.output = OutputKind.with_extension(options.output, options.output_kind, triple);
+            }
         }
+    }
+
+    // A one-word value, quoted or not, without the comment that may follow it.
+    static unsafe ptr<i8> read_word(ptr<i8> text, i32 from, i32 to) {
+        mut i32 start = Project.skip_blanks(text, from, to);
+        mut i32 quote = 0;
+        if (start < to && (text[start] == 39 || text[start] == 34)) {
+            quote = (i32)text[start];
+            start = start + 1;
+        }
+        mut i32 end = start;
+        while (end < to && (quote != 0 ? (i32)text[end] != quote : text[end] != 32 && text[end] != 9 && text[end] != 13 && text[end] != 35)) {
+            end = end + 1;
+        }
+        return Strings.duplicate(text + start, end - start);
     }
 
     static unsafe i32 read_items(Options* options, ptr<i8> text, i32 from, i32 to, i32 list, ptr<i8> directory) {

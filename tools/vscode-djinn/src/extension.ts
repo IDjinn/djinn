@@ -4,6 +4,8 @@ import { DebugAdapterFactory, DebugProvider } from "./debug";
 import { InlineDiagnostics } from "./diagnostics";
 import { DocComments } from "./docComments";
 import { InlineFixes } from "./inlinefix";
+import { Libraries } from "./library";
+import { buildAs, setOutput } from "./outputcommands";
 import { IrView } from "./ir";
 import { Profiling } from "./profiling";
 import { ServerClient } from "./server";
@@ -42,6 +44,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ...profiling.register(),
     ...android.register(),
     ...new IrView(getInfo).register(),
+    ...new Libraries(getInfo).register(),
+    vscode.commands.registerCommand("djinn.buildAs", () => buildAs(getInfo)),
+    vscode.commands.registerCommand("djinn.setOutput", () => setOutput()),
     vscode.debug.registerDebugConfigurationProvider("djinn", new DebugProvider(getInfo, android)),
     vscode.debug.registerDebugAdapterDescriptorFactory("djinn", new DebugAdapterFactory()),
     vscode.tasks.registerTaskProvider("djinn", taskProvider(getInfo)),
