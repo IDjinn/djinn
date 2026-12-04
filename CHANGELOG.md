@@ -11,6 +11,8 @@
 - **Breaking:** building `str`, `string`, `arr`, `slice` and the other std collections field by field, changing one of their fields or taking its address needs `unsafe` outside their own methods (`E3052`): their methods trust the pointer and the length. `[UnsafeFields]` asks the same for a struct of your own.
 
 ### Fixed
+- The empty array literal `[]` no longer stops the program with "Size need be greater than zero".
+- `(str)bytes` and `(string)bytes` measure the text, as the implicit conversion does; before, the length was 0 and disposing the `string` freed a pointer it did not own.
 - Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
 
 ## [0.8.1] - 2026-12-03

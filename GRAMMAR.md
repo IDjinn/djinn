@@ -415,7 +415,9 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
   comparing pointers does not. So does making a `T*` or `T*?`, which safe code may read, out of `void*`, a raw pointer or
   a pointer to another element type (integers of the same width excepted), by a cast or implicitly; the arguments of
   `extern` functions are exempt from the implicit rule. Turning a byte pointer into text (implicitly, by a cast or in an
-  interpolation) needs `unsafe` too, and the `data` of an `arr<T>` is a raw pointer. `T?` is `optional<T>` (`T*?` uses the pointer niche), `T[]` is `arr<T>`, `i8[n]` is a stack array (any primitive or struct type: `Point[n]` gives a `Point*`).
+  interpolation) needs `unsafe` too, and the `data` of `arr<T>`, `str` and `string` is a raw pointer. A `T*` does not start as null in safe code, and
+  the fields of `str`, `string`, `arr`, the std collections and an `[UnsafeFields]` struct are changed or filled in only by
+  their own methods or in `unsafe`. `T?` is `optional<T>` (`T*?` uses the pointer niche), `T[]` is `arr<T>`, `i8[n]` is a stack array (any primitive or struct type: `Point[n]` gives a `Point*`).
 - A method of a struct must be called on a whole, aligned object: the optimizer assumes `this` is never null and all of it
   can be read, so calling a method through a null or too short pointer made in `unsafe` code is undefined behavior, even
   when the method reads no field. `async` methods carry no such assumption.
