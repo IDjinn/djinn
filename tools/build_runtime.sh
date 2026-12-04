@@ -73,6 +73,10 @@ case "${android:-$(uname -m)}" in
     x86_64|amd64) cfi_flags=(-fcf-protection=full) ;;
     arm64-v8a|aarch64|arm64) cfi_flags=(-mbranch-protection=standard) ;;
 esac
+# atomics written out instead of calls into libgcc (__aarch64_*), which a direct ld.lld link and the JIT do not have
+case "${android:-$(uname -m)}" in
+    arm64-v8a|aarch64|arm64) flags+=(-mno-outline-atomics) ;;
+esac
 # DJINN_SANITIZE=address|undefined|thread (a comma list, like djinnc --sanitize) builds a runtime instrumented for programs
 # linked with that sanitizer (the coroutine frame cache turns itself off under AddressSanitizer). It drops FORTIFY_SOURCE.
 sanitize="${DJINN_SANITIZE:-}"

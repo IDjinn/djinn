@@ -1126,6 +1126,29 @@ int64_t __djinn_memory_map(int64_t size, int32_t protection, void** out)
     return length;
 }
 
+#ifndef _WIN32
+// Makes new instructions visible to the processor before they run. Written out on arm64: the compiler builtin calls
+// __clear_cache of libgcc, which a direct ld.lld link and the JIT do not have.
+static void djos_flush_instructions(char* begin, char* end)
+{
+#if defined(__aarch64__) && !defined(__APPLE__)
+    uint64_t type;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(type));
+    uintptr_t data_line = (uintptr_t)4 << ((type >> 16) & 15);
+    uintptr_t code_line = (uintptr_t)4 << (type & 15);
+    for (uintptr_t at = (uintptr_t)begin & ~(data_line - 1); at < (uintptr_t)end; at += data_line)
+        __asm__ volatile("dc cvau, %0" : : "r"(at) : "memory");
+    __asm__ volatile("dsb ish" : : : "memory");
+    for (uintptr_t at = (uintptr_t)begin & ~(code_line - 1); at < (uintptr_t)end; at += code_line)
+        __asm__ volatile("ic ivau, %0" : : "r"(at) : "memory");
+    __asm__ volatile("dsb ish" : : : "memory");
+    __asm__ volatile("isb" : : : "memory");
+#else
+    __builtin___clear_cache(begin, end);
+#endif
+}
+#endif
+
 int64_t __djinn_memory_protect(void* base, int64_t length, int32_t protection)
 {
     if (base == NULL || length <= 0 || !djos_protection_ok(protection)) return DJOS_FAIL(DJOS_INVALID_ARGUMENT);
@@ -1134,7 +1157,7 @@ int64_t __djinn_memory_protect(void* base, int64_t length, int32_t protection)
     if (!VirtualProtect(base, (SIZE_T)length, djos_protections[protection], &previous)) return djos_last_error();
     if (protection == 3) FlushInstructionCache(GetCurrentProcess(), base, (SIZE_T)length);
 #else
-    if (protection == 3) __builtin___clear_cache((char*)base, (char*)base + length);
+    if (protection == 3) djos_flush_instructions((char*)base, (char*)base + length);
     if (mprotect(base, (size_t)length, djos_protections[protection]) != 0) return djos_last_error();
 #endif
     return 0;

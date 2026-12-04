@@ -240,7 +240,7 @@ void* djinn_dequeue_task(djinn_task_queue_t* q)
     return handle;
 }
 
-void* djinn_dequeue_task_blocking(djinn_task_queue_t* q, volatile int* shutdown)
+void* djinn_dequeue_task_blocking(djinn_task_queue_t* q, _Atomic int* shutdown)
 {
 #ifdef _WIN32
     EnterCriticalSection(&q->mutex);
