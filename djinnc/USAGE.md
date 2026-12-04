@@ -52,6 +52,39 @@ the output is deterministic.
 The runtime (the `.c` files in `runtime/`) is compiled together with the program unless you pass a prebuilt library.
 `--runtime-dir` is the directory that holds those two files (normally the repository `runtime/` directory).
 
+## Output type and target
+
+What a project builds and the machine it builds for are two keys of the `output:` section of `djinn.proj`:
+
+```
+compiler:
+  output:
+    type: "static-library"   # what comes out (default: executable)
+    target: "wasm"           # the machine: native (default), web, wasm or a triple
+    file: "shapes"
+    directory: "build"
+```
+
+| `type:` | Produces |
+|---|---|
+| `executable` (`exe`) | A program with a `main`: native, a WebAssembly module (`target: "wasm"`) or JavaScript (`target: "web"`). |
+| `library` (`djlib`) | A `.djlib` that other Djinn projects import, see [LIBRARY.md](LIBRARY.md). |
+| `static-library` | A `.lib` / `.a` for foreign programs: the code of the project and of its `.djlib` libraries. Whoever links it adds the Djinn runtime library. |
+| `shared-library` | A `.dll` (with its import library), `.so` or `.dylib`, runtime included. Native and Android only. |
+| `object` | One `.obj` / `.o`, not linked. The code of `.djlib` libraries is not in it (compile the std from source, or use `static-library`). |
+
+- `--type=<type>` and `--target <machine>` on the command line win. `--library` is `--type=library`, and
+  `library-mode: true` is still read as `type: "library"` when there is no `type:`.
+- A `file:` without an extension gets the one of its type, except a native executable.
+- `djinnc test` ignores both keys: tests are programs of the machine that runs them.
+- `targets:` is something else: the list of platforms the project supports.
+
+**Foreign code** (`static-library`, `shared-library`, `object`) has no entry point and reaches only the functions marked
+`[Export]`, with the C ABI. The C name is the argument of `[Export("name")]`, or else the Djinn symbol with `_` in place
+of what C does not allow (`shapes::Circle.area` is `shapes_Circle_area`). The runtime is not started for the host: a
+library that uses `async`, threads or the reflection registry is not supported this way yet beyond calling
+`__djinn_runtime_init(0)` first (the reflection registry stays empty).
+
 ## Language version
 
 A change that would break existing code applies only to sources that declare the language version that introduced it.
@@ -85,7 +118,8 @@ explained in the docs page "Optimization & Build Flags" (`docs/content/docs/adva
 
 | Option | Effect |
 |---|---|
-| `-o <path>` | Output executable (default `a.out`). |
+| `-o <path>` | Output file (default `a.out`; for another `--type`, `a` with its extension). |
+| `--type=<type>` | What to build: `executable`, `library`, `static-library`, `shared-library` or `object`, see [Output type and target](#output-type-and-target). |
 | `--runtime-dir <dir>` | Directory with the runtime `.c` sources (default `runtime`; an installed djinnc uses `<install>/runtime` unless the current directory has its own `runtime/core`). The std directory and the prebuilt runtime library (`<install>/std`, `<install>/lib`) are found the same way. |
 | `--runtime-lib <lib>` | Link a prebuilt runtime instead of recompiling it (built by `tools/build_runtime.sh`). |
 | `--link-arg <arg>` | Extra linker argument; repeatable. |
@@ -127,7 +161,7 @@ explained in the docs page "Optimization & Build Flags" (`docs/content/docs/adva
 | `--stats` | Print files, tokens, AST nodes and arena usage, plus a `PerformanceMonitor` lap per phase (lex, parse, codegen, write-ir, object, link) and the total, in ms. |
 | `new [name] [--target=web\|windows\|executable\|library] [--dir <path>]` | Creates `<name>/` with a `djinn.proj`, a starter source (`src/main.djinn`, or `src/lib.djinn` for a library), `index.html` for web and a `.gitignore`. Without `--target` it asks with a selection (later: templates). Refuses to touch an existing `djinn.proj`. |
 | `init [dir] [--target=...] [--name <n>] [--yes]` | Writes a `djinn.proj` for a folder that has none: project name, target, then a summary to confirm. `--name` and `--yes` skip the questions. |
-| `doctor [dir] [--target=...]` | Checks that `djinnc` and `clang` are reachable and that `djinn.proj` has what the target needs (`ui` and `index.html` for web, `win32` and a Windows host for windows, `library-mode: true` for a library). Exit code 1 when something is wrong. A missing `djinn.proj` is only a warning: a single file with a `main()` that uses just `std` needs none. |
+| `doctor [dir] [--target=...]` | Checks that `djinnc` and `clang` are reachable and that `djinn.proj` has what the target needs (`ui` and `index.html` for web, `win32` and a Windows host for windows, a library `type:` for a library). Exit code 1 when something is wrong. A missing `djinn.proj` is only a warning: a single file with a `main()` that uses just `std` needs none. |
 | `test <dir> [options] [-- args]` | Build the project in `<dir>` with its `*_test.djinn` files (and `test-libs:` from `djinn.proj`), reflection on, then run the result. `--watch` reruns the build and the tests whenever a project file changes (`--watch-runs <n>` stops after n runs). Everything after `--` goes to the test program (`--filter`, `--tag`, `--workflow`, `--graph`, `--graph-file`, `--junit`, `--seed`, `--bench`, `--bench-out`, `--bench-ref`, `--bench-tolerance`, `--fail-fast`, `--jobs`, `--report`, `--list`). Without a `main` in the test files, the driver generates one that runs the tests; `entry:` in `djinn.proj` names the normal `main` file to leave out. The exit code is the test program's. |
 | Platform files | In a project (and the std and core), `name.<platform>.djinn` replaces `name.djinn` for the target: `windows`, `linux`, `macos`, `android`, `ios`, `web`, then the groups `desktop` / `mobile`, then `native`. Variants for other platforms are left out (`--target` picks the platform). |
 | `--tests` | Include `*_test.djinn` in a project build without running anything. Normal builds skip those files. |

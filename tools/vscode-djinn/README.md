@@ -19,6 +19,27 @@ Working from a checkout:
 
 Settings: `djinn.server.path`, `djinn.compilerPath`, `djinn.runtimeDir`, `djinn.stdDir`, `djinn.runtimeLib`, `djinn.libDir`, `djinn.llvmBinDir`, `djinn.build.*`, `djinn.debug.optimization`, `djinn.perf.*`.
 
+## Project output
+
+`djinn.proj` says what a project builds and for which machine, under `output:` (`djinnc/USAGE.md`, "Output type and
+target"):
+
+```
+compiler:
+  output:
+    type: "static-library"   # executable, library (.djlib), static-library, shared-library, object
+    target: "wasm"           # optional: native (default), wasm, web or a triple
+```
+
+- **Djinn: Set Project Output...** picks both and writes them into `djinn.proj`.
+- **Djinn: Build As...** builds once as something else, leaving `djinn.proj` alone. A task does the same with
+  `"outputType"` and `"machine"`.
+- Run, Debug and Profile need an executable for this machine.
+- A `.djlib` opens as a read-only report of what is in it (`djinnc --inspect-lib`); it refreshes when the library is
+  rebuilt. Also **Djinn: Inspect Library (.djlib)**.
+
+Types other than executable and library need a djinnc that has `--type`.
+
 ## Documentation comments
 
 `///` comments with the XML tags of C# (`<summary>`, `<param>`, `<returns>`, …) show in hover, completion and signature help, and are checked as you type (see the [language server](https://github.com/IDjinn/djinn/blob/master/djinn-lsp/README.md#documentation-comments)). In the editor:

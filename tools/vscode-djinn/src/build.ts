@@ -2,6 +2,7 @@ import * as cp from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import * as outputs from "./output";
 import * as toolchain from "./toolchain";
 import { BuildOptions, BuildPlan, ProjectManifest, ServerInfo } from "./types";
 
@@ -15,12 +16,14 @@ export function readProject(dir: string): ProjectManifest | undefined {
     const match = new RegExp(`^\\s*${key}:\\s*"([^"]*)"`, "m").exec(text);
     return match ? match[1] : undefined;
   };
+  const output = outputs.readOutput(text);
   return {
     dir,
     name: pick("project"),
     outputFile: pick("file"),
     outputDirectory: pick("directory"),
-    libraryMode: /library-mode:\s*true/.test(text),
+    outputType: output.type,
+    outputTarget: output.target,
     usesStdLib: /libs:\s*\[[^\]]*'std'/.test(text),
   };
 }
@@ -44,18 +47,21 @@ export function sourcesOf(directory: string): string[] {
   return found.sort();
 }
 
-export function describe(target: string): BuildPlan {
+export function describe(target: string, overrides: BuildOptions = {}): BuildPlan {
   const isDirectory = fs.statSync(target).isDirectory();
   const project = isDirectory ? readProject(target) : undefined;
   const root = isDirectory ? target : path.dirname(target);
   const name = project && project.name ? project.name : path.basename(target, ".djinn");
   const outputDirectory = project && project.outputDirectory ? path.resolve(root, project.outputDirectory) : path.join(root, "build");
-  const outputFile = project && project.outputFile ? project.outputFile : name;
-  const isLibrary = Boolean(project && project.libraryMode);
-  // A library is a .djlib, never an executable: it has no entry point to run or debug.
-  const libraryFile = /\.djlib$/i.test(outputFile) ? outputFile : `${outputFile}.djlib`;
-  const program = path.join(outputDirectory, isLibrary ? libraryFile : toolchain.exe(outputFile));
-  return { isDirectory, project, root, name, outputDirectory, program, isLibrary };
+  const outputType = overrides.outputType ?? project?.outputType ?? "executable";
+  const machine = overrides.machine === undefined ? project?.outputTarget : outputs.parseMachine(overrides.machine);
+  const declared = project && project.outputFile ? project.outputFile : name;
+  // another type than the project's cannot keep the extension its file was given
+  const outputFile = overrides.outputType && overrides.outputType !== project?.outputType ? declared.replace(/\.(djlib|lib|a|dll|so|dylib|obj|o|wasm|exe)$/i, "") : declared;
+  const program = path.join(outputDirectory, outputs.outputFileName(outputFile, outputType, machine, process.platform));
+  const output = machine === "web" || machine === "js" ? program.replace(/\.js$/, "") : program;
+  const notRunnable = outputs.notRunnable(outputType, machine);
+  return { isDirectory, project, root, name, outputDirectory, program, output, outputType, target: machine, notRunnable };
 }
 
 /**
@@ -83,23 +89,49 @@ interface CompilerInvocation {
   plan: BuildPlan;
 }
 
-const variantSupport = new Map<string, boolean>();
+const helpTexts = new Map<string, string>();
+
+function helpOf(compiler: string): string {
+  let text = helpTexts.get(compiler);
+  if (text === undefined) {
+    const help = cp.spawnSync(compiler, ["--help"], { env: toolchain.environment(), encoding: "utf8", timeout: 10000 });
+    text = help.stdout || "";
+    helpTexts.set(compiler, text);
+  }
+  return text;
+}
 
 /** True when this djinnc has the build variants (--debug, --release); an older one rejects them. */
 function knowsVariants(compiler: string): boolean {
-  let known = variantSupport.get(compiler);
-  if (known === undefined) {
-    const help = cp.spawnSync(compiler, ["--help"], { env: toolchain.environment(), encoding: "utf8", timeout: 10000 });
-    known = Boolean(help.stdout && help.stdout.includes("--release"));
-    variantSupport.set(compiler, known);
+  return helpOf(compiler).includes("--release");
+}
+
+/** The flags that make djinnc build what `plan` describes. An older djinnc knows only executables and .djlib files. */
+function outputFlags(compiler: string, plan: BuildPlan, options: BuildOptions): string[] {
+  const flags: string[] = [];
+  const knowsTypes = helpOf(compiler).includes("--type=");
+  if (knowsTypes) {
+    if (options.outputType) {
+      flags.push(`--type=${plan.outputType}`);
+    }
+  } else if (plan.outputType === "library") {
+    flags.push("--library");
+  } else if (plan.outputType !== "executable" || (options.outputType && plan.project?.outputType === "library")) {
+    throw new Error(`This djinnc cannot build a ${plan.outputType.replace("-", " ")}. Update the toolchain (Djinn: Update Toolchain).`);
   }
-  return known;
+  // said on the command line too: an older djinnc does not read 'target:' from djinn.proj
+  if (plan.target) {
+    flags.push("--target", plan.target);
+  } else if (options.machine && plan.project?.outputTarget) {
+    flags.push("--target", "native");
+  }
+  return flags;
 }
 
 function invocation(target: string, options: BuildOptions): CompilerInvocation {
   const info = options.info;
   const settings = toolchain.settings();
-  const plan = describe(target);
+  const plan = describe(target, options);
   const compiler = toolchain.compiler(info);
   if (!compiler) {
     throw new Error("djinnc was not found. Set djinn.compilerPath.");
@@ -111,7 +143,7 @@ function invocation(target: string, options: BuildOptions): CompilerInvocation {
   const debugLibDir = path.join(toolchain.libDir() || "", "debug");
   const libDir = options.debug && fs.existsSync(path.join(debugLibDir, "std.djlib")) ? debugLibDir : toolchain.libDir();
 
-  args.push(target, "-o", plan.program);
+  args.push(target, "-o", plan.output, ...outputFlags(compiler, plan, options));
   if (plan.isDirectory) {
     if (libDir && fs.existsSync(path.join(libDir, "std.djlib"))) {
       args.push("--lib-dir", libDir);
@@ -121,13 +153,17 @@ function invocation(target: string, options: BuildOptions): CompilerInvocation {
   } else if (std) {
     args.push("--std", "--std-dir", std);
   }
+  // another machine cannot link the host's std.djlib (it only lends its macros): the std is compiled from source
+  if (plan.target && plan.project?.usesStdLib && std && !args.includes("--std-dir")) {
+    args.push("--std-dir", std);
+  }
   if (runtime) {
     args.push("--runtime-dir", runtime);
   }
   if (runtimeLib) {
     args.push("--runtime-lib", runtimeLib);
   }
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && !plan.target) {
     args.push("--lld");
     // Import libraries of the native libraries (vulkan-1.lib) ship in the installed toolchain's native/ folder; a library
     // folder built in a checkout has no native/ next to it.
@@ -336,7 +372,7 @@ export async function emitIR(target: string, level: string, info?: ServerInfo, f
   const output = path.join(directory, plan.name);
   const flags: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === plan.program && args[i - 1] === "-o") {
+    if (args[i] === plan.output && args[i - 1] === "-o") {
       flags.push(output);
     } else if (args[i] !== "-g" && !/^-O[0-3sz]$/.test(args[i]) && args[i] !== "--lld") {
       flags.push(args[i]);

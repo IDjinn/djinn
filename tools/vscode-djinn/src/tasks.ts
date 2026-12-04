@@ -2,7 +2,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import * as build from "./build";
 import * as toolchain from "./toolchain";
-import { BuildMode, ServerInfo } from "./types";
+import { BuildMode, BuildOptions, OutputType, ServerInfo } from "./types";
 
 const MODES: BuildMode[] = ["build", "run", "check"];
 
@@ -40,7 +40,12 @@ async function ensureLibraries(target: string, info: ServerInfo | undefined): Pr
 }
 
 /** Builds, runs or checks the active project (or `explicitTarget`) in a shell task. */
-export async function runTask(mode: BuildMode, getInfo: () => Promise<ServerInfo | undefined>, explicitTarget?: string): Promise<void> {
+export async function runTask(
+  mode: BuildMode,
+  getInfo: () => Promise<ServerInfo | undefined>,
+  explicitTarget?: string,
+  overrides: Pick<BuildOptions, "outputType" | "machine"> = {}
+): Promise<void> {
   const target = toolchain.resolveTarget(explicitTarget);
   if (!target) {
     vscode.window.showWarningMessage("Open a Djinn file or folder first.");
@@ -56,14 +61,14 @@ export async function runTask(mode: BuildMode, getInfo: () => Promise<ServerInfo
   try {
     const info = await getInfo();
     await ensureLibraries(target, info);
-    build.ensureOutputDirectory(target, { mode, info });
-    line = build.commandLine(target, { mode, info });
+    build.ensureOutputDirectory(target, { ...overrides, mode, info });
+    line = build.commandLine(target, { ...overrides, mode, info });
   } catch (error) {
     vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
     return;
   }
   const task = new vscode.Task(
-    { type: "djinn", command: mode, target },
+    { type: "djinn", command: mode, target, ...overrides },
     firstFolder() || vscode.TaskScope.Workspace,
     `djinn ${mode}`,
     "djinn",
@@ -73,12 +78,17 @@ export async function runTask(mode: BuildMode, getInfo: () => Promise<ServerInfo
   task.presentationOptions = presentation;
   const execution = await vscode.tasks.executeTask(task);
   if (mode === "run") {
-    startAfterBuild(execution, target, firstFolder());
+    startAfterBuild(execution, target, firstFolder(), overrides);
   }
 }
 
 /** When the build task of a "run" ends successfully, starts the program it produced in its own task so its output stays visible. */
-function startAfterBuild(buildExecution: vscode.TaskExecution, target: string, folder: vscode.WorkspaceFolder | undefined): void {
+function startAfterBuild(
+  buildExecution: vscode.TaskExecution,
+  target: string,
+  folder: vscode.WorkspaceFolder | undefined,
+  overrides: BuildOptions
+): void {
   const listener = vscode.tasks.onDidEndTaskProcess((event) => {
     if (event.execution !== buildExecution) {
       return;
@@ -87,9 +97,9 @@ function startAfterBuild(buildExecution: vscode.TaskExecution, target: string, f
     if (event.exitCode !== 0) {
       return;
     }
-    const plan = build.describe(target);
-    if (plan.isLibrary) {
-      vscode.window.showWarningMessage("This project is a library (.djlib): it has no entry point to run.");
+    const plan = build.describe(target, overrides);
+    if (plan.notRunnable) {
+      vscode.window.showWarningMessage(plan.notRunnable);
       return;
     }
     const run = new vscode.Task(
@@ -107,6 +117,8 @@ function startAfterBuild(buildExecution: vscode.TaskExecution, target: string, f
 interface DjinnTaskDefinition extends vscode.TaskDefinition {
   command: BuildMode;
   target?: string;
+  outputType?: OutputType;
+  machine?: string;
 }
 
 /** A task that runs `runTask` inside a pseudoterminal so it can be listed and referenced from tasks.json. */
@@ -123,7 +135,7 @@ function customTask(
       onDidWrite: writer.event,
       onDidClose: closed.event,
       open: async () => {
-        await runTask(definition.command, getInfo, definition.target);
+        await runTask(definition.command, getInfo, definition.target, { outputType: definition.outputType, machine: definition.machine });
         closed.fire(0);
       },
       close: () => undefined,

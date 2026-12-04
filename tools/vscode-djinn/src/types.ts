@@ -10,12 +10,16 @@ export interface ServerInfo {
 
 export type BuildMode = "build" | "run" | "check";
 
+export type OutputType = "executable" | "library" | "static-library" | "shared-library" | "object";
+
 export interface ProjectManifest {
   dir: string;
   name?: string;
   outputFile?: string;
   outputDirectory?: string;
-  libraryMode: boolean;
+  outputType: OutputType;
+  /** The machine djinn.proj builds for; undefined for the host. */
+  outputTarget?: string;
   usesStdLib: boolean;
 }
 
@@ -23,6 +27,10 @@ export interface BuildOptions {
   mode?: BuildMode;
   debug?: boolean;
   info?: ServerInfo;
+  /** Builds this instead of what djinn.proj says. */
+  outputType?: OutputType;
+  /** Builds for this machine (native, wasm, web or a triple) instead of the one djinn.proj says. */
+  machine?: string;
 }
 
 export interface BuildPlan {
@@ -31,9 +39,14 @@ export interface BuildPlan {
   root: string;
   name: string;
   outputDirectory: string;
-  /** The file the build produces: an executable, or a `.djlib` for a library project. */
+  /** The file the build produces. */
   program: string;
-  isLibrary: boolean;
+  /** What `-o` is given: `program`, but for the web, where djinnc adds the `.js` itself. */
+  output: string;
+  outputType: OutputType;
+  target?: string;
+  /** Why the result cannot be run or debugged here; undefined when it can. */
+  notRunnable?: string;
 }
 
 export interface PerfRunner {

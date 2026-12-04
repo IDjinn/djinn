@@ -235,8 +235,8 @@ export class Android {
       return;
     }
     const plan = build.describe(target);
-    if (plan.isLibrary) {
-      vscode.window.showWarningMessage("This project is a library (.djlib): it has no entry point to run on a device.");
+    if (plan.outputType !== "executable") {
+      vscode.window.showWarningMessage(`This project's output is a ${plan.outputType.replace("-", " ")}: it has no app to run on a device.`);
       return;
     }
     await vscode.window.activeTextEditor?.document.save();

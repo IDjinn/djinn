@@ -161,11 +161,15 @@ struct Linker {
         if (options.gc_sections) {
             command.append(" --gc-sections");
         }
-        command.append(" -dynamic-linker \"");
-        command.append(loader);
-        command.append("\" \"");
-        command.append(crt);
-        command.append("/crt1.o\" \"");
+        if (options.output_kind == OutputKind.SHARED_LIBRARY) {
+            command.append(" -shared \"");
+        } else {
+            command.append(" -dynamic-linker \"");
+            command.append(loader);
+            command.append("\" \"");
+            command.append(crt);
+            command.append("/crt1.o\" \"");
+        }
         command.append(crt);
         command.append("/crti.o\" \"");
         command.append(object_path);
@@ -229,6 +233,53 @@ struct Linker {
         link_args.append("\"");
     }
 
+    // A static library: the program's object and those of its .djlib libraries, in one archive. lld-link writes the
+    // Windows format and ar the others (llvm-ar when cross-compiling); DJINN_AR names an ar of one's own.
+    public static unsafe i32 archive(Options* options, ptr<i8> object_path) {
+        mut ptr<i8> archiver = getenv("DJINN_AR");
+        mut bool coff = false;
+        if (archiver == null) {
+            if (Target.is_windows()) {
+                archiver = Process.env_or("DJINN_LLD_LINK", "lld-link");
+                coff = true;
+            } else if (Target.is_native()) {
+                archiver = "ar";
+            } else {
+                archiver = "llvm-ar";
+            }
+        }
+        // ar adds to an archive that exists
+        remove(options.output);
+        ByteBuffer* command = ByteBuffer.create();
+        if (Linker.is_windows()) {
+            command.append("\"");
+        }
+        command.append("\"");
+        command.append(archiver);
+        if (coff) {
+            command.append("\" /lib \"/out:");
+            command.append(options.output);
+            command.append("\"");
+        } else {
+            command.append("\" rcs \"");
+            command.append(options.output);
+            command.append("\"");
+        }
+        command.append(" \"");
+        command.append(object_path);
+        command.append("\"");
+        PointerList* objects = Library.objects();
+        for (mut i32 i = 0; i < objects.length; i = i + 1) {
+            command.append(" \"");
+            command.append((ptr<i8>)objects.get(i));
+            command.append("\"");
+        }
+        if (Linker.is_windows()) {
+            command.append("\"");
+        }
+        return Process.run(command.cstr());
+    }
+
     static i32 link_lld(Options* options, ptr<i8> object_path) {
         if (options.runtime_lib == null) {
             logger_error(Log.get(), "--lld needs --runtime-lib");
@@ -247,7 +298,9 @@ struct Linker {
         command.append(object_path);
         command.append("\" \"");
         command.append(options.runtime_lib);
-        if (options.windowed) {
+        if (options.output_kind == OutputKind.SHARED_LIBRARY) {
+            command.append("\" /dll /defaultlib:msvcrt /defaultlib:legacy_stdio_definitions");
+        } else if (options.windowed) {
             command.append("\" /subsystem:windows /entry:mainCRTStartup /defaultlib:msvcrt /defaultlib:legacy_stdio_definitions");
         } else {
             command.append("\" /subsystem:console /defaultlib:msvcrt /defaultlib:legacy_stdio_definitions");
@@ -525,7 +578,9 @@ struct Linker {
             command.append(" -Wl,-z,relro,-z,now,-z,noexecstack");
         }
         i32 output_length = strlen(options.output);
-        if (output_length > 3 && Strings.equals(options.output + (output_length - 3), 3, ".so")) {
+        if (options.output_kind == OutputKind.SHARED_LIBRARY) {
+            command.append(" -shared");
+        } else if (output_length > 3 && Strings.equals(options.output + (output_length - 3), 3, ".so")) {
             command.append(" -shared -Wl,-u,ANativeActivity_onCreate");
         }
         ByteBuffer* link_args = options.link_args;
@@ -614,13 +669,20 @@ struct Linker {
                 logger_warn(Log.get(), "--runtime-lib is not instrumented: build it with DJINN_SANITIZE=%s tools/build_runtime.sh to see errors inside the runtime", Linker.sanitize_list(options.sanitize));
             }
         }
+        bool shared = options.output_kind == OutputKind.SHARED_LIBRARY;
+        if (shared) {
+            command.append(" -shared");
+            if (!Target.is_windows()) {
+                command.append(" -fPIC");
+            }
+        }
         if (options.debug) {
             command.append(" -g");
         }
         if (Linker.is_windows()) {
             // printf and the other stdio functions are inline in the UCRT headers; this library exports them for objects
             command.append(" -Wl,/defaultlib:legacy_stdio_definitions");
-            if (options.windowed) {
+            if (options.windowed && !shared) {
                 command.append(" -Wl,/subsystem:windows,/entry:mainCRTStartup");
             }
             if (Linker.harden_level(options) == HardenLevel.STRICT) {
@@ -642,7 +704,7 @@ struct Linker {
                 command.append(" -Wl,-z,relro,-z,now,-z,noexecstack");
                 // a position independent executable, so ASLR moves the program too (not for a shared object)
                 ByteBuffer* user_args = options.link_args;
-                if (strstr(user_args.cstr(), "-shared") == null) {
+                if (!shared && strstr(user_args.cstr(), "-shared") == null) {
                     command.append(" -pie");
                 }
             }

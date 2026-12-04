@@ -106,8 +106,9 @@ export class DebugProvider implements vscode.DebugConfigurationProvider {
       await runTask(config.mode, this.getInfo, target);
       return undefined;
     }
-    if (build.describe(target).isLibrary) {
-      vscode.window.showWarningMessage("This project is a library (.djlib): it has no entry point to run or debug.");
+    const refused = build.describe(target).notRunnable;
+    if (refused) {
+      vscode.window.showWarningMessage(refused);
       return undefined;
     }
     const output = vscode.window.createOutputChannel("Djinn Build");
