@@ -1,6 +1,6 @@
 ## Grammar (EBNF)
 
-Reference for the syntax accepted by `djinnc`. Semantics and what the compiler supports in detail: `djinnc/SUBSET.md`.
+Reference for the syntax accepted by `djinnc`. Semantics are described in the documentation site (`docs/content/docs`).
 Keywords come from `djinnc/src/lexer/token_kind.djinn`; the parser is `djinnc/src/parser/`. Keep this file in sync when a
 syntax change lands.
 

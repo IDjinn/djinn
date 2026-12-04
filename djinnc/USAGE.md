@@ -116,7 +116,7 @@ explained in the docs page "Optimization & Build Flags" (`docs/content/docs/adva
 | `--show-async` | In the view modes, also show the compiler-generated async infrastructure (the entry `main` that starts the runtime and event loop, and the `__djinn_coro_*` wrappers). Hidden by default. |
 | `--async-threads=<n>` | Worker threads the compiled program starts with (default 0: the logical core count). At run time `DJINN_THREADS` and `threads=<n>` in `runtime.properties` override it. `[Runtime(threads = n)]` on `main` and `async-threads: n` in the `compiler:` section of `djinn.proj` set the compiled value too; precedence: this flag, then the attribute, then `djinn.proj`, then 0 (auto). See `djinnc/ASYNC_MODEL.md`. |
 | `--strict-externs` | An `extern` is visible only in the file that declares it. `internal extern` shares it with the files of the same namespace and `public extern` with every file. Off by default. |
-| `--no-async-elision` | Keep every `async` function a coroutine. By default an async function that can never suspend is compiled as a plain function and reported with warning `E6004` (see `djinnc/SUBSET.md`). |
+| `--no-async-elision` | Keep every `async` function a coroutine. By default an async function that can never suspend is compiled as a plain function and reported with warning `E6004` (see "Async / Await" in the documentation). |
 | `--emit-ast` | Print the AST (with `<line:col>`) to stdout and stop. |
 | `--version` | Print the compiler version. |
 | `--diagnostics-format=text\|json` | `text` (default) prints `file:line:column: error[E0000]: message`, then the source line with the reported span underlined (`^~~~`). `json` prints one object per line, with `end_column` and without the source line. |
@@ -216,12 +216,6 @@ djinnc program.djinn -o program --runtime-lib build/runtime/djinn_runtime.lib --
 
 On Windows, with `--lld`, the `-L<dir>` and `-l<name>` entries of `native-libs` are translated to `/libpath:<dir>` and
 `<name>.lib`. The POSIX `ld.lld` path has not been exercised yet.
-
-## Language subset
-
-djinnc only compiles the subset described in [SUBSET.md](SUBSET.md): functions, `extern` blocks, structs with
-methods and `this`, namespaces, pointers, `static`/`const`, `??` on pointers and the usual control flow. Generics,
-enums, `switch`, interfaces, async, exceptions and string interpolation are not supported yet.
 
 ## Testing
 
