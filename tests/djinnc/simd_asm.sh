@@ -91,7 +91,8 @@ build wasm-simd128 --target wasm32-unknown-unknown --features +simd128
 has mix i64x2.mul
 has table i8x16.swizzle
 has saturate i8x16.add_sat_u
-has average i8x16.avgr_u
+# avgr_u, or the same average spelled with shifts: it depends on the patch release of LLVM 21.
+has average "i8x16.avgr_u|i8x16.shr_u"
 has bits i8x16.bitmask
 
 build wasm --target wasm32-unknown-unknown
