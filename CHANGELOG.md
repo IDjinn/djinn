@@ -6,7 +6,9 @@
 - **Breaking:** pointer arithmetic (`p + i`, `p - i`, `++`, `--`, `+=`, `-=`) needs `unsafe` on every pointer, not only on raw ones (`E3052`). Safe code could read outside an object with `*(p + 1000)`.
 - **Breaking:** making a `T*` or `T*?` out of `void*`, a raw pointer or a pointer to another element type needs `unsafe`, by a cast or implicitly (`E3052`). Casts between integers of the same width, conversions to `void*` or to a raw pointer, and arguments of `extern` functions are unaffected.
 - **Breaking:** turning a byte pointer into text needs `unsafe` (`E3052`): the implicit conversion to `str` or `string`, a cast `(str)p`, and `$"{p}"`. The text is read up to a NUL byte the pointer may not have.
-- **Breaking:** `arr<T>.data` and `arr<T>.ptr()` are raw pointers (`ptr<T>`, `ptr<i8>` in the std). Reading through them, or making a `T*` of them, needs `unsafe`; an empty or zeroed array has nothing behind it.
+- **Breaking:** `arr<T>.data` and `arr<T>.ptr()` are raw pointers (`ptr<T>`, `ptr<i8>` in the std). Reading through them, or making a `T*` of them, needs `unsafe`; an empty or zeroed array has nothing behind it. `str.data` and `string.data` are raw pointers too.
+- **Breaking:** a `T*` no longer starts as null in safe code (`E3052`): a variable without a value, a zeroed or partial initializer and a constructor that leaves a `T*` field out need `unsafe`. Give a value, or declare it `T*?`.
+- **Breaking:** building `str`, `string`, `arr`, `slice` and the other std collections field by field, changing one of their fields or taking its address needs `unsafe` outside their own methods (`E3052`): their methods trust the pointer and the length. `[UnsafeFields]` asks the same for a struct of your own.
 
 ### Fixed
 - Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
