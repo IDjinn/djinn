@@ -1,6 +1,14 @@
 #include "runtime_internal.h"
 
 #ifdef _WIN32
+// _read and _write take at most INT_MAX bytes; a larger count truncated to 32 bits could become 0, read as end of file
+static unsigned int io_chunk(int64_t count)
+{
+    return count > INT32_MAX ? (unsigned int)INT32_MAX : (unsigned int)count;
+}
+#endif
+
+#ifdef _WIN32
 DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
 {
 #else
@@ -44,7 +52,7 @@ DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
             if (req->type == DJINN_IO_FILE_READ)
             {
 #ifdef _WIN32
-                req->result = _read(req->fd, req->buffer, (unsigned int)req->count);
+                req->result = _read(req->fd, req->buffer, io_chunk(req->count));
 #else
                 req->result = read(req->fd, req->buffer, (size_t)req->count);
 #endif
@@ -52,7 +60,7 @@ DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
             else if (req->type == DJINN_IO_FILE_WRITE)
             {
 #ifdef _WIN32
-                req->result = _write(req->fd, req->buffer, (unsigned int)req->count);
+                req->result = _write(req->fd, req->buffer, io_chunk(req->count));
 #else
                 req->result = write(req->fd, req->buffer, (size_t)req->count);
 #endif

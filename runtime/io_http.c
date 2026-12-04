@@ -180,6 +180,7 @@ static BOOL CALLBACK winhttp_load(PINIT_ONCE once, PVOID parameter, PVOID* conte
 
 static wchar_t* http_wide(const char* text, int64_t length)
 {
+    if (length > INT32_MAX) return NULL;
     const int needed = length > 0 ? MultiByteToWideChar(CP_UTF8, 0, text, (int)length, NULL, 0) : 0;
     wchar_t* wide = (wchar_t*)calloc((size_t)needed + 1, sizeof(wchar_t));
     if (wide && needed > 0) MultiByteToWideChar(CP_UTF8, 0, text, (int)length, wide, needed);

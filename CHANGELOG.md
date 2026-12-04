@@ -5,6 +5,14 @@
 ### Added
 - `[Dereferenceable(n)]` and `[DereferenceableOrNull(n)]` on pointer parameters and on the result of a function, `[NoUndef]` on parameters and results, and `[NoFree]` on pointer parameters. They are promises to the optimizer: a false one is undefined behaviour, and one the type cannot carry is dropped with a warning (`E8000`).
 - The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
+- `constexpr` evaluates `i128` and `u128`: arithmetic in every overflow mode, shifts up to 127 bits, bitwise operators, comparisons and conversions, with the same results as at run time. `%` on floats is evaluated too.
+
+### Fixed
+- A folded negative `i128` constant reached the program as a positive number, and an `i128` could not be initialized with a literal above the `i64` range.
+- An integer literal larger than 64 bits wrapped without a word; it is now error `E1003`.
+- `++` and `--` in a `constexpr` function ignored the overflow mode, and saturating `MIN / -1` was a compile error although it gives `MAX_VALUE` at run time.
+- `-0.0` and `0.0` are one key in a `map`: their hashes differed.
+- Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
 
 ### Changed
 - **Breaking:** pointer arithmetic (`p + i`, `p - i`, `++`, `--`, `+=`, `-=`) needs `unsafe` on every pointer, not only on raw ones (`E3052`). Safe code could read outside an object with `*(p + 1000)`.
