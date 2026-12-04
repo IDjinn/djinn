@@ -61,13 +61,15 @@ struct Library {
     // the same sections stored as `u32 raw size` + an LZ4 block; readers that do not know the kinds ignore them
     const i32 SECTION_INTERFACE_LZ4 = 5;
     const i32 SECTION_BITCODE_LZ4 = 6;
-    // only in libraries with procedural macros: the object the macro JIT loads instead of SECTION_OBJECT
+    // in libraries with procedural macros or built with a sanitizer: the object the macro JIT loads instead of SECTION_OBJECT
     const i32 SECTION_MACRO_OBJECT = 7;
     const i32 FLAG_STD = 1;
     // section checksums and the interface hash use the vectorizable text hash instead of FNV-1a (older libraries use FNV-1a)
     const i32 FLAG_TEXT_HASH = 2;
     // arithmetic without a suffix wraps in this library's code; libraries without the flag check it
     const i32 FLAG_OVERFLOW_WRAP = 4;
+    // the object is instrumented for the address or thread sanitizer, so only a linked program can run it
+    const i32 FLAG_SANITIZED = 8;
 
     public static bool active() {
         return library_loaded != 0;
@@ -129,7 +131,7 @@ struct Library {
         }
         ptr module = gen.clone_for_macros(options.dependencies);
         bool written = ObjectWriter.run_passes(module, (ptr)0, "globaldce")
-            && ObjectWriter.emit(module, path.cstr(), options.opt_level, LlvmConst.CODEGEN_OBJECT_FILE, false);
+            && ObjectWriter.emit_for_jit(module, path.cstr(), options.opt_level);
         LLVMDisposeModule(module);
         if (!written) {
             return false;
@@ -915,6 +917,9 @@ struct Library {
         if (options.overflow == OverflowDefault.WRAP) {
             flags = flags | (u32)Library.FLAG_OVERFLOW_WRAP;
         }
+        if (Sanitizer.instruments(options.sanitize)) {
+            flags = flags | (u32)Library.FLAG_SANITIZED;
+        }
         ptr<i8> bitcode = library_pending_bitcode;
         i32 bitcode_length = (i32)library_pending_bitcode_size;
         ptr<i8> macro_object = library_pending_macro_object;
@@ -1519,6 +1524,10 @@ struct Library {
         if (Target.is_native()) {
             Library.add_macro_object(data, length, object_offset, object_size);
         }
+        if (options.run && (Library.get_u32(data, 16) & (u32)Library.FLAG_SANITIZED) != 0) {
+            logger_error(Log.get(), "'%s' was built with --sanitize, which --run cannot execute (djinnc has no sanitizer runtime): build the library without it, or build an executable", path);
+            return -1;
+        }
         if (options.run || options.check_only) {
             Library.resident().push((ptr)(data + object_offset));
             Library.resident_sizes().push((ptr)(u64)object_size);
@@ -1681,6 +1690,9 @@ struct Library {
             needs_std = "yes";
         }
         Library.field(out, "needs std:  ", needs_std, strlen(needs_std));
+        if ((flags & (u32)Library.FLAG_SANITIZED) != 0) {
+            Library.field(out, "sanitized:  ", "yes", 3);
+        }
         PointerList* links = manifest.links;
         for (mut i32 l = 0; l < links.length; l = l + 1) {
             ptr<i8> link = (ptr<i8>)links.get(l);

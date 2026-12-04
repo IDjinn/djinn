@@ -18,6 +18,15 @@
 - `--target wasm -O2` failed to link `(f32)Math.sqrt((f64)x)`, so also the square root of `f32` lanes (undefined symbol `sqrtf`).
 - A program with very many generic instances no longer stops as early with `ast node capacity exceeded`: the compiler reserves room for about two million more syntax nodes.
 
+### Fixed
+- On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
+- `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
+- Linux arm64 and Android arm64: `--harden=standard` and `strict` marked the object as using BTI and PAC but emitted neither in the program's functions (#195).
+- Cross-compiling from Windows to Linux or Android left out the position independent code and the branch markers of the target (#195).
+- Linux: `--lld` now links a position independent executable at `--harden=basic` and above, links `-shared` objects, and has arm64 defaults; `-shared` with the runtime compiled from source links (#195).
+- Runtime: ThreadSanitizer reported a data race in the runtime itself when a program ended (#195).
+- Linux arm64: linking with `--lld`, and `--run`, failed with undefined `__aarch64_*` and `__clear_cache`; the runtime no longer needs libgcc for them (#195).
+
 ## [0.8.2] - 2026-12-04
 
 ### Added
