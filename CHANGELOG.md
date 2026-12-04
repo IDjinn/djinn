@@ -5,8 +5,19 @@
 ### Added
 - `djinn.proj` says what a project builds under `output:`: `type:` is `executable`, `library`, `static-library`, `shared-library` or `object` (`--type` on the command line), and `target:` the machine (`wasm`, `web` or a triple). The static, shared and object outputs are for foreign programs and expose their `[Export]` functions under C names. `library-mode: true` still builds a library; `djinnc new` writes `type:`.
 - VS Code: a `.djlib` opens as the report of `djinnc --inspect-lib`; **Djinn: Set Project Output...** and **Djinn: Build As...** choose the output type and machine, and tasks take `outputType` and `machine`.
+- `[Dereferenceable(n)]` and `[DereferenceableOrNull(n)]` on pointer parameters and on the result of a function, `[NoUndef]` on parameters and results, and `[NoFree]` on pointer parameters. They are promises to the optimizer: a false one is undefined behaviour, and one the type cannot carry is dropped with a warning (`E8000`).
+- `--cpu` names of AArch64 give their features (`sve`, `sve2`, `dotprod`, `i8mm`, ...) to `[Target]` checks and `std::simd`, as x86 names already did; before, only `neon` counted (#236).
+- Tests: a `std::simd` matrix over lane types and shapes against the Djinn bodies at `-O0`, `-O2`, x86-64-v2/v3 and WebAssembly (`tests/djinnc/simd_matrix.sh`), and assembly checks per target (`tests/djinnc/simd_asm.sh`).
 - The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
 - `constexpr` evaluates `i128` and `u128`: arithmetic in every overflow mode, shifts up to 127 bits, bitwise operators, comparisons and conversions, with the same results as at run time. `%` on floats is evaluated too.
+
+### Changed
+- **Breaking:** pointer arithmetic (`p + i`, `p - i`, `++`, `--`, `+=`, `-=`) needs `unsafe` on every pointer, not only on raw ones (`E3052`). Safe code could read outside an object with `*(p + 1000)`.
+- **Breaking:** making a `T*` or `T*?` out of `void*`, a raw pointer or a pointer to another element type needs `unsafe`, by a cast or implicitly (`E3052`). Casts between integers of the same width, conversions to `void*` or to a raw pointer, and arguments of `extern` functions are unaffected.
+- **Breaking:** turning a byte pointer into text needs `unsafe` (`E3052`): the implicit conversion to `str` or `string`, a cast `(str)p`, and `$"{p}"`. The text is read up to a NUL byte the pointer may not have.
+- **Breaking:** `arr<T>.data` and `arr<T>.ptr()` are raw pointers (`ptr<T>`, `ptr<i8>` in the std). Reading through them, or making a `T*` of them, needs `unsafe`; an empty or zeroed array has nothing behind it. `str.data` and `string.data` are raw pointers too.
+- **Breaking:** a `T*` no longer starts as null in safe code (`E3052`): a variable without a value, a zeroed or partial initializer and a constructor that leaves a `T*` field out need `unsafe`. Give a value, or declare it `T*?`.
+- **Breaking:** building `str`, `string`, `arr`, `slice` and the other std collections field by field, changing one of their fields or taking its address needs `unsafe` outside their own methods (`E3052`): their methods trust the pointer and the length. `[UnsafeFields]` asks the same for a struct of your own.
 
 ### Fixed
 - A folded negative `i128` constant reached the program as a positive number, and an `i128` could not be initialized with a literal above the `i64` range.
@@ -14,8 +25,11 @@
 - `++` and `--` in a `constexpr` function ignored the overflow mode, and saturating `MIN / -1` was a compile error although it gives `MAX_VALUE` at run time.
 - `-0.0` and `0.0` are one key in a `map`: their hashes differed.
 - Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
-
-### Fixed
+- The empty array literal `[]` no longer stops the program with "Size need be greater than zero".
+- `(str)bytes` and `(string)bytes` measure the text, as the implicit conversion does; before, the length was 0 and disposing the `string` freed a pointer it did not own.
+- At `-O0` on x86, a value holding three or more `bf16` (a `vector<bf16, 3>`) returned by a function and passed straight into a call could arrive with other lanes, a bug of the fast instruction selector of LLVM 21. Programs that use `bf16` are built without it (#236).
+- `--target wasm -O2` failed to link `(f32)Math.sqrt((f64)x)`, so also the square root of `f32` lanes (undefined symbol `sqrtf`).
+- A program with very many generic instances no longer stops as early with `ast node capacity exceeded`: the compiler reserves room for about two million more syntax nodes.
 - On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
 - `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
 - Linux arm64 and Android arm64: `--harden=standard` and `strict` marked the object as using BTI and PAC but emitted neither in the program's functions (#195).

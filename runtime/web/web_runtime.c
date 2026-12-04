@@ -775,6 +775,7 @@ double log10(double x) { return web_math1(M_LOG10, x); }
 double log2(double x) { return web_math1(M_LOG2, x); }
 double log1p(double x) { return web_math1(M_LOG1P, x); }
 double sqrt(double x) { return __builtin_sqrt(x); }
+float sqrtf(float x) { return __builtin_sqrtf(x); }
 double cbrt(double x) { return web_math1(M_CBRT, x); }
 double erf(double x) { return web_math1(M_ERF, x); }
 double erfc(double x) { return web_math1(M_ERFC, x); }
