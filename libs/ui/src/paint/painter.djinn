@@ -552,11 +552,132 @@ struct Painter {
         if (Texts.same(Dom.tag(id), "video")) {
             Painter.video(list, id, box, style, opacity, inner_width, inner_height);
         }
-        if (Texts.same(Dom.tag(id), "img")) {
+        if (Texts.same(Dom.tag(id), "img") && Dom.has_attr(id, "zoomable")) {
+            Painter.zoomable(list, id, box.left + box.border.left + box.padding.left, box.top + box.border.top + box.padding.top,
+                inner_width - box.padding.horizontal(), inner_height - box.padding.vertical(), style.border_radius, opacity);
+        } else if (Texts.same(Dom.tag(id), "img")) {
             Painter.picture(list, id, Dom.attr(id, "src"), false, style.object_fit, style.object_x, style.object_y,
                 box.left + box.border.left + box.padding.left, box.top + box.border.top + box.padding.top,
                 inner_width - box.padding.horizontal(), inner_height - box.padding.vertical(), style.border_radius, opacity);
         }
+    }
+
+    // An <img zoomable>: the whole picture in its box ('contain'), enlarged and moved as Zoom says and clipped to the box.
+    // While it rests enlarged, the part on the screen is decoded again from the picture itself, so it stays sharp.
+    static unsafe void zoomable(DisplayList* list, u32 id, f32 x, f32 y, f32 width, f32 height, f32 radius, f32 opacity) {
+        if (!(width >= (f32)1.0) || !(height >= (f32)1.0)) {
+            return;
+        }
+        str source = Dom.attr(id, "src");
+        mut u32 base = 0;
+        if (source.length > 0) {
+            base = Images.acquire(source, (u32)(width + (f32)0.5), (u32)(height + (f32)0.5));
+            Images.watch_as(base, id, false);
+        }
+        f32* place = &list.scratch[4000];
+        if (!Images.is_ready(base)
+            || !ImageFit.place(ImageFit.CONTAIN, (f32)0.5, (f32)0.5, (f32)Images.stored_width(base), (f32)Images.stored_height(base),
+                width, height, place)) {
+            Painter.picture(list, id, source, false, ImageFit.CONTAIN, (f32)0.5, (f32)0.5, x, y, width, height, radius, opacity);
+            return;
+        }
+        f32 content_width = place[2];
+        f32 content_height = place[3];
+        ZoomEntry* zoom = Zoom.laid(id, source, x + list.shift_x, y + list.shift_y, width, height, content_width, content_height,
+            (f32)Images.stored_width(base) / content_width);
+        f32 scale = zoom.scale;
+        f32 shown_width = content_width * scale;
+        f32 shown_height = content_height * scale;
+        f32 left = x + width / (f32)2.0 + zoom.x + zoom.swipe - shown_width / (f32)2.0;
+        f32 top = y + height / (f32)2.0 + zoom.y - shown_height / (f32)2.0;
+        mut u32 sharp = 0;
+        bool coarse = (f32)Images.width(base) < shown_width * (f32)0.95 && Images.width(base) < Images.stored_width(base);
+        if (scale > (f32)1.05 && coarse && !Images.is_given(base)) {
+            sharp = Painter.sharper(zoom, source, x, y, width, height, left, top, shown_width, shown_height,
+                (f32)Images.stored_width(base), (f32)Images.stored_height(base), Zoom.settled(id));
+        } else if (scale <= (f32)1.05) {
+            zoom.want_width = (f32)0.0;
+            zoom.shown_width = (f32)0.0;
+        }
+        list.clip_to(x, y, x + width, y + height);
+        mut f32 corner = (f32)0.0;
+        if (scale == (f32)1.0 && zoom.swipe == (f32)0.0 && content_width > width - (f32)0.5 && content_height > height - (f32)0.5) {
+            corner = radius;
+        }
+        u32 tint = DisplayList.gpu_color(0xFFFFFFFF, opacity);
+        mut f32 u0 = (f32)0.0;
+        mut f32 v0 = (f32)0.0;
+        mut f32 u1 = (f32)0.0;
+        mut f32 v1 = (f32)0.0;
+        Images.uv(base, &u0, &v0, &u1, &v1);
+        list.picture(left, top, shown_width, shown_height, corner, u0, v0, u1, v1, tint);
+        if (sharp != 0) {
+            f32* part = &list.scratch[4000];
+            Images.kept(sharp, part);
+            Images.uv(sharp, &u0, &v0, &u1, &v1);
+            list.picture(left + part[0] * shown_width, top + part[1] * shown_height, part[2] * shown_width, part[3] * shown_height,
+                (f32)0.0, u0, v0, u1, v1, tint);
+        }
+        list.restore_clip();
+    }
+
+    // The decode of the visible part to draw over an enlarged picture: the one for what shows now when it is there, else
+    // the last that arrived; 0 for none. A new one is asked for once the picture rests ('rests').
+    static unsafe u32 sharper(ZoomEntry* zoom, str source, f32 x, f32 y, f32 width, f32 height, f32 left, f32 top, f32 shown_width,
+        f32 shown_height, f32 stored_width, f32 stored_height, bool rests) {
+        // what of the picture is in the box, as fractions of it
+        f32 from_x = Px.max((f32)0.0, (x - left) / shown_width);
+        f32 from_y = Px.max((f32)0.0, (y - top) / shown_height);
+        f32 to_x = Px.min((f32)1.0, (x + width - left) / shown_width);
+        f32 to_y = Px.min((f32)1.0, (y + height - top) / shown_height);
+        f32 across = to_x - from_x;
+        f32 down = to_y - from_y;
+        if (rests && across > (f32)0.0 && down > (f32)0.0) {
+            f32 slack = (f32)0.001;
+            bool holds = zoom.want_width > (f32)0.0 && zoom.want_left <= from_x + slack && zoom.want_top <= from_y + slack
+                && zoom.want_left + zoom.want_width >= to_x - slack && zoom.want_top + zoom.want_height >= to_y - slack;
+            // the pixels it was asked at, for each pixel of the screen it is drawn with now
+            bool fine = holds && (zoom.want_across >= (u32)Px.min(zoom.want_width * shown_width * (f32)0.9, zoom.want_width * stored_width * (f32)0.9))
+                && zoom.want_width <= across * (f32)1.6 + slack && zoom.want_height <= down * (f32)1.6 + slack;
+            if (!fine) {
+                // an eighth more on every side, so a small move needs no new decode
+                f32 l = Px.max((f32)0.0, from_x - across / (f32)8.0);
+                f32 t = Px.max((f32)0.0, from_y - down / (f32)8.0);
+                f32 w = Px.min((f32)1.0, to_x + across / (f32)8.0) - l;
+                f32 h = Px.min((f32)1.0, to_y + down / (f32)8.0) - t;
+                // more pixels than the picture has, or than the atlas holds, would be of no use
+                mut f32 wide = Px.min(w * shown_width, w * stored_width);
+                mut f32 tall = Px.min(h * shown_height, h * stored_height);
+                f32 shrink = Px.min((f32)1.0, Px.min((f32)Images.most_width() / wide, (f32)Images.most_height() / tall));
+                zoom.want_left = l;
+                zoom.want_top = t;
+                zoom.want_width = w;
+                zoom.want_height = h;
+                zoom.want_across = (u32)(wide * shrink);
+                zoom.want_down = (u32)(tall * shrink);
+            }
+        }
+        if (zoom.want_width > (f32)0.0) {
+            u32 wanted = Images.acquire_region(source, zoom.want_across, zoom.want_down, zoom.want_left, zoom.want_top,
+                zoom.want_width, zoom.want_height);
+            if (Images.is_ready(wanted)) {
+                zoom.shown_left = zoom.want_left;
+                zoom.shown_top = zoom.want_top;
+                zoom.shown_width = zoom.want_width;
+                zoom.shown_height = zoom.want_height;
+                zoom.shown_across = zoom.want_across;
+                zoom.shown_down = zoom.want_down;
+                return wanted;
+            }
+        }
+        if (zoom.shown_width > (f32)0.0) {
+            u32 last = Images.acquire_region(source, zoom.shown_across, zoom.shown_down, zoom.shown_left, zoom.shown_top,
+                zoom.shown_width, zoom.shown_height);
+            if (Images.is_ready(last)) {
+                return last;
+            }
+        }
+        return 0;
     }
 
     // The content box of a <video>: the newest frame of its player, or the poster until there is one. A video is letterboxed

@@ -30,7 +30,7 @@ static __thread int djinn_dirty = 0;
 static __thread int djinn_save = 0;
 
 #define TOUCH_CAPACITY 64
-typedef struct { float x, y; int action; } djinn_touch_t;
+typedef struct { float x, y, x2, y2; int action, fingers; } djinn_touch_t;
 static __thread djinn_touch_t djinn_touches[TOUCH_CAPACITY];
 static __thread int djinn_touch_head = 0, djinn_touch_tail = 0;
 
@@ -210,9 +210,27 @@ static int32_t on_input(struct android_app* app, AInputEvent* event)
     if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
     int next = (djinn_touch_head + 1) % TOUCH_CAPACITY;
     if (next == djinn_touch_tail) return 1;
-    djinn_touches[djinn_touch_head].x = AMotionEvent_getX(event, 0);
-    djinn_touches[djinn_touch_head].y = AMotionEvent_getY(event, 0);
-    djinn_touches[djinn_touch_head].action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    int32_t full = AMotionEvent_getAction(event);
+    int action = full & AMOTION_EVENT_ACTION_MASK;
+    // a second finger that comes or goes is a move with two fingers or with the ones that stay
+    size_t leaving = (size_t)-1;
+    if (action == AMOTION_EVENT_ACTION_POINTER_UP)
+        leaving = (size_t)((full & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    if (action == AMOTION_EVENT_ACTION_POINTER_DOWN || action == AMOTION_EVENT_ACTION_POINTER_UP) action = AMOTION_EVENT_ACTION_MOVE;
+    djinn_touch_t touch = { 0.0f, 0.0f, 0.0f, 0.0f, action, 0 };
+    size_t count = AMotionEvent_getPointerCount(event);
+    for (size_t i = 0; i < count && touch.fingers < 2; i++) {
+        if (i == leaving) continue;
+        if (touch.fingers == 0) {
+            touch.x = AMotionEvent_getX(event, i);
+            touch.y = AMotionEvent_getY(event, i);
+        } else {
+            touch.x2 = AMotionEvent_getX(event, i);
+            touch.y2 = AMotionEvent_getY(event, i);
+        }
+        touch.fingers++;
+    }
+    djinn_touches[djinn_touch_head] = touch;
     djinn_touch_head = next;
     return 1;
 }
@@ -332,13 +350,17 @@ int djinn_android_present(const uint32_t* pixels, int width, int height)
     return 1;
 }
 
-// The next touch event: action 0 down, 1 up, 2 move, 3 cancel. 0 when the queue is empty.
-int djinn_android_next_touch(float* x, float* y, int* action)
+// The next touch event: action 0 down, 1 up, 2 move, 3 cancel; 'fingers' is how many are down (1 or 2, the first two),
+// (x, y) the first and (x2, y2) the second. 0 when the queue is empty.
+int djinn_android_next_touch(float* x, float* y, int* action, int* fingers, float* x2, float* y2)
 {
     if (djinn_touch_tail == djinn_touch_head) return 0;
     *x = djinn_touches[djinn_touch_tail].x;
     *y = djinn_touches[djinn_touch_tail].y;
     *action = djinn_touches[djinn_touch_tail].action;
+    *fingers = djinn_touches[djinn_touch_tail].fingers;
+    *x2 = djinn_touches[djinn_touch_tail].x2;
+    *y2 = djinn_touches[djinn_touch_tail].y2;
     djinn_touch_tail = (djinn_touch_tail + 1) % TOUCH_CAPACITY;
     return 1;
 }

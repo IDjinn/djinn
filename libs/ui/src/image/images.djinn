@@ -8,6 +8,7 @@ public extern "C" {
     u64 djinn_image_request_probe(i8* path);
     void djinn_image_polled_part(f32* part);
     u64 djinn_image_request_cover(i8* path, i32 width, i32 height, i32 slack, i32 anchor_x, i32 anchor_y);
+    u64 djinn_image_request_region(i8* path, i32 width, i32 height, f32 left, f32 top, f32 part_width, f32 part_height);
     u64 djinn_image_request_placeholder(i8* url, size_long length, i32 max_width, i32 max_height);
     void djinn_image_set_bounds(i32 width, i32 height);
     u64 djinn_image_request_bytes(u8* data, size_long size, i32 max_width, i32 max_height);
@@ -49,7 +50,9 @@ struct mut ImageEntry {
     u32 serial; // tells this request from an earlier one in the same slot
     bool crowded; // it was decoded but found no room: asked for again once there may be some
     u32 releases_then; // 'releases' when that happened
-    u32 crop; // 0: the whole picture; else only what 'cover' shows, 1 + anchor_x * 1001 + anchor_y (per mille)
+    // 0: the whole picture; only what 'cover' shows, 1 + anchor_x * 1001 + anchor_y (per mille); or a part of it, REGION
+    // with its left, top, width and height in 32767ths, 15 bits each
+    u64 crop;
     f32 crop_left; // the part of the picture the pixels hold, as fractions of it (once it arrived); four in a row
     f32 crop_top;
     f32 crop_width;
@@ -95,6 +98,8 @@ struct Images {
     const u32 SURE_SIDE = 4096; // the side every Vulkan device takes an image of: the atlas' limit until one says more
     const u32 PLACEHOLDER_SIDE = 1024; // the largest box a placeholder is enlarged for (it takes at most 384 px a side)
     const u32 ATLAS_STEP = 512; // the atlas grows in rows of this many
+    const u64 REGION = 1152921504606846976; // 2^60: marks the 'crop' of a part of a picture
+    const u32 PARTS = 32767;
     const u32 PROBE = 65535;
     const u32 SMALLEST = 64;
     const u32 HINT = 65536; // added to the wanted width of a placeholder's entry
@@ -238,14 +243,15 @@ struct Images {
         s.frame = s.frame + 1;
     }
 
-    static unsafe u32 hash_of(i8* data, u32 length, u32 width, u32 height, u32 crop) {
+    static unsafe u32 hash_of(i8* data, u32 length, u32 width, u32 height, u64 crop) {
         mut u32w h = 2166136261w;
         for (mut u32 i = 0; i < length; i = i + 1) {
             h = (h ^ (u32w)(u8)data[i]) * 16777619w;
         }
         h = (h ^ (u32w)width) * 16777619w;
         h = (h ^ (u32w)height) * 16777619w;
-        h = (h ^ (u32w)crop) * 16777619w;
+        h = (h ^ (u32w)(u32)(crop & (u64)4294967295)) * 16777619w;
+        h = (h ^ (u32w)(u32)(crop >> 32)) * 16777619w;
         return (u32)h;
     }
 
@@ -261,7 +267,7 @@ struct Images {
         return ((v + 63) / 64) * 64;
     }
 
-    static unsafe u32 find(ImageSystem* s, i8* key, u32 length, u32 width, u32 height, u32 crop) {
+    static unsafe u32 find(ImageSystem* s, i8* key, u32 length, u32 width, u32 height, u64 crop) {
         u32 hash = Images.hash_of(key, length, width, height, crop);
         for (mut u32 i = 0; i < s.capacity; i = i + 1) {
             ImageEntry* e = &s.entries[i];
@@ -342,7 +348,39 @@ struct Images {
             Images.bucket(height, Images.most_height()), 0);
     }
 
-    static unsafe u32 acquire_from(str source, u8* data, u32 length, u32 w, u32 h, u32 crop) {
+    // The part of the picture at left, top of part_width x part_height (fractions of it), for width x height px on the
+    // screen: what a zoomed view asks for to stay sharp. 'uv' spans the part held, 'kept' tells where it is.
+    public static unsafe u32 acquire_region(str source, u32 width, u32 height, f32 left, f32 top, f32 part_width, f32 part_height) {
+        u64 w = Images.step_up((u64)width, (u64)Images.most_width());
+        u64 h = Images.step_up((u64)height, (u64)Images.most_height());
+        u64 crop = Images.REGION | (Images.parts(left) << 45) | (Images.parts(top) << 30) | (Images.parts(part_width) << 15)
+            | Images.parts(part_height);
+        return Images.acquire_from(source, (u8*)0, 0, (u32)w, (u32)h, crop);
+    }
+
+    static u64 parts(f32 fraction) {
+        return (u64)(Images.inside(fraction) * (f32)Images.PARTS + (f32)0.5);
+    }
+
+    static f32 fraction(u64 crop, u32 shift) {
+        return (f32)(u32)((crop >> shift) & (u64)Images.PARTS) / (f32)Images.PARTS;
+    }
+
+    // Where the pixels of a ready picture are in the whole picture: left, top, width and height as fractions of it.
+    public static unsafe void kept(u32 handle, f32* part) {
+        ImageEntry* e = &Images.system().entries[handle - 1];
+        part[0] = e.crop_left;
+        part[1] = e.crop_top;
+        part[2] = e.crop_width;
+        part[3] = e.crop_height;
+    }
+
+    // Whether the bytes of this picture came from the program, so no other decode of it can be asked for by its name.
+    public static unsafe bool is_given(u32 handle) {
+        return handle != 0 && Images.system().entries[handle - 1].given;
+    }
+
+    static unsafe u32 acquire_from(str source, u8* data, u32 length, u32 w, u32 h, u64 crop) {
         ImageSystem* s = Images.system();
         u32 found = Images.find(s, source.data, source.length, w, h, crop);
         if (found != 0) {
@@ -382,9 +420,12 @@ struct Images {
         e.ticket = 0;
         if (data != (u8*)0) {
             e.ticket = djinn_image_request_bytes(data, (size_long)length, ask_w, ask_h);
+        } else if (crop >= Images.REGION) {
+            e.ticket = djinn_image_request_region(e.key, ask_w, ask_h, Images.fraction(crop, 45), Images.fraction(crop, 30),
+                Images.fraction(crop, 15), Images.fraction(crop, 0));
         } else if (crop != 0) {
-            e.ticket = djinn_image_request_cover(e.key, ask_w, ask_h, (i32)Images.STEP - 1, (i32)((crop - 1) / 1001),
-                (i32)((crop - 1) % 1001));
+            e.ticket = djinn_image_request_cover(e.key, ask_w, ask_h, (i32)Images.STEP - 1, (i32)((u32)(crop - 1) / 1001),
+                (i32)((u32)(crop - 1) % 1001));
         } else {
             e.ticket = djinn_image_request_file(e.key, ask_w, ask_h);
         }

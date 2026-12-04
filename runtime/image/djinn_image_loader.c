@@ -49,6 +49,8 @@ typedef struct job {
     int slack;
     int anchor_x;
     int anchor_y;
+    int region;
+    float asked[4]; // the part of a region request: left, top, width, height
     float part[4];
     int cancelled;
     int probe;
@@ -139,6 +141,9 @@ static void run(job* item)
         else if (item->cover)
             item->pixels = djinn_image_decode_cover(data, size, item->max_width, item->max_height, item->slack, item->anchor_x,
                 item->anchor_y, item->bound_width, item->bound_height, &item->width, &item->height, item->part);
+        else if (item->region)
+            item->pixels = djinn_image_decode_region(data, size, item->max_width, item->max_height, item->asked[0], item->asked[1],
+                item->asked[2], item->asked[3], item->bound_width, item->bound_height, &item->width, &item->height, item->part);
         else
             item->pixels = djinn_image_decode_within(data, size, item->max_width, item->max_height, item->bound_width,
                 item->bound_height, &item->width, &item->height);
@@ -254,6 +259,26 @@ uint64_t djinn_image_request_cover(const char* path, int width, int height, int 
     item->slack = slack;
     item->anchor_x = anchor_x;
     item->anchor_y = anchor_y;
+    return enqueue(item);
+}
+
+uint64_t djinn_image_request_region(const char* path, int width, int height, float left, float top, float part_width,
+    float part_height)
+{
+    if (path == NULL || width <= 0 || height <= 0) return 0;
+    job* item = (job*)calloc(1, sizeof(job));
+    size_t length = strlen(path) + 1;
+    char* copy = (char*)malloc(length);
+    if (!item || !copy) { free(item); free(copy); return 0; }
+    memcpy(copy, path, length);
+    item->path = copy;
+    item->max_width = width;
+    item->max_height = height;
+    item->region = 1;
+    item->asked[0] = left;
+    item->asked[1] = top;
+    item->asked[2] = part_width;
+    item->asked[3] = part_height;
     return enqueue(item);
 }
 
@@ -373,7 +398,7 @@ uint64_t djinn_image_poll(int* status, int* width, int* height, int* stored_widt
     *stored_width = item->stored_width;
     *stored_height = item->stored_height;
     *pixels = item->pixels;
-    if (item->cover && item->status == 1) {
+    if ((item->cover || item->region) && item->status == 1) {
         memcpy(polled_part, item->part, sizeof(polled_part));
     } else {
         polled_part[0] = polled_part[1] = 0.0f;
