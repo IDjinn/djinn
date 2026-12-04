@@ -6,23 +6,27 @@ namespace vulkan;
 
 // SPIR-V of the UI pipeline, assembled by the spirv!{} macro at compile time (no shader compiler is needed).
 //
-//   vertex   in: vec2 position (px), vec2 uv, vec4 color    push constant: vec2 viewport (px)
+//   vertex   in: vec2 position (px), vec2 uv, vec4 color    push constant: vec2 viewport (px), vec2 atlas (px)
 //            gl_Position = (position / viewport * 2 - 1, 0, 1)      (Vulkan clip space: +y is down, like the tree)
 //   fragment out = color * texture(atlas, uv)  (the atlas is one RGBA8 image: glyphs are white with their coverage as alpha)
+// The sampler is bilinear, for pictures drawn at other sizes. Above row 1024 (Fonts.GLYPH_ROWS: the glyphs and the solid
+// block) uv is first moved to the middle of its texel, so text is the nearest texel also while it is transformed.
 struct Shaders {
     public static unsafe Words vertex() {
         return spirv!{
             Capability Shader;
             MemoryModel Logical GLSL450;
-            EntryPoint Vertex %main "main" %in_pos %in_uv %in_color %out_uv %out_color %out_position;
+            EntryPoint Vertex %main "main" %in_pos %in_uv %in_color %out_uv %out_color %out_atlas %out_position;
             Decorate %out_position BuiltIn Position;
             Decorate %in_pos Location 0;
             Decorate %in_uv Location 1;
             Decorate %in_color Location 2;
             Decorate %out_uv Location 0;
             Decorate %out_color Location 1;
+            Decorate %out_atlas Location 2;
             Decorate %block Block;
             MemberDecorate %block 0 Offset 0;
+            MemberDecorate %block 1 Offset 8;
             %void = TypeVoid;
             %fn = TypeFunction %void;
             %float = TypeFloat 32;
@@ -30,7 +34,8 @@ struct Shaders {
             %v4 = TypeVector %float 4;
             %int = TypeInt 32 1;
             %zero_int = Constant %int 0;
-            %block = TypeStruct %v2;
+            %one_int = Constant %int 1;
+            %block = TypeStruct %v2 %v2;
             %push_pointer = TypePointer PushConstant %block;
             %push = Variable %push_pointer PushConstant;
             %push_v2 = TypePointer PushConstant %v2;
@@ -43,6 +48,7 @@ struct Shaders {
             %in_color = Variable %in_v4 Input;
             %out_uv = Variable %out_v2 Output;
             %out_color = Variable %out_v4 Output;
+            %out_atlas = Variable %out_v2 Output;
             %out_position = Variable %out_v4 Output;
             %two = Constant %float 2.0;
             %one = Constant %float 1.0;
@@ -54,6 +60,9 @@ struct Shaders {
             Store %out_uv %uv;
             %color = Load %v4 %in_color;
             Store %out_color %color;
+            %atlas_chain = AccessChain %push_v2 %push %one_int;
+            %atlas = Load %v2 %atlas_chain;
+            Store %out_atlas %atlas;
             %chain = AccessChain %push_v2 %push %zero_int;
             %size = Load %v2 %chain;
             %px = CompositeExtract %float %pos 0;
@@ -77,10 +86,11 @@ struct Shaders {
         return spirv!{
             Capability Shader;
             MemoryModel Logical GLSL450;
-            EntryPoint Fragment %main "main" %in_uv %in_color %out_color;
+            EntryPoint Fragment %main "main" %in_uv %in_color %in_atlas %out_color;
             ExecutionMode %main OriginUpperLeft;
             Decorate %in_uv Location 0;
             Decorate %in_color Location 1;
+            Decorate %in_atlas Location 2;
             Decorate %out_color Location 0;
             Decorate %texture DescriptorSet 0;
             Decorate %texture Binding 0;
@@ -98,13 +108,31 @@ struct Shaders {
             %texture = Variable %tex_ptr UniformConstant;
             %in_uv = Variable %in_v2 Input;
             %in_color = Variable %in_v4 Input;
+            %in_atlas = Variable %in_v2 Input;
             %out_color = Variable %out_v4 Output;
+            %bool = TypeBool;
+            %b2 = TypeVector %bool 2;
+            %uint = TypeInt 32 0;
+            %u2 = TypeVector %uint 2;
+            %half = Constant %float 0.5;
+            %glyph_rows = Constant %float 1024.0;
             %main = Function %void None %fn;
             %entry = Label;
             %uv = Load %v2 %in_uv;
             %color = Load %v4 %in_color;
             %si = Load %sampled %texture;
-            %texel = ImageSampleImplicitLod %v4 %si %uv;
+            %atlas = Load %v2 %in_atlas;
+            %at = FMul %v2 %uv %atlas;
+            %whole = ConvertFToU %u2 %at;
+            %corner = ConvertUToF %v2 %whole;
+            %halves = CompositeConstruct %v2 %half %half;
+            %center = FAdd %v2 %corner %halves;
+            %snapped = FDiv %v2 %center %atlas;
+            %row = CompositeExtract %float %at 1;
+            %glyph = FOrdLessThan %bool %row %glyph_rows;
+            %both = CompositeConstruct %b2 %glyph %glyph;
+            %point = Select %v2 %both %snapped %uv;
+            %texel = ImageSampleImplicitLod %v4 %si %point;
             %result = FMul %v4 %color %texel;
             Store %out_color %result;
             Return;
