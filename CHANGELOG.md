@@ -17,8 +17,6 @@
 - At `-O0` on x86, a value holding three or more `bf16` (a `vector<bf16, 3>`) returned by a function and passed straight into a call could arrive with other lanes, a bug of the fast instruction selector of LLVM 21. Programs that use `bf16` are built without it (#236).
 - `--target wasm -O2` failed to link `(f32)Math.sqrt((f64)x)`, so also the square root of `f32` lanes (undefined symbol `sqrtf`).
 - A program with very many generic instances no longer stops as early with `ast node capacity exceeded`: the compiler reserves room for about two million more syntax nodes.
-
-### Fixed
 - On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
 - `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
 - Linux arm64 and Android arm64: `--harden=standard` and `strict` marked the object as using BTI and PAC but emitted neither in the program's functions (#195).
