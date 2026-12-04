@@ -5,6 +5,7 @@
 ### Added
 - `--cpu` names of AArch64 give their features (`sve`, `sve2`, `dotprod`, `i8mm`, ...) to `[Target]` checks and `std::simd`, as x86 names already did; before, only `neon` counted (#236).
 - Tests: a `std::simd` matrix over lane types and shapes against the Djinn bodies at `-O0`, `-O2`, x86-64-v2/v3 and WebAssembly (`tests/djinnc/simd_matrix.sh`), and assembly checks per target (`tests/djinnc/simd_asm.sh`).
+- The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
 
 ### Fixed
 - At `-O0` on x86, a value holding three or more `bf16` (a `vector<bf16, 3>`) returned by a function and passed straight into a call could arrive with other lanes, a bug of the fast instruction selector of LLVM 21. Programs that use `bf16` are built without it (#236).
