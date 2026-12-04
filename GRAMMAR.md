@@ -273,6 +273,28 @@ must land in an operand or a local of the region (`E7008`). `after_commit` runs 
 error and cannot leave it (`E7011`). `cooperative` only forbids suspension. `--obligations[=json]` lists every guarantee
 with its provenance and the inferred effects.
 
+### Attribute promises
+
+An attribute is a promise to the optimizer, and a false one is undefined behavior. The compiler warns (`W8006`; an error,
+`E8006`, with `--verify-attrs`) when it can show that one is false:
+
+| Attribute | Reported when |
+|---|---|
+| `[Const]` | the function reads memory it was given (also a field through `this`) or a mutable global |
+| `[NoRecurse]` | a cycle of direct calls leads back to the function |
+| `[NoFree]` | it frees (or reallocates) memory that existed before the call |
+| `[NoReturn]` | a `return`, a `throw` or the end of the body is reached on a path that cannot fail to continue |
+| `[ReadOnly]` parameter | the memory behind it is written |
+| `[WriteOnly]` parameter | the memory behind it is read |
+| `[NonNull]` parameter | `null` is passed for it, or the function tests it against `null` (`==`, `!=`, `??`) |
+| `[NonNull]` function | it returns `null` |
+| `[Restrict]` parameter | the same pointer is passed for it and another pointer parameter of a callee that may write |
+
+The writes, `io` and suspensions of `[Pure]` and `[Const]` stay errors without any flag (`E7003`). The check reports only
+what it can show: an operation written in the function, or one that every call of a callee performs. No warning is not a
+proof that the promise holds (aliases kept in locals, function values, interface calls and code of libraries are not
+followed).
+
 ### Native errors (`[NativeError]`)
 
 `[NativeError(detect = <condition on result>, capture = errno | last_error | return_code)]` on an `extern "C"` function

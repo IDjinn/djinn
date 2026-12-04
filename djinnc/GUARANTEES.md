@@ -59,6 +59,7 @@ O update guardado gerado de `require` + `writes` (§6.2) sai do compilador. A pa
 | `invariant(cond);` | No corpo do struct; checado no retorno de todo método e construtor não estático e não privado; só métodos do struct gravam seus campos `mut` ou o constroem com inicializador | E7002 |
 | Effects | `writes`, `io`, `suspends`, `unknown`, inferidos por ponto fixo; `extern` sem `[Effects]` é `unknown`, salvo funções C conhecidas e atributos que já descrevem o extern (`[Foldable]`, alocadores, cópias de memória); a `.djlib` grava os effects das funções que compila | — |
 | `[Pure]` / `[Const]` | Verificados: nenhum effect | E7003 |
+| `[Const]` (leituras), `[NoRecurse]`, `[NoFree]`, `[NoReturn]`, `[ReadOnly]`, `[WriteOnly]`, `[NonNull]`, `[Restrict]` | Reportados quando comprovadamente falsos (`PromiseAudit`) | W8006, E8006 com `--verify-attrs` |
 | `[Effects(...)]` | Declaração num `extern`; teto auditado numa função com corpo | E7004 |
 | Cláusulas sem effects | Uma cláusula só chama funções sem effects | E7009 |
 | `--obligations[=json]` | Lista cada obrigação com proveniência (`checked`, `observed`, `ignored`, `proved`, `enforced`) e os effects inferidos de cada função do programa | — |

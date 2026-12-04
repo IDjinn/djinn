@@ -1,6 +1,6 @@
 # Djinn libraries (`.djlib`)
 
-A `.djlib` is a single file with the compiled object, the Djinn interface of the library (a compact token stream, never source text) and the optimizable bitcode of its small functions, so consumers keep the
+A `.djlib` is a single file with the compiled object, the Djinn interface of the library (a compact token stream, never source text) and the optimizable bitcode of its small and `[ForceInline]` functions, so consumers keep the
 full language semantics (macros, attributes, generics, constexpr, reflection) instead of only seeing symbols.
 
 ## CLI
@@ -39,8 +39,30 @@ compiler:
   ]
 ```
 
-A library can be built on another one. A `.djlib` has no dependency list, so the final program lists all of them.
+A library can be built on another one (see Library dependencies).
 Import a library after `namespace`: an `import` above it does not expose the names.
+
+## Library dependencies
+
+A library records the libraries it was built on: every one named by `--lib` or `libs:` while building it, except `std`
+(the header flag for `--std` covers it). Each record is the name of the library (the base name of its file when it was
+built) and the hash of its interface. A consumer names the libraries it uses and the compiler loads what they were built
+on, each once and before the library that needs it, so listing them all in `libs:` still works, in any order.
+
+A dependency is looked for among the libraries asked for, then next to the library that needs it, in `--lib-dir`
+(default `build/libs`) and in the installed toolchain; while cross-compiling `<dir>/<triple>/` is preferred, and the host
+build above it serves a library that only lends its macros. Errors:
+
+- the library is not found: `'a.djlib' needs the library 'b', which was not found ...`;
+- the library found has another interface than the one `a` was built against: `... was built against another interface of
+  the library 'b' than 'b.djlib' has; build 'a.djlib' again`. Changing the body of an ordinary function keeps the
+  interface; changing a declaration, a generic body or a macro does not;
+- the dependency was written by another major.minor compiler version: the version policy message, followed by
+  `'b.djlib' is needed by 'a.djlib'`;
+- a library that would be built on itself, directly or through others: `library dependency cycle: b -> a -> b`.
+
+Libraries written before the record existed list no dependency and load as before. For `--target web`, a dependency that
+has JavaScript bindings (`libs/<name>/js`) is not loaded as a `.djlib`: the program lists it in `libs:` as before.
 
 ## Language version
 
@@ -94,12 +116,12 @@ Section table: one 32 byte entry per section: `u32 kind, u32 pad, u64 offset, u6
 
 | Kind | Section | Content |
 |---|---|---|
-| 1 | manifest | `u32 len + name`, `u32 len + target triple`, file count, then `u32` link count and that many `u32 len + text` link arguments |
+| 1 | manifest | `u32 len + name`, `u32 len + target triple`, file count, `u32` link count and that many `u32 len + text` link arguments, then the fields appended since (platforms, IEEE 754 revision, contracts mode, effects, language and features, and the dependencies: `u32` count, each `u32 len + name` and `u64` interface hash). A manifest that ends early has the later fields absent |
 | 2 | interface | binary token stream, see below |
 | 3 | object | native object file |
 | 5 | interface, compressed | `u32 raw size` + an LZ4 block that decodes to the interface section (written instead of kind 2 when smaller) |
 | 6 | bitcode, compressed | same for the bitcode section (instead of kind 4) |
-| 4 | bitcode | LLVM bitcode of the small, self-contained exported functions (see below), always written in library mode. Readers that do not know the kind ignore it |
+| 4 | bitcode | LLVM bitcode of the self-contained exported functions that are small or `[ForceInline]` (see below), always written in library mode. Readers that do not know the kind ignore it |
 | 7 | macro object | native object file the procedural macro JIT loads instead of kind 3; only in native libraries that declare procedural macros |
 
 The format version stays 1. A library whose interface is the older minified text (no `DJI1` magic) is rejected with a message to build it again; a file with a greater version is rejected as unsupported. The interface is the token stream of the declarations, not text. It starts with the magic `DJI1` and holds, as varints:
@@ -147,11 +169,17 @@ A library project lists the system libraries it needs as quoted lines in its `dj
 ## Bitcode and cross-library inlining
 
 Every library stores a bitcode section, whatever its optimization level and with or without `-g`: a copy of the module
-before optimization, with debug info and the `-g` stack-trace instrumentation removed, where only the small exported functions keep their bodies (at most 60 instructions, no
+before optimization, with debug info and the `-g` stack-trace instrumentation removed, where only the small exported functions (at most 60 instructions) and the exported functions marked
+`[ForceInline]` (of any size) keep their bodies (no
 coroutines, no `main` or `__djinn_*`, and nothing that touches non constant library-private data or private functions).
 Everything else is a declaration, and what no kept body uses (string constants, prototypes) is dropped, so the section stays
 small and is the same with or without `-g`. The shared instances those bodies refer to are `weak_odr` in the object, so
 it keeps them even when its own optimizer inlined every use.
+
+A `[ForceInline]` function whose body cannot leave the library (a coroutine, or a reference to a symbol internal to the
+object) is dropped from the section like any other, and building the library warns about it. Only the attribute written in
+the source counts (it is recorded as the function attribute `djinn-force-inline`), not the `alwaysinline` the compiler adds
+on its own. Libraries built before this keep large functions out of the section until they are built again.
 
 When a consumer compiles with `-O1` or higher (not `--tiered`; `-g` is fine), it parses each bitcode section into its own
 LLVM context, marks the function bodies `available_externally` and links them into the program module. The
@@ -178,7 +206,6 @@ LLVM), a warning is printed and the library is used without inlining. `--inspect
 - Reflection synergy: a reflection section with the type/attribute tables so `--inspect-lib` lists reflected types,
   fields and attributes, and registry-style lookups across several libraries.
 
-- Library depending on other libraries (manifest has no dependency list; header bytes 112..127 are reserved for it).
 - Per-function dead stripping of the std object (it is linked whole).
 - `.djni` interface-only files.
 - Static variable initializers and global constructors across libraries (header globals are declarations only).
