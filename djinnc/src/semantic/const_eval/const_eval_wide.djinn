@@ -1,0 +1,319 @@
+namespace djinnc;
+
+// An i128 or u128 value is two words: 'ri' holds the low 64 bits and 'rh' the high ones. 'rh' is only meaningful
+// right after a value of a 128-bit shape was evaluated; narrower values leave it alone.
+impl ConstEval {
+    i128w whole(i32 shape) {
+        if (ConstEval.wide(shape)) {
+            return ((i128w)this.rh << 64) | (i128w)(u128w)(u64w)this.ri;
+        }
+        if (ConstEval.is_wide_unsigned(shape)) {
+            return (i128w)(u128w)(u64w)this.ri;
+        }
+        return (i128w)this.ri;
+    }
+
+    void set_whole(i128w value) {
+        this.ri = (i64w)value;
+        this.rh = (i64w)(value >> 64);
+        this.rf = 0.0;
+    }
+
+    unsafe void load_slot(i32 index) {
+        this.ri = this.ints[index];
+        this.rh = this.highs[index];
+        this.rf = this.floats[index];
+    }
+
+    unsafe void store_slot(i32 index) {
+        this.ints[index] = this.ri;
+        this.highs[index] = this.rh;
+        this.floats[index] = this.rf;
+    }
+
+    public void load_constant(LocalVariable* variable) {
+        this.ri = variable.const_int;
+        this.rh = variable.const_high;
+        this.rf = variable.const_float;
+    }
+
+    static i128w smallest(i32 shape) {
+        if ((shape & ConstEval.SIGNED) == 0) {
+            return 0;
+        }
+        return (i128w)0 - ((i128w)1 << ((shape & 255) - 1));
+    }
+
+    // The all-ones pattern of u128 is -1 here.
+    static i128w largest(i32 shape) {
+        i32 bits = shape & 255;
+        if ((shape & ConstEval.SIGNED) != 0) {
+            return ((i128w)1 << (bits - 1)) - 1;
+        }
+        if (bits >= 128) {
+            return (i128w)0 - 1;
+        }
+        return ((i128w)1 << bits) - 1;
+    }
+
+    bool is_minimum(i32 shape) {
+        return (shape & ConstEval.SIGNED) != 0 && this.whole(shape) == ConstEval.smallest(shape);
+    }
+
+    // Whether the current value, of shape 'from', is representable in 'to'.
+    bool result_fits(i32 from, i32 to) {
+        i128w value = this.whole(from);
+        i32 bits = to & 255;
+        bool is_signed = (to & ConstEval.SIGNED) != 0;
+        bool above_signed_range = ConstEval.wide(from) && (from & ConstEval.SIGNED) == 0 && value < 0;
+        if (above_signed_range) {
+            return !is_signed && bits >= 128;
+        }
+        if (value < 0) {
+            return is_signed && value >= ConstEval.smallest(to);
+        }
+        if (bits >= 128) {
+            return true;
+        }
+        return value <= ConstEval.largest(to);
+    }
+
+    // A constant index or offset as an i64, clamped so that an out of range 128-bit value stays out of range.
+    public i64 offset_value(i32 shape) {
+        if (!ConstEval.wide(shape)) {
+            return this.ri;
+        }
+        if (this.result_fits(shape, ConstEval.SIGNED | 64)) {
+            return this.ri;
+        }
+        if ((shape & ConstEval.SIGNED) != 0 && this.rh < 0) {
+            return ConstEval.minimum(ConstEval.SIGNED | 64);
+        }
+        return ConstEval.maximum(ConstEval.SIGNED | 64);
+    }
+
+    f64 operand_to_float(i32 shape) {
+        if (!ConstEval.wide(shape)) {
+            return ConstEval.int_to_float(this.ri, shape);
+        }
+        if ((shape & ConstEval.SIGNED) != 0) {
+            return (f64)this.whole(shape);
+        }
+        return (f64)(u128w)this.whole(shape);
+    }
+
+    void convert_wide(i32 from, i32 to) {
+        bool from_float = (from & ConstEval.FLOAT) != 0;
+        if ((to & ConstEval.FLOAT) != 0) {
+            if (!from_float) {
+                // f32 is rounded once, straight from the integer
+                if ((to & 255) != 32) {
+                    this.rf = this.operand_to_float(from);
+                } else if ((from & ConstEval.SIGNED) != 0) {
+                    this.rf = (f64)(f32)this.whole(from);
+                } else {
+                    this.rf = (f64)(f32)(u128w)this.whole(from);
+                }
+            } else if ((to & 255) == 32) {
+                this.rf = (f64)(f32)this.rf;
+            }
+            return;
+        }
+        if (from_float) {
+            if ((to & 255) == 1) {
+                this.ri = ConstEval.flag(this.rf != 0.0);
+                return;
+            }
+            if (!ConstEval.fits(this.rf, to)) {
+                this.set_whole(0);
+            } else if ((to & ConstEval.SIGNED) != 0) {
+                this.set_whole((i128w)this.rf);
+            } else {
+                this.set_whole((i128w)(u128w)this.rf);
+            }
+            return;
+        }
+        i128w value = this.whole(from);
+        if ((to & 255) == 1) {
+            this.ri = ConstEval.flag(value != 0);
+        } else if (ConstEval.wide(to)) {
+            this.set_whole(value);
+        } else {
+            this.ri = ConstEval.wrap((i64w)value, to);
+        }
+    }
+
+    void saturate_wide_cast(i32 from, i32 to) {
+        if (this.result_fits(from, to)) {
+            this.convert(from, to);
+            return;
+        }
+        bool below = (from & ConstEval.SIGNED) != 0 && this.whole(from) < 0;
+        i128w clamped = below ? ConstEval.smallest(to) : ConstEval.largest(to);
+        if (ConstEval.wide(to)) {
+            this.set_whole(clamped);
+        } else {
+            this.ri = ConstEval.wrap((i64w)clamped, to);
+            this.rf = 0.0;
+        }
+    }
+
+    bool wide_unary(Node* node, TokenKind op, i32 shape) {
+        i128w value = this.whole(shape);
+        if (op == TokenKind::TILDE) {
+            this.set_whole(value ^ ((i128w)0 - 1));
+            return true;
+        }
+        OverflowMode mode = node.mode();
+        bool minimum = this.is_minimum(shape);
+        if (minimum && mode.detects_overflow()) {
+            return this.fail(node, "integer overflow");
+        }
+        if (minimum && mode == OverflowMode::SATURATING) {
+            this.set_whole(ConstEval.largest(shape));
+        } else {
+            this.set_whole((i128w)0 - value);
+        }
+        return true;
+    }
+
+    static bool compare_whole(TokenKind op, i128w a, i128w b, bool unsigned_compare) {
+        if (op == TokenKind::EQUAL_EQUAL) {
+            return a == b;
+        }
+        if (op == TokenKind::BANG_EQUAL) {
+            return a != b;
+        }
+        if (unsigned_compare) {
+            u128w x = (u128w)a;
+            u128w y = (u128w)b;
+            if (op == TokenKind::LESS) {
+                return x < y;
+            }
+            if (op == TokenKind::LESS_EQUAL) {
+                return x <= y;
+            }
+            if (op == TokenKind::GREATER) {
+                return x > y;
+            }
+            return x >= y;
+        }
+        if (op == TokenKind::LESS) {
+            return a < b;
+        }
+        if (op == TokenKind::LESS_EQUAL) {
+            return a <= b;
+        }
+        if (op == TokenKind::GREATER) {
+            return a > b;
+        }
+        return a >= b;
+    }
+
+    static bool overflows_128(TokenKind op, i128w a, i128w b, i128w wrapped, bool is_signed) {
+        if (is_signed) {
+            if (op == TokenKind::PLUS) {
+                return ((a ^ wrapped) & (b ^ wrapped)) < 0;
+            }
+            if (op == TokenKind::MINUS) {
+                return ((a ^ b) & (a ^ wrapped)) < 0;
+            }
+            if (a == 0) {
+                return false;
+            }
+            if (a == (i128w)0 - 1) {
+                return b == (i128w)1 << 127;
+            }
+            return wrapped / a != b;
+        }
+        if (op == TokenKind::PLUS) {
+            return (u128w)wrapped < (u128w)a;
+        }
+        if (op == TokenKind::MINUS) {
+            return (u128w)a < (u128w)b;
+        }
+        return a != 0 && (u128w)wrapped / (u128w)a != (u128w)b;
+    }
+
+    // Binary operators with a 128-bit operand or result.
+    bool wide_operation(Node* node, TokenKind op, i128w a, i128w b, i32 left_shape, i32 right_shape) {
+        if (TypeChecker.is_comparison(op)) {
+            bool left_unsigned = ConstEval.wide(left_shape) && (left_shape & ConstEval.SIGNED) == 0;
+            bool right_unsigned = ConstEval.wide(right_shape) && (right_shape & ConstEval.SIGNED) == 0;
+            this.ri = ConstEval.flag(ConstEval.compare_whole(op, a, b, left_unsigned || right_unsigned));
+            return true;
+        }
+        i32 shape = this.shape_of(node.value_type());
+        bool shift = op == TokenKind::LESS_LESS || op == TokenKind::GREATER_GREATER;
+        if (shift && (b < 0 || b >= (i128w)(shape & 255))) {
+            return this.fail(node, "shift amount is out of range");
+        }
+        if (!ConstEval.wide(shape)) {
+            return this.int_operation(node, op, (i64w)a, (i64w)b, left_shape, right_shape);
+        }
+        bool is_signed = (shape & ConstEval.SIGNED) != 0;
+        mut i128w value = 0;
+        if (op == TokenKind::PLUS) {
+            value = a + b;
+        } else if (op == TokenKind::MINUS) {
+            value = a - b;
+        } else if (op == TokenKind::STAR) {
+            value = a * b;
+        } else if (op == TokenKind::SLASH || op == TokenKind::PERCENT) {
+            if (b == 0) {
+                return this.fail(node, "division by zero");
+            }
+            if (!is_signed) {
+                if (op == TokenKind::SLASH) {
+                    value = (i128w)((u128w)a / (u128w)b);
+                } else {
+                    value = (i128w)((u128w)a % (u128w)b);
+                }
+            } else if (b == (i128w)0 - 1) {
+                if (op == TokenKind::SLASH) {
+                    bool minimum = a == ConstEval.smallest(shape);
+                    if (minimum && node.mode() != OverflowMode::SATURATING) {
+                        return this.fail(node, "integer overflow: the minimum value divided by -1");
+                    }
+                    value = minimum ? ConstEval.largest(shape) : (i128w)0 - a;
+                }
+            } else if (op == TokenKind::SLASH) {
+                value = a / b;
+            } else {
+                value = a % b;
+            }
+        } else if (op == TokenKind::AMPERSAND) {
+            value = a & b;
+        } else if (op == TokenKind::PIPE) {
+            value = a | b;
+        } else if (op == TokenKind::CARET) {
+            value = a ^ b;
+        } else if (op == TokenKind::LESS_LESS) {
+            value = a << b;
+        } else if (op == TokenKind::GREATER_GREATER) {
+            if (is_signed) {
+                value = a >> b;
+            } else {
+                value = (i128w)((u128w)a >> (u128w)b);
+            }
+        } else {
+            return this.fail(node, "operator cannot be evaluated at compile time");
+        }
+        bool arithmetic = op == TokenKind::PLUS || op == TokenKind::MINUS || op == TokenKind::STAR;
+        OverflowMode mode = node.mode();
+        if (arithmetic && mode != OverflowMode::WRAPPED && ConstEval.overflows_128(op, a, b, value, is_signed)) {
+            if (mode != OverflowMode::SATURATING) {
+                return this.fail(node, "integer overflow (use the w suffix to wrap or the s suffix to saturate)");
+            }
+            mut bool upward = a >= 0;
+            if (!is_signed) {
+                upward = op != TokenKind::MINUS;
+            } else if (op == TokenKind::STAR) {
+                upward = (a < 0) == (b < 0);
+            }
+            value = upward ? ConstEval.largest(shape) : ConstEval.smallest(shape);
+        }
+        this.set_whole(value);
+        return true;
+    }
+}
