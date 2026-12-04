@@ -2,13 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-- Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
-
-### Changed
-- `f64` and `f32` become text with the Schubfach algorithm, written in Djinn, instead of a search with `snprintf` and `strtod`. The text is the same as before; in a release build on Windows formatting a value that is not a small integer takes about 100 times less time.
-- `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
-
 ### Fixed
 - On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
 - `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
@@ -16,6 +9,21 @@
 - Cross-compiling from Windows to Linux or Android left out the position independent code and the branch markers of the target (#195).
 - Linux: `--lld` now links a position independent executable at `--harden=basic` and above, links `-shared` objects, and has arm64 defaults; `-shared` with the runtime compiled from source links (#195).
 - Runtime: ThreadSanitizer reported a data race in the runtime itself when a program ended (#195).
+- Linux arm64: linking with `--lld`, and `--run`, failed with undefined `__aarch64_*` and `__clear_cache`; the runtime no longer needs libgcc for them (#195).
+
+## [0.8.2] - 2026-12-04
+
+### Added
+- UI: `<img zoomable>` works like a photo viewer: pinch, double tap, drag with inertia and sideways swipes (`swipeleft`, `swiperight`); an enlarged picture at rest is decoded again so it stays sharp. Touch gestures on Android only. The Android host and the `ui` and `android` libraries must come from the same release.
+- Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
+
+### Changed
+- UI: sharp photo grids. The picture atlas is sized for the screen on Android (`Images.fit_screen`, `Images.set_screens`), `object-fit: cover` keeps only what the box shows, pictures are sampled bilinearly and decoding uses half of the processors.
+- `f64` and `f32` become text with the Schubfach algorithm, written in Djinn, instead of a search with `snprintf` and `strtod`. The text is the same as before; in a release build on Windows formatting a value that is not a small integer takes about 100 times less time.
+- `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
+
+### Fixed
+- Vulkan: `vkGetPhysicalDeviceProperties` is declared and part of the import library.
 - Libraries honor `[ForceInline]` across the boundary: the bitcode section keeps such a function whatever its size, so an optimized consumer inlines it. Building a library warns when the body cannot cross (a coroutine, or a reference to a symbol internal to the library). Libraries must be built again to benefit.
 - On Windows, `--run` printed some floats halfway between two shortest forms differently from the built program (`(f32)1765629.25` as `1765629.3` instead of `1765629.2`).
 - A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
