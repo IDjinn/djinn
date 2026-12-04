@@ -14,8 +14,6 @@
 - `++` and `--` in a `constexpr` function ignored the overflow mode, and saturating `MIN / -1` was a compile error although it gives `MAX_VALUE` at run time.
 - `-0.0` and `0.0` are one key in a `map`: their hashes differed.
 - Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
-
-### Fixed
 - At `-O0` on x86, a value holding three or more `bf16` (a `vector<bf16, 3>`) returned by a function and passed straight into a call could arrive with other lanes, a bug of the fast instruction selector of LLVM 21. Programs that use `bf16` are built without it (#236).
 - `--target wasm -O2` failed to link `(f32)Math.sqrt((f64)x)`, so also the square root of `f32` lanes (undefined symbol `sqrtf`).
 - A program with very many generic instances no longer stops as early with `ast node capacity exceeded`: the compiler reserves room for about two million more syntax nodes.
