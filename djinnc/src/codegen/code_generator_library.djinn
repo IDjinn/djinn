@@ -40,13 +40,114 @@ impl CodeGenerator {
         if (show_async) {
             return;
         }
-        this.demote_named("__djinn_coro_resume");
-        this.demote_named("__djinn_coro_destroy");
-        this.demote_named("__djinn_coro_done");
-        this.demote_named("__djinn_coro_promise");
+        this.demote_named(this.module, "__djinn_coro_resume");
+        this.demote_named(this.module, "__djinn_coro_destroy");
+        this.demote_named(this.module, "__djinn_coro_done");
+        this.demote_named(this.module, "__djinn_coro_promise");
         ptr user_main = LLVMGetNamedFunction(this.module, "__djinn_sync_main");
         if (user_main != null) {
-            this.demote_named("main");
+            this.demote_named(this.module, "main");
+        }
+    }
+
+    // The object the JIT of a procedural macro loads instead of the library object: a clone of the module, taken before
+    // exclude_dependencies, that also defines the core and the std compiled from source. Everything is weak, so the
+    // objects of other libraries may define the same symbols; of the std only what is used is kept, and so for the core
+    // that needs a prebuilt std, which the macro JIT of a program compiled to JavaScript does not have.
+    public unsafe ptr clone_for_macros(PointerList* dependencies) {
+        ptr clone = LLVMCloneModule(this.module);
+        SymbolTable* symbols = this.symbols;
+        PointerList* functions = symbols.functions;
+        PointerList* own = PointerList.create();
+        u64 length = 0;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            if (info.function == null || info.node == null) {
+                continue;
+            }
+            Node* node = info.node;
+            if (node.is_core_source()) {
+                continue;
+            }
+            ptr copy = LLVMGetNamedFunction(clone, LLVMGetValueName2(info.function, &length));
+            if (dependencies.contains_string(node.owner_file())) {
+                this.make_droppable(copy);
+            } else if (copy != null) {
+                own.push(copy);
+            }
+        }
+        PointerList* visited = PointerList.create();
+        for (mut ptr function = LLVMGetFirstFunction(clone); function != null; function = LLVMGetNextFunction(function)) {
+            if (LLVMIsDeclaration(function) != 0 && Strings.starts_with(LLVMGetValueName2(function, &length), 0, (i32)length, "std::")) {
+                this.make_users_droppable(function, own, visited);
+            }
+        }
+        PointerList* globals = symbols.globals;
+        for (mut i32 i = 0; i < globals.length; i = i + 1) {
+            LocalVariable* variable = (LocalVariable*)globals.get(i);
+            Node* declaration = variable.node;
+            if (variable.slot == null || declaration == null) {
+                continue;
+            }
+            if (!declaration.is_core_source() && dependencies.contains_string(declaration.owner_file())) {
+                ptr copy = LLVMGetNamedGlobal(clone, LLVMGetValueName2(variable.slot, &length));
+                this.make_droppable(copy);
+            }
+        }
+        for (mut ptr function = LLVMGetFirstFunction(clone); function != null; function = LLVMGetNextFunction(function)) {
+            this.make_weak(clone, function);
+        }
+        for (mut ptr global = LLVMGetFirstGlobal(clone); global != null; global = LLVMGetNextGlobal(global)) {
+            this.make_weak(clone, global);
+        }
+        // the macro JIT defines these itself
+        this.demote_named(clone, "__djinn_coro_resume");
+        this.demote_named(clone, "__djinn_coro_destroy");
+        this.demote_named(clone, "__djinn_coro_done");
+        this.demote_named(clone, "__djinn_coro_promise");
+        return clone;
+    }
+
+    unsafe void make_droppable(ptr value) {
+        if (value != null && LLVMIsDeclaration(value) == 0 && LLVMGetLinkage(value) == LlvmConst.LINKAGE_EXTERNAL) {
+            LLVMSetLinkage(value, LlvmConst.LINKAGE_LINKONCE_ODR);
+        }
+    }
+
+    // Everything that refers to 'value', directly or not, apart from the library's own functions.
+    unsafe void make_users_droppable(ptr value, PointerList* own, PointerList* visited) {
+        for (mut ptr use = LLVMGetFirstUse(value); use != null; use = LLVMGetNextUse(use)) {
+            mut ptr user = LLVMGetUser(use);
+            if (LLVMIsAInstruction(user) != null) {
+                user = LLVMGetBasicBlockParent(LLVMGetInstructionParent(user));
+            }
+            if (own.contains(user) || visited.contains(user)) {
+                continue;
+            }
+            visited.push(user);
+            if (LLVMIsAFunction(user) != null || LLVMIsAGlobalVariable(user) != null) {
+                this.make_droppable(user);
+            }
+            this.make_users_droppable(user, own, visited);
+        }
+    }
+
+    unsafe void make_weak(ptr module, ptr value) {
+        if (LLVMIsDeclaration(value) != 0) {
+            return;
+        }
+        i32 linkage = LLVMGetLinkage(value);
+        if (linkage == LlvmConst.LINKAGE_EXTERNAL) {
+            LLVMSetLinkage(value, LlvmConst.LINKAGE_WEAK_ODR);
+        } else if (linkage != LlvmConst.LINKAGE_LINKONCE_ODR) {
+            return;
+        }
+        // COFF only treats a definition as one of several through its comdat
+        if (Linker.is_windows()) {
+            u64 length = 0;
+            ptr comdat = LLVMGetOrInsertComdat(module, LLVMGetValueName2(value, &length));
+            LLVMSetComdatSelectionKind(comdat, 0);
+            LLVMSetComdat(value, comdat);
         }
     }
 
@@ -87,9 +188,10 @@ impl CodeGenerator {
         }
     }
 
-    void demote_named(ptr<i8> name) {
-        ptr function = LLVMGetNamedFunction(this.module, name);
+    unsafe void demote_named(ptr module, ptr<i8> name) {
+        ptr function = LLVMGetNamedFunction(module, name);
         if (function != null && LLVMCountBasicBlocks(function) != 0) {
+            LLVMSetComdat(function, (ptr)0);
             LLVMSetLinkage(function, LlvmConst.LINKAGE_AVAILABLE_EXTERNALLY);
         }
     }

@@ -222,6 +222,44 @@ SOURCE
     status=0
     "$out/proc_app$exe" || status=$?
     [ "$status" = 16 ] || fail "the proc macro must expand from the library (exit 16, got $status)"
+
+    # a handler runs code of the core and the std ('==' and 'switch' on str, interpolation), with a prebuilt std.djlib
+    # and with the std compiled from source
+    cat > "$out/words_lib.djinn" <<'SOURCE'
+import std::meta;
+namespace words;
+
+TokenStream expand_pick(TokenStream input) {
+    Token token = input.get(0);
+    i32 chosen = token.text switch { "a" => 1, "b" => 2, _ => 0 };
+    i32 equal = token.text == "b" ? 40 : 0;
+    mut TokenStream out = TokenStream.create();
+    f64 half = 0.5;
+    string text = $"{chosen + equal}{half}";
+    out.push(Token.number(text == "420.5" ? "42" : "1"));
+    return out;
+}
+
+proc macro pick => expand_pick;
+SOURCE
+    cat > "$out/words_app.djinn" <<'SOURCE'
+import words;
+
+i32 main() {
+    return pick!(b);
+}
+SOURCE
+    mkdir -p "$out/no_std"
+    for libs in "$std_dir" "$out/no_std"; do
+        words_flags=("${flags[@]}" --lib-dir "$libs" --std-dir "$root/std" --std)
+        "$compiler" "$out/words_lib.djinn" --library -o "$out/words.djlib" "${words_flags[@]}" > "$out/words_lib.log" 2>&1 || { cat "$out/words_lib.log"; fail "the proc macro library using str must build ($libs)"; }
+        "$compiler" "$out/words_app.djinn" --lib "$out/words.djlib" -o "$out/words_app$exe" "${words_flags[@]}" > "$out/words_app.log" 2>&1 || { cat "$out/words_app.log"; fail "'==' and 'switch' on str must work in a proc macro ($libs)"; }
+        status=0
+        "$out/words_app$exe" || status=$?
+        [ "$status" = 42 ] || fail "the proc macro using str must expand to 42, got $status ($libs)"
+        # the same library lends its macros to a program compiled to JavaScript
+        "$compiler" "$out/words_app.djinn" --lib "$out/words.djlib" --target web --check "${words_flags[@]}" > "$out/words_web.log" 2>&1 || { cat "$out/words_web.log"; fail "a web program must run the proc macro using str ($libs)"; }
+    done
 fi
 
 # --- inlining across the boundary: the library at every level, the consumer with and without -g

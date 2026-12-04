@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
+
 ## [0.8.1] - 2026-12-03
 
 ### Added

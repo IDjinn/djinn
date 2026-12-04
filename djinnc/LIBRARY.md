@@ -100,6 +100,7 @@ Section table: one 32 byte entry per section: `u32 kind, u32 pad, u64 offset, u6
 | 5 | interface, compressed | `u32 raw size` + an LZ4 block that decodes to the interface section (written instead of kind 2 when smaller) |
 | 6 | bitcode, compressed | same for the bitcode section (instead of kind 4) |
 | 4 | bitcode | LLVM bitcode of the small, self-contained exported functions (see below), always written in library mode. Readers that do not know the kind ignore it |
+| 7 | macro object | native object file the procedural macro JIT loads instead of kind 3; only in native libraries that declare procedural macros |
 
 The format version stays 1. A library whose interface is the older minified text (no `DJI1` magic) is rejected with a message to build it again; a file with a greater version is rejected as unsupported. The interface is the token stream of the declarations, not text. It starts with the magic `DJI1` and holds, as varints:
 the atom table (every distinct identifier and literal once, most frequent first so common ones take one byte), the phrase
@@ -125,7 +126,10 @@ Modifiers (`private`, `async`, `sync`, `unsafe`) are kept in the text, so a cons
   The generics and `impl` blocks that the consumer writes, over library templates too, are checked as its own.
 - Procedural macros: a library that declares `proc macro` / `proc attribute` exports one entry per macro; a consumer runs
   it from the library object at compile time (ORC JIT, `driver/proc_macros.djinn`). Objects of every loaded library are
-  kept for that (`Library.macro_objects`). `std::meta` code is linkonce, so it stays in the macro library object.
+  kept for that (`Library.macro_objects`). A library with procedural macros also stores a macro object (kind 7), which
+  the JIT loads instead of its library object: a clone of the module that also defines the core, and the parts of a std
+  compiled from source that it uses, all weak so that other objects may define them too
+  (`CodeGenerator.clone_for_macros`).
 - Dedup across modules: generic instances, constexpr functions and struct-instance methods are `linkonce_odr` in a
   comdat; typeinfo is `linkonce_odr`; reflection tables are internal. A library object defines every such instance its
   code uses, also when the template comes from std or another library, because no other module is bound to have it. It
