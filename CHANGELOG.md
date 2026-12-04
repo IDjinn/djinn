@@ -5,8 +5,13 @@
 ### Added
 - Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
 
+### Changed
+- `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
+
 ### Fixed
 - Libraries honor `[ForceInline]` across the boundary: the bitcode section keeps such a function whatever its size, so an optimized consumer inlines it. Building a library warns when the body cannot cross (a coroutine, or a reference to a symbol internal to the library). Libraries must be built again to benefit.
+- A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
+- `tools/build_std.sh` no longer fails when the ignored cache directory `std/.djinn/` exists.
 - Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
 
 ## [0.8.1] - 2026-12-03
