@@ -1,0 +1,1076 @@
+namespace djinnc;
+
+// Reports the attribute promises the compiler can prove false (W8006, E8006 with --verify-attrs): [Const] reads,
+// [NoRecurse], [NoFree], [NoReturn], [ReadOnly], [WriteOnly], [NonNull] and [Restrict]. The writes, io and suspensions
+// of [Pure] and [Const] stay errors of the effects audit (E7003). Silence is not a proof: only an operation written in
+// the promising function, or one every call of a callee performs, counts against it.
+struct PromiseAudit {
+    SymbolTable* symbols;
+    Diagnostics* diagnostics;
+    bool strict;
+    FunctionInfo* function;
+    PromiseSummary* summary;
+    PointerList* reported;
+    u64 unstable;
+    bool reporting;
+    // A call or a store has happened, so a pointer loaded from memory may no longer be the one the caller left there.
+    bool dirty;
+
+    const i32 RECEIVER = 63;
+
+    public static unsafe void run(SymbolTable* symbols, Diagnostics* diagnostics, bool strict) {
+        PromiseAudit* audit = (PromiseAudit*)Memory.zalloc(sizeof(PromiseAudit));
+        audit.symbols = symbols;
+        audit.diagnostics = diagnostics;
+        audit.strict = strict;
+        audit.reported = PointerList.create();
+        audit.summarize();
+        audit.settle_completion();
+        audit.check();
+    }
+
+    static unsafe bool has_body(FunctionInfo* info) {
+        return EffectsAnalysis.has_body(info);
+    }
+
+    unsafe void summarize() {
+        SymbolTable* symbols = this.symbols;
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            PromiseSummary* summary = (PromiseSummary*)Memory.zalloc(sizeof(PromiseSummary));
+            info.promises = (ptr)summary;
+            if (!PromiseAudit.has_body(info)) {
+                this.known_extern(info, summary);
+            }
+        }
+        mut bool changed = true;
+        while (changed) {
+            changed = false;
+            for (mut i32 i = 0; i < functions.length; i = i + 1) {
+                FunctionInfo* info = (FunctionInfo*)functions.get(i);
+                if (!PromiseAudit.has_body(info) || info.is_async) {
+                    continue;
+                }
+                PromiseSummary* summary = (PromiseSummary*)info.promises;
+                u64 reads = summary.reads;
+                u64 writes = summary.writes;
+                u64 frees = summary.frees;
+                bool global = summary.reads_global;
+                this.enter(info, false);
+                Node* declaration = info.node;
+                this.certain_statement(declaration.first());
+                if (summary.reads != reads || summary.writes != writes || summary.frees != frees || summary.reads_global != global) {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    unsafe void enter(FunctionInfo* info, bool reporting) {
+        this.function = info;
+        this.summary = (PromiseSummary*)info.promises;
+        this.reporting = reporting;
+        this.dirty = false;
+        this.unstable = 0;
+        Node* declaration = info.node;
+        this.find_unstable(declaration.first());
+    }
+
+    // A parameter that is assigned or has its address taken no longer stands for the pointer the caller passed.
+    unsafe void find_unstable(Node* node) {
+        if (node == null) {
+            return;
+        }
+        NodeKind kind = node.kind();
+        mut Node* changed = (Node*)0;
+        if (kind == NodeKind::ASSIGN || (kind == NodeKind::UNARY && PromiseAudit.counts(node))
+            || (kind == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND)) {
+            changed = node.first();
+        }
+        if (changed != null && changed.kind() == NodeKind::IDENTIFIER) {
+            i32 slot = this.parameter_slot(changed);
+            if (slot >= 0) {
+                this.unstable = this.unstable | PromiseAudit.bit(slot);
+            }
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0) {
+                this.find_unstable(Ast.at((i32)stored));
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.find_unstable(node.child(i));
+            }
+        }
+    }
+
+    static unsafe bool counts(Node* node) {
+        return node.op_kind() == TokenKind::PLUS_PLUS || node.op_kind() == TokenKind::MINUS_MINUS;
+    }
+
+    static u64 bit(i32 slot) {
+        return (u64)1 << (u64)slot;
+    }
+
+    // The parameter nodes of a declaration, in the order arguments are given.
+    static unsafe Node* parameter(FunctionInfo* info, i32 index) {
+        Node* declaration = info.node;
+        if (declaration == null) {
+            return (Node*)0;
+        }
+        mut i32 slot = 0;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i);
+            if (member.kind() != NodeKind::PARAMETER) {
+                continue;
+            }
+            if (slot == index) {
+                return member;
+            }
+            slot = slot + 1;
+        }
+        return (Node*)0;
+    }
+
+    unsafe i32 parameter_slot(Node* identifier) {
+        if (identifier.symbol_kind() != SymbolKind.LOCAL) {
+            return -1;
+        }
+        FunctionInfo* info = this.function;
+        if (info.is_instance && Strings.same(identifier.text(), "this")) {
+            return PromiseAudit.RECEIVER;
+        }
+        for (mut i32 i = 0; i < PromiseAudit.RECEIVER; i = i + 1) {
+            Node* member = PromiseAudit.parameter(info, i);
+            if (member == null) {
+                break;
+            }
+            if (member.symbol() != null && member.symbol() == identifier.symbol()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    static unsafe Node* strip_casts(Node* node) {
+        mut Node* current = node;
+        while (current != null && current.kind() == NodeKind::CAST) {
+            current = current.first();
+        }
+        return current;
+    }
+
+    static unsafe bool null_literal(Node* node) {
+        Node* value = PromiseAudit.strip_casts(node);
+        if (value == null) {
+            return false;
+        }
+        if (value.kind() == NodeKind::NULL_LITERAL) {
+            return true;
+        }
+        return value != node && value.kind() == NodeKind::INT_LITERAL && value.int_value() == 0 && Types.is_pointer(node.value_type());
+    }
+
+    static unsafe bool pointer_typed(Node* node) {
+        return Types.is_pointer(node.value_type());
+    }
+
+    // The bit of the parameter whose memory a pointer value points into, or 0.
+    unsafe u64 pointer_root(Node* node) {
+        if (node == null) {
+            return 0;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::IDENTIFIER) {
+            i32 slot = this.parameter_slot(node);
+            if (slot < 0 || (slot != PromiseAudit.RECEIVER && !PromiseAudit.pointer_typed(node))) {
+                return 0;
+            }
+            return PromiseAudit.bit(slot) & ~this.unstable;
+        }
+        if (kind == NodeKind::CAST && PromiseAudit.pointer_typed(node)) {
+            return this.pointer_root(node.first());
+        }
+        if (kind == NodeKind::BINARY && PromiseAudit.pointer_typed(node)
+            && (node.op_kind() == TokenKind::PLUS || node.op_kind() == TokenKind::MINUS)) {
+            if (PromiseAudit.pointer_typed(node.first())) {
+                return this.pointer_root(node.first());
+            }
+            return this.pointer_root(node.second());
+        }
+        if (kind == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND) {
+            return this.memory_root(node.first());
+        }
+        return 0;
+    }
+
+    static unsafe bool is_receiver(Node* node) {
+        return node.kind() == NodeKind::IDENTIFIER && node.symbol_kind() == SymbolKind.LOCAL && Strings.same(node.text(), "this");
+    }
+
+    // The bit of the parameter whose memory a place lives in, or 0 for locals and places the compiler cannot trace.
+    unsafe u64 memory_root(Node* place) {
+        NodeKind kind = place.kind();
+        if (kind == NodeKind::IDENTIFIER && place.symbol_kind() == SymbolKind.IMPLICIT_FIELD) {
+            return PromiseAudit.bit(PromiseAudit.RECEIVER);
+        }
+        if (kind == NodeKind::UNARY && place.op_kind() == TokenKind::STAR) {
+            return this.pointer_root(place.first());
+        }
+        if (kind == NodeKind::INDEX || (kind == NodeKind::FIELD_ACCESS && place.symbol_kind() == SymbolKind.FIELD)) {
+            if (kind == NodeKind::INDEX && place.symbol() != null && ProgressProof.calls_function(place.symbol_kind())) {
+                return 0;
+            }
+            Node* base = place.first();
+            if (PromiseAudit.is_receiver(base)) {
+                return PromiseAudit.bit(PromiseAudit.RECEIVER);
+            }
+            if (PromiseAudit.pointer_typed(base)) {
+                return this.pointer_root(base);
+            }
+            return this.memory_root(base);
+        }
+        return 0;
+    }
+
+    static unsafe bool mutable_global(Node* node) {
+        if (node.kind() != NodeKind::IDENTIFIER || node.symbol_kind() != SymbolKind.GLOBAL || node.symbol() == null) {
+            return false;
+        }
+        LocalVariable* variable = (LocalVariable*)node.symbol();
+        return variable.is_mutable;
+    }
+
+    unsafe void report(Node* at, ptr<i8> message) {
+        if (at.is_library_interface()) {
+            return;
+        }
+        ByteBuffer* key = ByteBuffer.create();
+        key.append(at.file_name());
+        key.append(":");
+        key.append_int((i64)at.line());
+        key.append(":");
+        key.append_int((i64)at.column());
+        key.append(message);
+        PointerList* reported = this.reported;
+        if (reported.contains_string(key.cstr())) {
+            return;
+        }
+        reported.push((ptr)key.cstr());
+        Diagnostics* diagnostics = this.diagnostics;
+        if (this.strict) {
+            diagnostics.error_span(DiagnosticErrors.FALSE_ATTRIBUTE, at.file_name(), at.line(), at.column(), at.length(), message);
+        } else {
+            diagnostics.warning_fix(DiagnosticWarnings.FALSE_ATTRIBUTE, at.file_name(), at.line(), at.column(), at.length(), message, null);
+        }
+    }
+
+    static ptr<i8> text(ptr<i8> before, ptr<i8> name, ptr<i8> after) {
+        ByteBuffer* message = ByteBuffer.create();
+        message.append(before);
+        message.append(name);
+        message.append(after);
+        return message.cstr();
+    }
+
+    unsafe bool promises(ptr<i8> attribute) {
+        FunctionInfo* info = this.function;
+        return Attributes.has(info.node, attribute);
+    }
+
+    unsafe void forbid_parameters(u64 roots, ptr<i8> attribute, ptr<i8> problem, Node* at) {
+        for (mut i32 i = 0; i < PromiseAudit.RECEIVER; i = i + 1) {
+            if ((roots & PromiseAudit.bit(i)) == 0) {
+                continue;
+            }
+            Node* member = PromiseAudit.parameter(this.function, i);
+            if (member != null && Attributes.has(member, attribute)) {
+                ByteBuffer* message = ByteBuffer.create();
+                message.append("parameter '");
+                message.append(member.text());
+                message.append("' is [");
+                message.append(attribute);
+                message.append("], but ");
+                message.append(problem);
+                this.report(at, message.cstr());
+            }
+        }
+    }
+
+    unsafe void read(u64 roots, Node* at, bool certain) {
+        if (roots == 0) {
+            return;
+        }
+        if (!this.reporting) {
+            if (certain) {
+                PromiseSummary* summary = this.summary;
+                summary.reads = summary.reads | roots;
+            }
+            return;
+        }
+        this.forbid_parameters(roots, "WriteOnly", "the memory behind it is read here", at);
+        if (this.promises("Const")) {
+            this.report(at, "this function is [Const], but it reads memory it was given here; use [Pure]");
+        }
+    }
+
+    unsafe void write(u64 roots, Node* at, bool certain) {
+        if (roots == 0) {
+            return;
+        }
+        if (!this.reporting) {
+            if (certain) {
+                PromiseSummary* summary = this.summary;
+                summary.writes = summary.writes | roots;
+            }
+            return;
+        }
+        this.forbid_parameters(roots, "ReadOnly", "the memory behind it is written here", at);
+    }
+
+    unsafe void read_global(Node* at, bool certain) {
+        if (!this.reporting) {
+            if (certain) {
+                PromiseSummary* summary = this.summary;
+                summary.reads_global = true;
+            }
+            return;
+        }
+        if (this.promises("Const")) {
+            this.report(at, PromiseAudit.text("this function is [Const], but it reads the mutable global '", at.text(), "'; use [Pure]"));
+        }
+    }
+
+    // Freeing memory that existed before the call: a parameter, or a pointer loaded before anything could replace it.
+    unsafe void release(Node* pointer, Node* at, bool certain) {
+        Node* value = PromiseAudit.strip_casts(pointer);
+        if (value == null) {
+            return;
+        }
+        u64 roots = this.pointer_root(pointer);
+        mut bool existing = roots != 0;
+        if (!existing && !this.dirty) {
+            existing = this.memory_root(value) != 0 || PromiseAudit.mutable_global(value);
+        }
+        if (!existing) {
+            return;
+        }
+        if (!this.reporting) {
+            if (certain) {
+                PromiseSummary* summary = this.summary;
+                summary.frees = summary.frees | roots;
+            }
+            return;
+        }
+        if (this.promises("NoFree")) {
+            this.report(at, "this function is [NoFree], but it frees memory that existed before the call");
+        }
+    }
+
+    unsafe void known_extern(FunctionInfo* info, PromiseSummary* summary) {
+        Node* declaration = info.node;
+        if (!info.is_extern || declaration == null) {
+            return;
+        }
+        ptr<i8> name = CodeGenerator.base_name(info.name);
+        bool copies = Strings.same(name, "memcpy") || Strings.same(name, "memmove") || Strings.same(name, "strcpy")
+            || Strings.same(name, "strncpy") || Attributes.has(declaration, "ConstMemCopy");
+        if (copies) {
+            summary.writes = PromiseAudit.bit(0);
+            summary.reads = PromiseAudit.bit(1);
+        }
+        if (Strings.same(name, "memset") || Attributes.has(declaration, "ConstMemSet")) {
+            summary.writes = PromiseAudit.bit(0);
+        }
+        if (Strings.same(name, "strlen")) {
+            summary.reads = PromiseAudit.bit(0);
+        }
+        if (Strings.same(name, "free") || Strings.same(name, "realloc") || Attributes.has(declaration, "FreeFn")
+            || Attributes.has(declaration, "ConstFree") || Attributes.has(declaration, "ReallocFn") || Attributes.has(declaration, "ConstRealloc")) {
+            summary.frees = PromiseAudit.bit(PromiseAudit.freed_argument(info));
+        }
+    }
+
+    static unsafe i32 freed_argument(FunctionInfo* info) {
+        for (mut i32 i = 0; i < PromiseAudit.RECEIVER; i = i + 1) {
+            Node* member = PromiseAudit.parameter(info, i);
+            if (member == null) {
+                break;
+            }
+            if (Attributes.has(member, "AllocPtr")) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    // The statements every call runs: the walk stops at the first one that may branch away or leave.
+    unsafe bool certain_statement(Node* node) {
+        if (node == null) {
+            return true;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::BLOCK) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (!this.certain_statement(node.child(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (kind == NodeKind::EXPR_STMT || kind == NodeKind::VAR_DECL) {
+            this.walk(node, true);
+            return !PromiseAudit.may_leave(node);
+        }
+        if (kind == NodeKind::RETURN || kind == NodeKind::IF) {
+            this.walk(node.first(), true);
+        }
+        return false;
+    }
+
+    static unsafe bool may_leave(Node* node) {
+        if (node == null) {
+            return false;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA) {
+            return false;
+        }
+        if (kind == NodeKind::RETURN || kind == NodeKind::THROW_STMT || kind == NodeKind::TRY_EXPR || kind == NodeKind::SWITCH_EXPR
+            || kind == NodeKind::AWAIT_EXPR) {
+            return true;
+        }
+        if (kind == NodeKind::INTRINSIC && (node.op() == Intrinsic.PANIC || node.op() == Intrinsic.TRAP || node.op() == Intrinsic.UNREACHABLE)) {
+            return true;
+        }
+        if (kind == NodeKind::CALL) {
+            Node* callee = node.first();
+            if (callee != null && callee.symbol() != null && ProgressProof.calls_function(callee.symbol_kind())) {
+                FunctionInfo* target = (FunctionInfo*)callee.symbol();
+                if (target.node != null && Attributes.has(target.node, "NoReturn")) {
+                    return true;
+                }
+            }
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0 && PromiseAudit.may_leave(Ast.at((i32)stored))) {
+                return true;
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (PromiseAudit.may_leave(node.child(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The subexpressions evaluated to locate a place, without reading or writing the place itself.
+    unsafe void locate(Node* place, bool certain) {
+        NodeKind kind = place.kind();
+        if (kind == NodeKind::IDENTIFIER) {
+            return;
+        }
+        if (kind == NodeKind::UNARY && place.op_kind() == TokenKind::STAR) {
+            this.walk(place.first(), certain);
+            return;
+        }
+        if ((kind == NodeKind::INDEX && !ProgressProof.calls_function(place.symbol_kind()))
+            || (kind == NodeKind::FIELD_ACCESS && place.symbol_kind() == SymbolKind.FIELD)) {
+            Node* base = place.first();
+            if (PromiseAudit.pointer_typed(base)) {
+                this.walk(base, certain);
+            } else {
+                this.locate(base, certain);
+            }
+            if (kind == NodeKind::INDEX) {
+                this.walk(place.second(), certain);
+            }
+            return;
+        }
+        this.walk(place, certain);
+    }
+
+    unsafe void children(Node* node, bool certain) {
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0) {
+                this.walk(Ast.at((i32)stored), certain);
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.walk(node.child(i), certain);
+            }
+        }
+    }
+
+    unsafe void walk(Node* node, bool certain) {
+        if (node == null) {
+            return;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA || kind == NodeKind::FUNCTION || kind == NodeKind::SPAWN_STMT) {
+            return;
+        }
+        if (kind == NodeKind::ASSIGN) {
+            Node* target = node.first();
+            this.walk(node.second(), certain);
+            if (ProgressProof.calls_function(target.symbol_kind()) && target.symbol() != null) {
+                this.children(target, certain);
+                this.dirty = true;
+                return;
+            }
+            this.locate(target, certain);
+            this.write(this.memory_root(target), node, certain);
+            if (!EffectsAnalysis.local_place(target)) {
+                this.dirty = true;
+            }
+            return;
+        }
+        if (kind == NodeKind::UNARY && PromiseAudit.counts(node)) {
+            Node* target = node.first();
+            this.locate(target, certain);
+            u64 roots = this.memory_root(target);
+            this.read(roots, node, certain);
+            this.write(roots, node, certain);
+            if (!EffectsAnalysis.local_place(target)) {
+                this.dirty = true;
+            }
+            return;
+        }
+        if (kind == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND) {
+            this.locate(node.first(), certain);
+            return;
+        }
+        if (kind == NodeKind::BINARY) {
+            this.binary(node, certain);
+            return;
+        }
+        if (kind == NodeKind::COND_EXPR || kind == NodeKind::IF) {
+            this.walk(node.first(), certain);
+            this.walk(node.second(), false);
+            this.walk(node.third(), false);
+            return;
+        }
+        if (kind == NodeKind::SWITCH_EXPR) {
+            this.walk(node.first(), certain);
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.walk(node.child(i), false);
+            }
+            return;
+        }
+        if (kind == NodeKind::TRY_EXPR) {
+            this.walk(node.first(), certain);
+            this.walk(node.second(), false);
+            return;
+        }
+        if (kind == NodeKind::RETURN) {
+            this.returned(node.first());
+        }
+        if (kind == NodeKind::INTRINSIC) {
+            this.intrinsic(node, certain);
+            return;
+        }
+        if (kind == NodeKind::CALL) {
+            this.call(node, certain);
+            return;
+        }
+        if (PromiseAudit.mutable_global(node)) {
+            this.read_global(node, certain);
+            return;
+        }
+        u64 roots = this.memory_root(node);
+        if (roots != 0) {
+            this.read(roots, node, certain);
+            this.locate(node, certain);
+            return;
+        }
+        this.children(node, certain);
+    }
+
+    unsafe void binary(Node* node, bool certain) {
+        TokenKind op = node.op_kind();
+        if (this.reporting) {
+            if (op == TokenKind::EQUAL_EQUAL || op == TokenKind::BANG_EQUAL) {
+                if (PromiseAudit.null_literal(node.second())) {
+                    this.null_test(node.first(), node);
+                }
+                if (PromiseAudit.null_literal(node.first())) {
+                    this.null_test(node.second(), node);
+                }
+            }
+            if (op == TokenKind::QUESTION_QUESTION) {
+                this.null_test(node.first(), node);
+            }
+        }
+        bool short_circuit = op == TokenKind::AND_AND || op == TokenKind::OR_OR || op == TokenKind::QUESTION_QUESTION;
+        this.walk(node.first(), certain);
+        this.walk(node.second(), certain && !short_circuit);
+    }
+
+    unsafe void null_test(Node* tested, Node* at) {
+        u64 roots = this.pointer_root(PromiseAudit.strip_casts(tested));
+        Node* value = PromiseAudit.strip_casts(tested);
+        if (value.kind() != NodeKind::IDENTIFIER) {
+            return;
+        }
+        this.forbid_parameters(roots, "NonNull", "it is tested against null here", at);
+    }
+
+    unsafe void returned(Node* value) {
+        FunctionInfo* info = this.function;
+        if (!this.reporting || value == null || info.is_async || !Types.is_pointer(info.return_type) || !this.promises("NonNull")) {
+            return;
+        }
+        if (value.kind() == NodeKind::COND_EXPR) {
+            this.returned(value.second());
+            this.returned(value.third());
+            return;
+        }
+        if (PromiseAudit.null_literal(value)) {
+            this.report(value, "this function is [NonNull], but it returns null here");
+        }
+    }
+
+    unsafe void intrinsic(Node* node, bool certain) {
+        i32 id = node.op();
+        if (id == Intrinsic.SIZEOF || id == Intrinsic.ALIGNOF || id == Intrinsic.CONTRACT || id == Intrinsic.PREFETCH) {
+            return;
+        }
+        this.children(node, certain);
+        if (!Intrinsic.is_atomic(id) || id == Intrinsic.ATOMIC_FENCE || node.first() == null) {
+            return;
+        }
+        u64 roots = this.pointer_root(node.first());
+        if (id != Intrinsic.ATOMIC_STORE) {
+            this.read(roots, node, certain);
+        }
+        if (id != Intrinsic.ATOMIC_LOAD) {
+            this.write(roots, node, certain);
+            this.dirty = true;
+        }
+    }
+
+    unsafe void call(Node* node, bool certain) {
+        Node* callee_node = node.first();
+        if (callee_node == null) {
+            return;
+        }
+        mut Node* receiver = (Node*)0;
+        if (callee_node.kind() == NodeKind::FIELD_ACCESS) {
+            receiver = callee_node.first();
+        }
+        if (!ProgressProof.direct_callee(callee_node)) {
+            this.walk(callee_node, certain);
+        } else if (receiver != null) {
+            if (PromiseAudit.pointer_typed(receiver) || PromiseAudit.is_receiver(receiver)) {
+                this.walk(receiver, certain);
+            } else {
+                this.locate(receiver, certain);
+            }
+        }
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            this.walk(node.child(i), certain);
+        }
+        if (!ProgressProof.calls_function(callee_node.symbol_kind()) || callee_node.symbol() == null) {
+            this.dirty = true;
+            return;
+        }
+        FunctionInfo* callee = (FunctionInfo*)callee_node.symbol();
+        if (this.reporting) {
+            this.null_arguments(node, callee);
+            this.aliased_arguments(node, callee);
+        }
+        if (!callee.is_async && callee.promises != null) {
+            this.inherit(node, callee, receiver, certain);
+        }
+        if (EffectsAnalysis.inherited(callee) != Effects.NONE) {
+            this.dirty = true;
+        }
+    }
+
+    // What every call of the callee does to a parameter, this call does to the memory behind the argument.
+    unsafe void inherit(Node* node, FunctionInfo* callee, Node* receiver, bool certain) {
+        PromiseSummary* summary = (PromiseSummary*)callee.promises;
+        for (mut i32 i = 0; i < node.count() && i < PromiseAudit.RECEIVER; i = i + 1) {
+            Node* argument = node.child(i);
+            if ((summary.reads & PromiseAudit.bit(i)) != 0) {
+                this.read(this.pointer_root(argument), argument, certain);
+            }
+            if ((summary.writes & PromiseAudit.bit(i)) != 0) {
+                this.write(this.pointer_root(argument), argument, certain);
+            }
+            if ((summary.frees & PromiseAudit.bit(i)) != 0) {
+                this.release(argument, argument, certain);
+            }
+        }
+        if (callee.is_instance) {
+            mut u64 object = (u64)0;
+            if (receiver == null || PromiseAudit.is_receiver(receiver)) {
+                FunctionInfo* info = this.function;
+                if (info.is_instance) {
+                    object = PromiseAudit.bit(PromiseAudit.RECEIVER);
+                }
+            } else if (PromiseAudit.pointer_typed(receiver)) {
+                object = this.pointer_root(receiver);
+            } else {
+                object = this.memory_root(receiver);
+            }
+            u64 own = PromiseAudit.bit(PromiseAudit.RECEIVER);
+            if ((summary.reads & own) != 0) {
+                this.read(object, node, certain);
+            }
+            if ((summary.writes & own) != 0) {
+                this.write(object, node, certain);
+            }
+        }
+        if (summary.reads_global) {
+            if (!this.reporting) {
+                if (certain) {
+                    PromiseSummary* mine = this.summary;
+                    mine.reads_global = true;
+                }
+            } else if (this.promises("Const")) {
+                this.report(node, PromiseAudit.text("this function is [Const], but '", CodeGenerator.base_name(callee.name), "' reads a mutable global"));
+            }
+        }
+    }
+
+    unsafe void null_arguments(Node* node, FunctionInfo* callee) {
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* argument = node.child(i);
+            Node* member = PromiseAudit.parameter(callee, i);
+            if (member != null && PromiseAudit.null_literal(argument) && Attributes.has(member, "NonNull")) {
+                this.report(argument, PromiseAudit.text("null is passed to parameter '", member.text(), "', which is [NonNull]"));
+            }
+        }
+    }
+
+    static unsafe bool changes_values(Node* node, bool calls_too) {
+        if (node == null) {
+            return false;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::ASSIGN || (kind == NodeKind::UNARY && PromiseAudit.counts(node)) || (calls_too && kind == NodeKind::CALL)) {
+            return true;
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0 && PromiseAudit.changes_values(Ast.at((i32)stored), calls_too)) {
+                return true;
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (PromiseAudit.changes_values(node.child(i), calls_too)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The same variable or the same field path of it; 'stable' is cleared when memory a call could change is involved.
+    static unsafe bool same_expression(Node* left, Node* right, bool* local_only) {
+        Node* a = PromiseAudit.strip_casts(left);
+        Node* b = PromiseAudit.strip_casts(right);
+        NodeKind kind = a.kind();
+        if (kind != b.kind()) {
+            return false;
+        }
+        if (kind == NodeKind::IDENTIFIER) {
+            i32 symbol_kind = a.symbol_kind();
+            if (symbol_kind != b.symbol_kind()) {
+                return false;
+            }
+            if (symbol_kind == SymbolKind.LOCAL) {
+                return a.symbol() == b.symbol();
+            }
+            *local_only = false;
+            return (symbol_kind == SymbolKind.GLOBAL && a.symbol() == b.symbol())
+                || (symbol_kind == SymbolKind.IMPLICIT_FIELD && Strings.same(a.text(), b.text()));
+        }
+        if (kind == NodeKind::UNARY && a.op_kind() == b.op_kind()
+            && (a.op_kind() == TokenKind::AMPERSAND || a.op_kind() == TokenKind::STAR)) {
+            if (a.op_kind() == TokenKind::STAR) {
+                *local_only = false;
+            }
+            return PromiseAudit.same_expression(a.first(), b.first(), local_only);
+        }
+        if (kind == NodeKind::FIELD_ACCESS && a.symbol_kind() == SymbolKind.FIELD && b.symbol_kind() == SymbolKind.FIELD) {
+            *local_only = false;
+            return Strings.same(a.text(), b.text()) && PromiseAudit.same_expression(a.first(), b.first(), local_only);
+        }
+        return false;
+    }
+
+    // Two pointers to the same memory only break 'noalias' when the callee may write through one of them.
+    unsafe void aliased_arguments(Node* node, FunctionInfo* callee) {
+        if (Effects.within(EffectsAnalysis.inherited(callee), Effects.IO)) {
+            return;
+        }
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* member = PromiseAudit.parameter(callee, i);
+            if (member == null || !Attributes.has(member, "Restrict")) {
+                continue;
+            }
+            for (mut i32 k = 0; k < node.count(); k = k + 1) {
+                Node* other = PromiseAudit.parameter(callee, k);
+                if (k == i || other == null || (k < i && Attributes.has(other, "Restrict"))
+                    || (Attributes.has(member, "ReadOnly") && Attributes.has(other, "ReadOnly"))) {
+                    continue;
+                }
+                Node* argument = node.child(k);
+                if (!PromiseAudit.pointer_typed(argument)) {
+                    continue;
+                }
+                mut bool local_only = true;
+                if (!PromiseAudit.same_expression(node.child(i), argument, &local_only)
+                    || PromiseAudit.changes_values(node, false) || (!local_only && PromiseAudit.argument_calls(node))) {
+                    continue;
+                }
+                this.report(argument, PromiseAudit.text("the same pointer is passed twice, but parameter '", member.text(), "' is [Restrict]"));
+            }
+        }
+    }
+
+    static unsafe bool argument_calls(Node* node) {
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            if (PromiseAudit.changes_values(node.child(i), true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void settle_completion() {
+        SymbolTable* symbols = this.symbols;
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            if (info.is_extern && info.node != null && !Attributes.has(info.node, "NoReturn")) {
+                ptr<i8> name = CodeGenerator.base_name(info.name);
+                PromiseSummary* summary = (PromiseSummary*)info.promises;
+                summary.completes = Effects.of_c_library(name) != Effects.INVALID && !Strings.same(name, "exit")
+                    && !Strings.same(name, "abort") && !Strings.same(name, "qsort") && !Strings.same(name, "read")
+                    && !Strings.same(name, "getchar");
+            }
+        }
+        mut bool changed = true;
+        while (changed) {
+            changed = false;
+            for (mut i32 i = 0; i < functions.length; i = i + 1) {
+                FunctionInfo* info = (FunctionInfo*)functions.get(i);
+                PromiseSummary* summary = (PromiseSummary*)info.promises;
+                if (summary.completes || !PromiseAudit.has_body(info) || info.is_async || Attributes.has(info.node, "NoReturn")) {
+                    continue;
+                }
+                Node* declaration = info.node;
+                if (PromiseAudit.surely_finishes(declaration.first())) {
+                    summary.completes = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Whether evaluating the node always comes out the other side.
+    static unsafe bool surely_finishes(Node* node) {
+        if (node == null) {
+            return true;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA) {
+            return true;
+        }
+        if (kind == NodeKind::WHILE || kind == NodeKind::DO_WHILE || kind == NodeKind::FOR || kind == NodeKind::SWITCH
+            || kind == NodeKind::SWITCH_EXPR || kind == NodeKind::THROW_STMT || kind == NodeKind::TRY_EXPR
+            || kind == NodeKind::AWAIT_EXPR || kind == NodeKind::SPAWN_STMT || kind == NodeKind::ATOMIC_STMT) {
+            return false;
+        }
+        if (kind == NodeKind::INTRINSIC && (node.op() == Intrinsic.PANIC || node.op() == Intrinsic.TRAP
+            || node.op() == Intrinsic.UNREACHABLE || node.op() == Intrinsic.DEBUGTRAP || node.op() == Intrinsic.ASSUME)) {
+            return false;
+        }
+        if (kind == NodeKind::CALL && !ProgressProof.direct_callee(node.first())) {
+            return false;
+        }
+        if (ProgressProof.calls_function(node.symbol_kind()) && node.symbol() != null) {
+            FunctionInfo* callee = (FunctionInfo*)node.symbol();
+            PromiseSummary* summary = (PromiseSummary*)callee.promises;
+            if (summary == null || !summary.completes) {
+                return false;
+            }
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0 && !PromiseAudit.surely_finishes(Ast.at((i32)stored))) {
+                return false;
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (!PromiseAudit.surely_finishes(node.child(i))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Follows the paths that are sure to run on, taking either side of a condition; true when one reaches the end of
+    // the statement. A return or throw found on such a path is reported.
+    unsafe bool returning_path(Node* node) {
+        if (node == null) {
+            return true;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::BLOCK) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (!this.returning_path(node.child(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (kind == NodeKind::RETURN || kind == NodeKind::THROW_STMT) {
+            if (PromiseAudit.surely_finishes(node.first())) {
+                this.report(node, "this function is [NoReturn], but it can return here");
+            }
+            return false;
+        }
+        if (kind == NodeKind::IF) {
+            Node* condition = node.first();
+            if (!PromiseAudit.surely_finishes(condition)) {
+                return false;
+            }
+            if (condition.kind() == NodeKind::BOOL_LITERAL) {
+                if (condition.int_value() != 0) {
+                    return this.returning_path(node.second());
+                }
+                return this.returning_path(node.third());
+            }
+            bool first = this.returning_path(node.second());
+            bool second = this.returning_path(node.third());
+            return first || second;
+        }
+        if (kind == NodeKind::EXPR_STMT || kind == NodeKind::VAR_DECL || kind == NodeKind::EMPTY) {
+            return PromiseAudit.surely_finishes(node);
+        }
+        return false;
+    }
+
+    // The functions a body calls directly, with the node that calls each.
+    unsafe void direct_calls(Node* node, PointerList* callees, PointerList* sites) {
+        if (node == null) {
+            return;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA || kind == NodeKind::FUNCTION || kind == NodeKind::SPAWN_STMT) {
+            return;
+        }
+        mut Node* target = (Node*)0;
+        if (kind == NodeKind::CALL) {
+            target = node.first();
+        } else {
+            i32 symbol_kind = node.symbol_kind();
+            if (symbol_kind != SymbolKind.FUNCTION && symbol_kind != SymbolKind.STATIC_METHOD && symbol_kind != SymbolKind.INSTANCE_METHOD) {
+                target = node;
+            }
+        }
+        if (target != null && ProgressProof.calls_function(target.symbol_kind()) && target.symbol() != null) {
+            FunctionInfo* callee = (FunctionInfo*)target.symbol();
+            if (!callee.is_async) {
+                callees.push((ptr)callee);
+                sites.push((ptr)node);
+            }
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0) {
+                this.direct_calls(Ast.at((i32)stored), callees, sites);
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.direct_calls(node.child(i), callees, sites);
+            }
+        }
+    }
+
+    unsafe bool reaches(FunctionInfo* from, FunctionInfo* goal, PointerList* seen) {
+        if (from == goal) {
+            return true;
+        }
+        if (seen.contains((ptr)from) || !PromiseAudit.has_body(from)) {
+            return false;
+        }
+        seen.push((ptr)from);
+        PointerList* callees = PointerList.create();
+        PointerList* sites = PointerList.create();
+        Node* declaration = from.node;
+        this.direct_calls(declaration.first(), callees, sites);
+        for (mut i32 i = 0; i < callees.length; i = i + 1) {
+            if (this.reaches((FunctionInfo*)callees.get(i), goal, seen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void recursion(FunctionInfo* info) {
+        PointerList* callees = PointerList.create();
+        PointerList* sites = PointerList.create();
+        Node* declaration = info.node;
+        this.direct_calls(declaration.first(), callees, sites);
+        for (mut i32 i = 0; i < callees.length; i = i + 1) {
+            FunctionInfo* callee = (FunctionInfo*)callees.get(i);
+            if (this.reaches(callee, info, PointerList.create())) {
+                ByteBuffer* message = ByteBuffer.create();
+                message.append("this function is [NoRecurse], but ");
+                if (callee == info) {
+                    message.append("it calls itself here");
+                } else {
+                    message.append("'");
+                    message.append(CodeGenerator.base_name(callee.name));
+                    message.append("' leads back to it");
+                }
+                this.report((Node*)sites.get(i), message.cstr());
+                return;
+            }
+        }
+    }
+
+    unsafe void check() {
+        SymbolTable* symbols = this.symbols;
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            if (!PromiseAudit.has_body(info)) {
+                continue;
+            }
+            Node* declaration = info.node;
+            if (declaration.is_library_interface()) {
+                continue;
+            }
+            this.enter(info, true);
+            this.walk(declaration.first(), true);
+            if (info.is_async) {
+                continue;
+            }
+            if (Attributes.has(declaration, "NoRecurse")) {
+                this.recursion(info);
+            }
+            if (Attributes.has(declaration, "NoReturn") && this.returning_path(declaration.first())) {
+                this.report(declaration, "this function is [NoReturn], but it can reach the end of its body");
+            }
+        }
+    }
+}

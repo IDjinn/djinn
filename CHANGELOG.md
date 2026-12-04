@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
 - Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
 
 ### Changed
