@@ -40,13 +40,7 @@ djinnc <input.djinn> [-o out] [--runtime-dir dir] [--no-link] [--emit-tokens] [-
 
 `DJINN_CLANG` overrides the clang executable. Tests: `../tests/djinnc/run.sh <djinnc> <runtime dir>`.
 
-## Supported
+## Language
 
-Functions, extern functions and blocks, namespaces, imports, local variables, integer/float/bool/string/null
-literals, arithmetic, comparison, short-circuit logic, casts, pointers (`&`, `*`, indexing), calls including
-variadics, `if`, `while`, `do-while`, `for`, `break`, `continue`, `return`.
-
-## Not yet supported
-
-Structs and methods in codegen (parsed only), generics, enums and `switch`, interfaces/impl, async,
-exceptions, string interpolation, arrays, `NodeKind`/`TokenKind` as real enums (needs `==` on enums in stage0).
+The language djinnc compiles is described in the [documentation](https://djinn-docs.vercel.app) and its syntax in
+[GRAMMAR.md](../GRAMMAR.md).
