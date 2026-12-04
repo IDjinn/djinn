@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
 - Procedural macros can use `==` and `switch` on `str`, string interpolation and other code of the core and the std. A library with a `proc macro` now also stores a self-contained object for the compiler to run; before, the macro failed with `jit: Symbols not found`. Such libraries must be built again.
 
 ## [0.8.1] - 2026-12-03
