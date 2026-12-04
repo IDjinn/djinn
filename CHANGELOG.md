@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `djinn.proj` says what a project builds under `output:`: `type:` is `executable`, `library`, `static-library`, `shared-library` or `object` (`--type` on the command line), and `target:` the machine (`wasm`, `web` or a triple). The static, shared and object outputs are for foreign programs and expose their `[Export]` functions under C names. `library-mode: true` still builds a library; `djinnc new` writes `type:`.
+- VS Code: a `.djlib` opens as the report of `djinnc --inspect-lib`; **Djinn: Set Project Output...** and **Djinn: Build As...** choose the output type and machine, and tasks take `outputType` and `machine`.
 - The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
 - `constexpr` evaluates `i128` and `u128`: arithmetic in every overflow mode, shifts up to 127 bits, bitwise operators, comparisons and conversions, with the same results as at run time. `%` on floats is evaluated too.
 
