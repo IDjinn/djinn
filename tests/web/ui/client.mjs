@@ -3,6 +3,13 @@
 import { Document, serialize } from "../fake_dom.js";
 import { run } from "../../../runtime/web/djinn.js";
 import { check, waitFrames } from "./support.mjs";
+import { createServer } from "node:http";
+
+const server = createServer((request, response) => {
+  response.setHeader("Connection", "close");
+  response.end(request.url === "/greeting" ? "hello over HTTP" : "");
+});
+await new Promise((listening) => server.listen(38521, "127.0.0.1", listening));
 
 const document = new Document();
 const location = { pathname: "/", search: "", hash: "" };
@@ -39,5 +46,21 @@ check(click.defaultPrevented, "a click that navigates cancels the browser's defa
 check(byId("bad").getAttribute("href") === "about:invalid#blocked", "a javascript: URL is blocked");
 
 check(!serialize(document.body).includes("dj-invalid"), "no invalid tags");
+
+const later = (milliseconds) => new Promise((done) => setTimeout(done, milliseconds));
+await later(60);
+check(byId("total").textContent === "42", "a resource is fetched while the page runs: " + byId("total").textContent);
+document.fire("click", byId("save"));
+check(byId("saved").textContent === "0", "an async handler returns before it finishes");
+await later(60);
+check(byId("saved").textContent === "1", "and finishes later: " + byId("saved").textContent);
+check(byId("wait") === null && byId("retry") && byId("retry").textContent === "no signal", "a failure reaches the ErrorBoundary");
+document.fire("click", byId("fix"));
+document.fire("click", byId("retry"));
+await later(60);
+check(byId("retry") === null && byId("status").textContent === "signal", "retry asks again");
+for (let turn = 0; turn < 40 && !byId("greeting"); turn++) await later(25);
+check(byId("greeting") && byId("greeting").textContent === "hello over HTTP", "HttpClient fetches over the network: " + byId("remote").textContent);
+server.close();
 await waitFrames(program);
 console.log("PASS client");

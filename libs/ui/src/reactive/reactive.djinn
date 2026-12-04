@@ -41,6 +41,9 @@ struct mut ReactiveGraph {
     void** values;
     u32* sizes;
     u32* owners;
+    u32* ages;
+    void** suspends;
+    void** catches;
     IdList* sources;
     IdList* observers;
     IdList* children;
@@ -62,11 +65,50 @@ struct mut ReactiveGraph {
     bool flushing;
     bool static_mode;
     IdList queue;
+    void* blank;
+    u32 blank_size;
 }
 
 // Fine-grained reactivity with push-pull propagation: a write marks observers DIRTY and their dependents CHECK,
 // then effects pull fresh values, so a memo whose result did not change stops the update (no glitches, no extra runs).
 struct Reactive {
+    // A signal or memo handle is the slot in the low bits and, above them, how many nodes held that slot before: a
+    // task that finishes after its component was removed can then not reach whatever took the slot over.
+    const u32 SLOT_BITS = 20;
+    const u32 SLOT_MASK = 1048575;
+    const u32 AGE_MASK = 4095;
+
+    public static unsafe u32 handle(u32 id) {
+        return id | ((Reactive.graph().ages[id] & Reactive.AGE_MASK) << Reactive.SLOT_BITS);
+    }
+
+    // The slot a handle still names, 0 once that node was disposed.
+    static unsafe u32 slot(u32 handle) {
+        ReactiveGraph* g = Reactive.graph();
+        u32 id = handle & Reactive.SLOT_MASK;
+        if (id >= g.count || g.kinds[id] == ReactiveKind.FREE) {
+            return 0;
+        }
+        if ((g.ages[id] & Reactive.AGE_MASK) != (handle >> Reactive.SLOT_BITS)) {
+            return 0;
+        }
+        return id;
+    }
+
+    // A disposed signal reads as all zero bytes.
+    public static unsafe void* or_blank(void* value, u32 size) {
+        if (value != (void*)0) {
+            return value;
+        }
+        ReactiveGraph* g = Reactive.graph();
+        if (g.blank_size < size) {
+            g.blank = __djinn_realloc(g.blank, (size_long)size);
+            g.blank_size = size;
+        }
+        memset(g.blank, 0, (size_long)size);
+        return g.blank;
+    }
+
     public static unsafe ReactiveGraph* graph() {
         if (reactive_graph == null) {
             ReactiveGraph* g = (ReactiveGraph*)__djinn_alloc_zeroed((size_long)sizeof(ReactiveGraph));
@@ -91,6 +133,9 @@ struct Reactive {
         g.values = (void**)Reactive.resize((void*)g.values, old, wanted, 8);
         g.sizes = (u32*)Reactive.resize((void*)g.sizes, old, wanted, 4);
         g.owners = (u32*)Reactive.resize((void*)g.owners, old, wanted, 4);
+        g.ages = (u32*)Reactive.resize((void*)g.ages, old, wanted, 4);
+        g.suspends = (void**)Reactive.resize((void*)g.suspends, old, wanted, 8);
+        g.catches = (void**)Reactive.resize((void*)g.catches, old, wanted, 8);
         g.sources = (IdList*)Reactive.resize((void*)g.sources, old, wanted, sizeof(IdList));
         g.observers = (IdList*)Reactive.resize((void*)g.observers, old, wanted, sizeof(IdList));
         g.children = (IdList*)Reactive.resize((void*)g.children, old, wanted, sizeof(IdList));
@@ -120,6 +165,9 @@ struct Reactive {
             g.values[id] = __djinn_alloc_zeroed((size_long)size);
         }
         g.owners[id] = g.owner;
+        // owner 0 is "none", whose entries stay empty
+        g.suspends[id] = g.suspends[g.owner];
+        g.catches[id] = g.catches[g.owner];
         if (g.owner != 0) {
             IdList* siblings = &g.children[g.owner];
             siblings.push(id);
@@ -137,7 +185,7 @@ struct Reactive {
         u32 id = Reactive.allocate(ReactiveKind.SIGNAL, size);
         ReactiveGraph* g = Reactive.graph();
         memcpy(g.values[id], initial, (size_long)size);
-        return id;
+        return Reactive.handle(id);
     }
 
     public static unsafe void track(u32 id) {
@@ -156,7 +204,11 @@ struct Reactive {
     }
 
     // The current value of a signal or memo, recorded as a dependency of the running computation.
-    public static unsafe void* read(u32 id) {
+    public static unsafe void* read(u32 handle) {
+        u32 id = Reactive.slot(handle);
+        if (id == 0) {
+            return (void*)0;
+        }
         Reactive.track(id);
         ReactiveGraph* g = Reactive.graph();
         if (g.kinds[id] == ReactiveKind.MEMO) {
@@ -165,7 +217,11 @@ struct Reactive {
         return g.values[id];
     }
 
-    public static unsafe void* peek(u32 id) {
+    public static unsafe void* peek(u32 handle) {
+        u32 id = Reactive.slot(handle);
+        if (id == 0) {
+            return (void*)0;
+        }
         ReactiveGraph* g = Reactive.graph();
         if (g.kinds[id] == ReactiveKind.MEMO) {
             Reactive.update(id);
@@ -184,14 +240,22 @@ struct Reactive {
         return true;
     }
 
-    public static unsafe void write(u32 id, void* value) {
-        if (Reactive.store(id, value)) {
-            Reactive.notify(id);
+    public static unsafe void write(u32 handle, void* value) {
+        u32 id = Reactive.slot(handle);
+        if (id != 0 && Reactive.store(id, value)) {
+            Reactive.publish(id);
         }
     }
 
     // Marks everything that read 'id' as stale and runs the effects that depend on it (unless inside a batch).
-    public static unsafe void notify(u32 id) {
+    public static unsafe void notify(u32 handle) {
+        u32 id = Reactive.slot(handle);
+        if (id != 0) {
+            Reactive.publish(id);
+        }
+    }
+
+    static unsafe void publish(u32 id) {
         ReactiveGraph* g = Reactive.graph();
         IdList* observers = &g.observers[id];
         for (mut u32 i = 0; i < observers.count; i = i + 1) {
@@ -337,6 +401,7 @@ struct Reactive {
             g.values[id] = (void*)0;
         }
         g.kinds[id] = ReactiveKind.FREE;
+        g.ages[id] = g.ages[id] + 1;
         g.live = g.live - 1;
         IdList* free_nodes = &g.free_nodes;
         free_nodes.push(id);

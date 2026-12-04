@@ -5,6 +5,7 @@
 #include "scheduler.c"
 #include "io_file.c"
 #include "io_socket.c"
+#include "io_http.c"
 #include "diagnostics.c"
 #include "threads.c"
 #include "console.c"

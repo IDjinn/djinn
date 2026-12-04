@@ -1,6 +1,8 @@
 #include "runtime_internal.h"
 
 djinn_runtime_t djinn_rt;
+static void stop_background_workers(void);
+void __djinn_runtime_ensure(void);
 static djinn_coro_entry_t* coro_table = NULL;
 static size_t coro_table_capacity = 0;
 static size_t coro_table_count = 0;
@@ -511,6 +513,11 @@ static int djinn_logical_cores(void)
  * resources. The configured count is still resolved and kept in pool.configured_threads. */
 #define DJINN_SCHEDULE_ON_POOL 0
 
+void __djinn_runtime_ensure(void)
+{
+    if (!djinn_rt.running) __djinn_runtime_init(0);
+}
+
 void __djinn_runtime_init(int num_threads)
 {
     num_threads = djinn_resolve_thread_count(num_threads);
@@ -625,6 +632,7 @@ void __djinn_runtime_init(int num_threads)
 void __djinn_runtime_shutdown(void)
 {
     DJINN_TRACE("runtime shutting down");
+    stop_background_workers();
     djinn_rt.running = 0;
     djinn_rt.pool.shutdown = 1;
 
@@ -721,6 +729,7 @@ void __djinn_runtime_shutdown(void)
 void __djinn_spawn(void* coro_handle)
 {
     DJINN_ASSERT(coro_handle, "coro handle is NULL");
+    __djinn_runtime_ensure();
     djinn_enqueue_task(&djinn_rt.ready_queue, coro_handle);
 }
 
@@ -940,4 +949,363 @@ int __djinn_event_loop(void* main_handle)
 void __djinn_event_loop_run(void* main_handle)
 {
     run_event_loop_core(main_handle);
+}
+
+/* ── Host-driven loop ──────────────────────────────────────────────────────────────────────────────────────────────
+ * A host with a loop of its own (a window, an Android activity) does not block in the event loop: it calls
+ * __djinn_loop_poll once per turn, on the same thread, so coroutines only ever run between two events or frames. */
+
+static void (*djinn_host_waker)(void) = NULL;
+
+void __djinn_loop_set_waker(void (*waker)(void))
+{
+    __atomic_store_n(&djinn_host_waker, waker, __ATOMIC_RELEASE);
+}
+
+/* A coroutine made ready by another thread: queue it and wake a host that sleeps on its own events. */
+void djinn_post_ready(void* handle)
+{
+    djinn_enqueue_task(&djinn_rt.ready_queue, handle);
+    void (*waker)(void) = __atomic_load_n(&djinn_host_waker, __ATOMIC_ACQUIRE);
+    if (waker) waker();
+}
+
+static void step_coro(void* handle)
+{
+    if (!__djinn_coro_done(handle))
+    {
+        __djinn_task_depth++;
+        __djinn_coro_resume(handle);
+        __djinn_task_depth--;
+        if (!__djinn_coro_done(handle))
+        {
+            if (!djinn_is_waiting(handle)) djinn_enqueue_task(&djinn_rt.ready_queue, handle);
+            return;
+        }
+    }
+    process_completed_coro(handle, NULL);
+}
+
+static int32_t background_jobs = 0;
+
+/* Runs ready coroutines for at most budget_ms (at least one) and fires due timers; never blocks. Returns how long the
+ * host may sleep: 0 when work is ready, the milliseconds to the next timer, or -1 when nothing is scheduled here
+ * (I/O and background work wake the host through the waker or __djinn_loop_wait). */
+int64_t __djinn_loop_poll(int64_t budget_ms)
+{
+    if (!djinn_rt.running) return -1;
+    djinn_fire_timers();
+    const int64_t end = __djinn_monotonic_precise_ms() + budget_ms;
+    void* handle;
+    while ((handle = djinn_dequeue_task(&djinn_rt.ready_queue)) != NULL)
+    {
+        step_coro(handle);
+        if (__djinn_monotonic_precise_ms() >= end) break;
+    }
+    const int64_t next = djinn_fire_timers();
+    return djinn_rt.ready_queue.count > 0 ? 0 : next;
+}
+
+/* 1 while a coroutine is ready, waits (a timer, I/O, a child) or has work on a background thread. */
+int32_t __djinn_loop_pending(void)
+{
+    if (!djinn_rt.running) return 0;
+    return djinn_rt.ready_queue.count > 0 || coro_table_count > 0 || djinn_timers != NULL
+        || __atomic_load_n(&background_jobs, __ATOMIC_ACQUIRE) > 0;
+}
+
+/* Sleeps up to milliseconds, less when a timer is due or another thread makes a coroutine ready. */
+void __djinn_loop_wait(int64_t milliseconds)
+{
+    if (!djinn_rt.running)
+    {
+        __djinn_thread_sleep(milliseconds);
+        return;
+    }
+    const int64_t next = djinn_fire_timers();
+    if (next >= 0 && next < milliseconds) milliseconds = next;
+    djinn_wait_for_task(&djinn_rt.ready_queue, milliseconds);
+}
+
+/* ── Background workers ────────────────────────────────────────────────────────────────────────────────────────────
+ * Plain C functions run off the loop thread: CPU work a coroutine awaits (__djinn_background_run) and data-parallel
+ * loops the caller joins (__djinn_parallel_for). Coroutines themselves never move to these threads. */
+
+#define DJINN_MAX_BACKGROUND 8
+
+typedef struct djinn_job
+{
+    void (*run)(void*);
+    void* argument;
+    void* coro;
+    struct djinn_job* next;
+} djinn_job_t;
+
+typedef struct
+{
+    void (*body)(void*, int32_t);
+    void* context;
+    int32_t count;
+    int32_t next;
+    int32_t done;
+    int32_t references;
+} djinn_parallel_t;
+
+static djinn_job_t* jobs_head = NULL;
+static djinn_job_t* jobs_tail = NULL;
+static int jobs_stop = 0;
+static int worker_count = 0;
+#ifdef _WIN32
+static HANDLE workers[DJINN_MAX_BACKGROUND];
+static CRITICAL_SECTION jobs_mutex;
+static CONDITION_VARIABLE jobs_cond;
+#define JOBS_LOCK() EnterCriticalSection(&jobs_mutex)
+#define JOBS_UNLOCK() LeaveCriticalSection(&jobs_mutex)
+#define JOBS_WAIT() SleepConditionVariableCS(&jobs_cond, &jobs_mutex, INFINITE)
+#define JOBS_SIGNAL() WakeConditionVariable(&jobs_cond)
+#define JOBS_BROADCAST() WakeAllConditionVariable(&jobs_cond)
+#define DJINN_YIELD() SwitchToThread()
+#else
+static pthread_t workers[DJINN_MAX_BACKGROUND];
+static pthread_mutex_t jobs_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
+#define JOBS_LOCK() pthread_mutex_lock(&jobs_mutex)
+#define JOBS_UNLOCK() pthread_mutex_unlock(&jobs_mutex)
+#define JOBS_WAIT() pthread_cond_wait(&jobs_cond, &jobs_mutex)
+#define JOBS_SIGNAL() pthread_cond_signal(&jobs_cond)
+#define JOBS_BROADCAST() pthread_cond_broadcast(&jobs_cond)
+#define DJINN_YIELD() sched_yield()
+#endif
+
+static DJINN_THREAD_FN(djinn_background_thread)
+{
+    (void)arg;
+    for (;;)
+    {
+        JOBS_LOCK();
+        while (!jobs_head && !jobs_stop) JOBS_WAIT();
+        if (jobs_stop)
+        {
+            JOBS_UNLOCK();
+            break;
+        }
+        djinn_job_t* job = jobs_head;
+        jobs_head = job->next;
+        if (!jobs_head) jobs_tail = NULL;
+        JOBS_UNLOCK();
+        job->run(job->argument);
+        if (job->coro)
+        {
+            djinn_post_ready(job->coro);
+            __atomic_sub_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
+        }
+        free(job);
+    }
+    return 0;
+}
+
+/* Called on the loop thread only. */
+static int start_background_workers(void)
+{
+    if (worker_count > 0) return worker_count;
+    int wanted = djinn_logical_cores() - 1;
+    if (wanted < 1) wanted = 1;
+    if (wanted > DJINN_MAX_BACKGROUND) wanted = DJINN_MAX_BACKGROUND;
+#ifdef _WIN32
+    InitializeCriticalSection(&jobs_mutex);
+    InitializeConditionVariable(&jobs_cond);
+#endif
+    jobs_stop = 0;
+    for (int i = 0; i < wanted; i++)
+    {
+#ifdef _WIN32
+        workers[worker_count] = CreateThread(NULL, 0, djinn_background_thread, NULL, 0, NULL);
+        if (workers[worker_count]) worker_count++;
+#else
+        if (pthread_create(&workers[worker_count], NULL, djinn_background_thread, NULL) == 0) worker_count++;
+#endif
+    }
+    return worker_count;
+}
+
+static void stop_background_workers(void)
+{
+    if (worker_count == 0) return;
+    JOBS_LOCK();
+    jobs_stop = 1;
+    JOBS_BROADCAST();
+    JOBS_UNLOCK();
+    for (int i = 0; i < worker_count; i++)
+    {
+#ifdef _WIN32
+        WaitForSingleObject(workers[i], INFINITE);
+        CloseHandle(workers[i]);
+#else
+        pthread_join(workers[i], NULL);
+#endif
+    }
+    worker_count = 0;
+    while (jobs_head)
+    {
+        djinn_job_t* next = jobs_head->next;
+        free(jobs_head);
+        jobs_head = next;
+    }
+    jobs_tail = NULL;
+    background_jobs = 0;
+#ifdef _WIN32
+    DeleteCriticalSection(&jobs_mutex);
+#endif
+}
+
+static void push_job(void (*run)(void*), void* argument, void* coro, int urgent)
+{
+    djinn_job_t* job = (djinn_job_t*)malloc(sizeof(djinn_job_t));
+    DJINN_ASSERT(job, "Out of memory");
+    job->run = run;
+    job->argument = argument;
+    job->coro = coro;
+    JOBS_LOCK();
+    if (urgent)
+    {
+        job->next = jobs_head;
+        jobs_head = job;
+        if (!jobs_tail) jobs_tail = job;
+    }
+    else
+    {
+        job->next = NULL;
+        if (jobs_tail) jobs_tail->next = job;
+        else jobs_head = job;
+        jobs_tail = job;
+    }
+    JOBS_SIGNAL();
+    JOBS_UNLOCK();
+}
+
+/* run(argument) on a worker thread; the coroutine, which suspends right after, resumes on the loop thread when it
+ * returns. Without a worker thread it runs here. */
+void __djinn_background_run(void (*run)(void*), void* argument, void* coro)
+{
+    DJINN_ASSERT(run, "background function is NULL");
+    DJINN_ASSERT(coro, "coro handle is NULL");
+    __djinn_runtime_ensure();
+    __djinn_mark_waiting(coro);
+    if (start_background_workers() == 0)
+    {
+        run(argument);
+        djinn_enqueue_task(&djinn_rt.ready_queue, coro);
+        return;
+    }
+    __atomic_add_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
+    push_job(run, argument, coro, 0);
+}
+
+typedef struct
+{
+    void (*run)(void*);
+    void* argument;
+    void* coro;
+} djinn_own_thread_t;
+
+static DJINN_THREAD_FN(djinn_own_thread)
+{
+    djinn_own_thread_t job = *(djinn_own_thread_t*)arg;
+    free(arg);
+    job.run(job.argument);
+    djinn_post_ready(job.coro);
+    __atomic_sub_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
+    return 0;
+}
+
+/* run(argument) on a thread of its own, for work that waits (a network request) and would starve the workers; the
+ * coroutine, which suspends right after, resumes on the loop thread when it returns. Without a thread it runs here. */
+void __djinn_thread_run(void (*run)(void*), void* argument, void* coro)
+{
+    DJINN_ASSERT(run, "thread function is NULL");
+    DJINN_ASSERT(coro, "coro handle is NULL");
+    __djinn_runtime_ensure();
+    __djinn_mark_waiting(coro);
+    djinn_own_thread_t* job = (djinn_own_thread_t*)malloc(sizeof(djinn_own_thread_t));
+    DJINN_ASSERT(job, "Out of memory");
+    job->run = run;
+    job->argument = argument;
+    job->coro = coro;
+    __atomic_add_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, 0, djinn_own_thread, job, 0, NULL);
+    if (thread)
+    {
+        CloseHandle(thread);
+        return;
+    }
+#else
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, djinn_own_thread, job) == 0)
+    {
+        pthread_detach(thread);
+        return;
+    }
+#endif
+    free(job);
+    __atomic_sub_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
+    run(argument);
+    djinn_enqueue_task(&djinn_rt.ready_queue, coro);
+}
+
+int32_t __djinn_parallel_workers(void)
+{
+    __djinn_runtime_ensure();
+    return start_background_workers() + 1;
+}
+
+/* Run by every thread of one parallel loop at once (the workers through parallel_helper, and the caller): each atomic
+ * increment hands out an index no other thread gets. */
+static void parallel_claim(djinn_parallel_t* work)
+{
+    for (;;)
+    {
+        const int32_t index = __atomic_fetch_add(&work->next, 1, __ATOMIC_ACQ_REL);
+        if (index >= work->count) break;
+        work->body(work->context, index);
+        __atomic_add_fetch(&work->done, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+static void parallel_release(djinn_parallel_t* work)
+{
+    if (__atomic_sub_fetch(&work->references, 1, __ATOMIC_ACQ_REL) == 0) free(work);
+}
+
+static void parallel_helper(void* argument)
+{
+    djinn_parallel_t* work = (djinn_parallel_t*)argument;
+    parallel_claim(work);
+    parallel_release(work);
+}
+
+/* body(context, i) for every i in [0, count), shared with the workers; returns when all are done. The caller takes
+ * indices too, so a busy pool only makes the loop slower, never stuck. */
+void __djinn_parallel_for(void (*body)(void*, int32_t), void* context, int32_t count)
+{
+    if (count <= 0) return;
+    const int helpers = count > 1 ? __djinn_parallel_workers() - 1 : 0;
+    if (helpers <= 0)
+    {
+        for (int32_t i = 0; i < count; i++) body(context, i);
+        return;
+    }
+    djinn_parallel_t* work = (djinn_parallel_t*)malloc(sizeof(djinn_parallel_t));
+    DJINN_ASSERT(work, "Out of memory");
+    const int used = helpers < count - 1 ? helpers : count - 1;
+    work->body = body;
+    work->context = context;
+    work->count = count;
+    work->next = 0;
+    work->done = 0;
+    work->references = used + 1;
+    for (int i = 0; i < used; i++) push_job(parallel_helper, work, NULL, 1);
+    parallel_claim(work);
+    while (__atomic_load_n(&work->done, __ATOMIC_ACQUIRE) < count) DJINN_YIELD();
+    parallel_release(work);
 }

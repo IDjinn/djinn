@@ -229,6 +229,8 @@ static JavaVM* djinn_process_vm = NULL;
 jobject djinn_android_activity(void) { return djinn_process_activity; }
 JavaVM* djinn_android_vm(void) { return djinn_process_vm; }
 
+extern void __djinn_loop_set_waker(void (*waker)(void));
+
 // Wakes the app thread's looper (a reply from the system arrived on another thread).
 void djinn_android_wake(void) { if (djinn_looper != NULL) ALooper_wake(djinn_looper); }
 
@@ -244,6 +246,7 @@ void android_main(struct android_app* app)
     djinn_process_activity = app->activity->clazz;
     djinn_process_vm = app->activity->vm;
     djinn_looper = ALooper_forThread();
+    __djinn_loop_set_waker(djinn_android_wake);
     redirect_stdio();
     app->onAppCmd = on_command;
     app->onInputEvent = on_input;

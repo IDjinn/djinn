@@ -165,7 +165,9 @@ build of the program does not invalidate it. The program takes from it only the 
   `--program app.js` (or an `app.js` in `--public`) writes the `<script>` for them and a `modulepreload` of the runtime,
   sends the runtime with `Cache-Control: immutable` (`static-cache: <seconds>` in the `compiler:` section of `djinn.proj`, available to code as `Build.StaticCache`, a year by default; `--cache <seconds>` on the server wins; never in a debug build) and writes a program of
   at most 2048 bytes into the page. See `libs/ui/README.md`.
-- Not supported yet (a `WEB_NOT_SUPPORTED` diagnostic says so): pointers and `unsafe` memory, `async`, `throws`, enum
+- `async` functions are JavaScript `async` functions, a `task` is a promise and `spawn` starts it; `Task.delay` and
+  `Task.pause` work. `.sync` cannot block a page and is an error unless the function never suspends.
+- Not supported yet (a `WEB_NOT_SUPPORTED` diagnostic says so): pointers and `unsafe` memory, `throws`, enum
   payloads, variadic packing outside `[Js]` bindings.
 - The platform is `web`, so `name.web.djinn` files and `[Platform(web)]` apply, and `Platform.Web` is true.
 
@@ -181,7 +183,8 @@ app.wasm`.
 - The runtime has the allocator, the libc functions Djinn declares (with 64-bit sizes, as on the desktop), `printf`,
   math (from JavaScript's `Math`), JSON, the logger and a single-threaded event loop that never blocks: `Task.delay`
   sets a browser timer, and an async `main` returns at once and reports its exit code when it finishes. Files,
-  processes, sockets and threads fail as error values.
+  processes, sockets and threads fail as error values. `std::net::HttpClient` uses the page's `fetch`, here and on
+  `--target web`.
 - A synchronous wait (`.sync`) works only while nothing waits for a timer; otherwise it fails with a runtime error.
   Make the caller async.
 - `extern "JS" { struct ... }` and `extern "C" { struct ... }` declare interop structs (see GRAMMAR.md); `"JS"` and `"C"` are languages, any other string is a module.
