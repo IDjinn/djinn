@@ -55,4 +55,4 @@ coroutine promise, so there is no allocation. An async function that lists sever
 aborts. A function marked `[NoReturn]` (and `panic`, `unreachable`) ends the control flow: the compiler emits
 `unreachable` after the call and assumes the program never continues from there.
 
-Contracts (`require` / `ensure`) will be integrated with errors later.
+Contracts (`require` / `ensure`) are described in [contracts.md](contracts.md).
