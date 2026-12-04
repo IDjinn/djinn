@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- `[Dereferenceable(n)]` and `[DereferenceableOrNull(n)]` on pointer parameters and on the result of a function, `[NoUndef]` on parameters and results, and `[NoFree]` on pointer parameters. They are promises to the optimizer: a false one is undefined behaviour, and one the type cannot carry is dropped with a warning (`E8000`).
+
 ### Changed
 - **Breaking:** pointer arithmetic (`p + i`, `p - i`, `++`, `--`, `+=`, `-=`) needs `unsafe` on every pointer, not only on raw ones (`E3052`). Safe code could read outside an object with `*(p + 1000)`.
 - **Breaking:** making a `T*` or `T*?` out of `void*`, a raw pointer or a pointer to another element type needs `unsafe`, by a cast or implicitly (`E3052`). Casts between integers of the same width, conversions to `void*` or to a raw pointer, and arguments of `extern` functions are unaffected.
