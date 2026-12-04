@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
 ### Added
 - `djinn.proj` says what a project builds under `output:`: `type:` is `executable`, `library`, `static-library`, `shared-library` or `object` (`--type` on the command line), and `target:` the machine (`wasm`, `web` or a triple). The static, shared and object outputs are for foreign programs and expose their `[Export]` functions under C names. `library-mode: true` still builds a library; `djinnc new` writes `type:`.
 - VS Code: a `.djlib` opens as the report of `djinnc --inspect-lib`; **Djinn: Set Project Output...** and **Djinn: Build As...** choose the output type and machine, and tasks take `outputType` and `machine`.
