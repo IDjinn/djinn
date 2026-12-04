@@ -6,13 +6,6 @@
 - The compiler checks attribute promises and warns (`W8006`) when it can show one is false: `[Const]` reading memory, `[NoRecurse]` in a call cycle, `[NoFree]` freeing, `[NoReturn]` returning, writes through `[ReadOnly]`, reads through `[WriteOnly]`, `null` for or tested against `[NonNull]`, and one pointer passed twice with `[Restrict]`. `--verify-attrs` makes them errors (`E8006`). `[Pure]` violations stay `E7003` (#42).
 - `constexpr` evaluates `i128` and `u128`: arithmetic in every overflow mode, shifts up to 127 bits, bitwise operators, comparisons and conversions, with the same results as at run time. `%` on floats is evaluated too.
 
-### Fixed
-- A folded negative `i128` constant reached the program as a positive number, and an `i128` could not be initialized with a literal above the `i64` range.
-- An integer literal larger than 64 bits wrapped without a word; it is now error `E1003`.
-- `++` and `--` in a `constexpr` function ignored the overflow mode, and saturating `MIN / -1` was a compile error although it gives `MAX_VALUE` at run time.
-- `-0.0` and `0.0` are one key in a `map`: their hashes differed.
-- Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
-
 ### Changed
 - **Breaking:** pointer arithmetic (`p + i`, `p - i`, `++`, `--`, `+=`, `-=`) needs `unsafe` on every pointer, not only on raw ones (`E3052`). Safe code could read outside an object with `*(p + 1000)`.
 - **Breaking:** making a `T*` or `T*?` out of `void*`, a raw pointer or a pointer to another element type needs `unsafe`, by a cast or implicitly (`E3052`). Casts between integers of the same width, conversions to `void*` or to a raw pointer, and arguments of `extern` functions are unaffected.
@@ -22,8 +15,20 @@
 - **Breaking:** building `str`, `string`, `arr`, `slice` and the other std collections field by field, changing one of their fields or taking its address needs `unsafe` outside their own methods (`E3052`): their methods trust the pointer and the length. `[UnsafeFields]` asks the same for a struct of your own.
 
 ### Fixed
+- A folded negative `i128` constant reached the program as a positive number, and an `i128` could not be initialized with a literal above the `i64` range.
+- An integer literal larger than 64 bits wrapped without a word; it is now error `E1003`.
+- `++` and `--` in a `constexpr` function ignored the overflow mode, and saturating `MIN / -1` was a compile error although it gives `MAX_VALUE` at run time.
+- `-0.0` and `0.0` are one key in a `map`: their hashes differed.
+- Runtime: an aligned allocation whose size wraps around is refused, a process output above 2 GB stops with a report instead of overflowing its capacity, and file reads and writes of 4 GB or more no longer truncate their count on Windows.
 - The empty array literal `[]` no longer stops the program with "Size need be greater than zero".
 - `(str)bytes` and `(string)bytes` measure the text, as the implicit conversion does; before, the length was 0 and disposing the `string` freed a pointer it did not own.
+- On Windows, the procedural macros and `--run` of a library built with `--harden=strict` failed with `jit: Symbols not found: [ __guard_dispatch_icall_fptr ]` or crashed; the JIT now gives such code Control Flow Guard functions that pass every call (#197).
+- `--sanitize` with `--run` was silently ignored; it is now an error, and so is `--run` of a library built with `--sanitize=address` or `thread`. Such libraries must be built again to be recognized; their procedural macros run, from an object without instrumentation (#197).
+- Linux arm64 and Android arm64: `--harden=standard` and `strict` marked the object as using BTI and PAC but emitted neither in the program's functions (#195).
+- Cross-compiling from Windows to Linux or Android left out the position independent code and the branch markers of the target (#195).
+- Linux: `--lld` now links a position independent executable at `--harden=basic` and above, links `-shared` objects, and has arm64 defaults; `-shared` with the runtime compiled from source links (#195).
+- Runtime: ThreadSanitizer reported a data race in the runtime itself when a program ended (#195).
+- Linux arm64: linking with `--lld`, and `--run`, failed with undefined `__aarch64_*` and `__clear_cache`; the runtime no longer needs libgcc for them (#195).
 
 ## [0.8.2] - 2026-12-04
 
