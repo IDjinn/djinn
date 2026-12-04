@@ -1,0 +1,206 @@
+// Shortest round-trip decimal text for f64 and f32, with the Schubfach algorithm of Raffaello Giulietti
+// ("The Schubfach way to render doubles"). The arithmetic follows the C++ version in Alexander Bolz's Drachennest
+// (https://github.com/abolz/Drachennest, src/schubfach_64.cc), Copyright 2020 Alexander Bolz, distributed under the
+// Boost Software License, Version 1.0 (https://www.boost.org/LICENSE_1_0.txt).
+struct DjinnDecimal {
+    u64 digits;
+    i32 exponent;
+}
+// The high word of cp * g / 2^64, with its lowest bit set when the discarded fraction is not zero.
+[ForceInline] u64 djinn_float_round_to_odd(u64 g_high, u64 g_low, u64 cp) {
+    u128 low = (u128)g_low * (u128)cp;
+    u128 high = (u128)g_high * (u128)cp + (low >> 64);
+    u64 fraction = (u64w)high;
+    u64 whole = (u64w)(high >> 64);
+    if (fraction > 1) {
+        return whole | 1;
+    }
+    return whole;
+}
+// The shortest decimal that rounds back to c * 2^q, taking the nearest to the value among those of that length.
+// "narrow_below" marks a power of two, whose lower neighbour is half as far as the upper one: there the nearest
+// decimal of some length can fall outside the interval while a farther one is inside, and a digit is added instead,
+// as printing with growing precision until the text reads back would do.
+DjinnDecimal djinn_float_shortest(u64 c, i32 q, bool narrow_below) {
+    u64 outside = c & 1;
+    u64 cb = 4 * c;
+    mut u64 cbl = cb - 2;
+    u64 cbr = cb + 2;
+    // floor(log10(2^q)), or floor(log10(3/4 * 2^q)) for the narrow interval
+    mut i32 k = (q * 1262611) >> 22;
+    if (narrow_below) {
+        cbl = cb - 1;
+        k = (q * 1262611 - 524031) >> 22;
+    }
+    mut bool first = true;
+    while (true) {
+        // floor(log2(10^-k))
+        i32 h = q + ((-k * 1741647) >> 19) + 1;
+        i64 at = (i64)(292 - k) * 2;
+        u64 g_high = djinn_float_pow10[at];
+        u64 g_low = djinn_float_pow10[at + 1];
+        u64 vbl = djinn_float_round_to_odd(g_high, g_low, cbl << (u64)h);
+        u64 vb = djinn_float_round_to_odd(g_high, g_low, cb << (u64)h);
+        u64 vbr = djinn_float_round_to_odd(g_high, g_low, cbr << (u64)h);
+        u64 lower = vbl + outside;
+        u64 upper = vbr - outside;
+        u64 s = vb / 4;
+        if (s >= 10) {
+            u64 sp = s / 10;
+            bool down = lower <= 40 * sp;
+            bool up = 40 * sp + 40 <= upper;
+            if (down != up) {
+                mut u64 shorter = sp;
+                if (up) {
+                    shorter = sp + 1;
+                }
+                u64 middle = 40 * sp + 20;
+                bool nearest_up = vb > middle || (vb == middle && (sp & 1) != 0);
+                if (!narrow_below || up == nearest_up || (first && shorter % 10 == 0)) {
+                    return { .digits = shorter, .exponent = k + 1 };
+                }
+            }
+        }
+        bool down = lower <= 4 * s;
+        bool up = 4 * s + 4 <= upper;
+        u64 middle = 4 * s + 2;
+        mut bool nearest_up = vb > middle || (vb == middle && (s & 1) != 0);
+        if (!narrow_below && down != up) {
+            nearest_up = up;
+        }
+        if (!narrow_below || (nearest_up && up) || (!nearest_up && down)) {
+            if (nearest_up) {
+                return { .digits = s + 1, .exponent = k };
+            }
+            return { .digits = s, .exponent = k };
+        }
+        k = k - 1;
+        first = false;
+    }
+}
+// "value" is finite and positive.
+unsafe DjinnDecimal djinn_float_decimal(f64 value, i32 single) {
+    mut u64 fraction = 0;
+    mut i32 biased = 0;
+    mut i32 fraction_bits = 52;
+    mut i32 bias = 1075;
+    if (single != 0) {
+        f32 narrow = (f32)value;
+        mut u32 bits = 0;
+        memcpy(&bits, &narrow, 4);
+        fraction = (u64)(bits & 0x7FFFFF);
+        biased = (i32)((bits >> 23) & 0xFF);
+        fraction_bits = 23;
+        bias = 150;
+    } else {
+        mut u64 bits = 0;
+        memcpy(&bits, &value, 8);
+        fraction = bits & 0xFFFFFFFFFFFFF;
+        biased = (i32)((bits >> 52) & 0x7FF);
+    }
+    mut DjinnDecimal decimal = { .digits = 0, .exponent = 0 };
+    if (biased == 0) {
+        decimal = djinn_float_shortest(fraction, 1 - bias, false);
+    } else {
+        decimal = djinn_float_shortest(fraction | ((u64)1 << (u64)fraction_bits), biased - bias, fraction == 0 && biased > 1);
+    }
+    mut u64 digits = decimal.digits;
+    mut i32 exponent = decimal.exponent;
+    while (digits % 10 == 0) {
+        digits = digits / 10;
+        exponent = exponent + 1;
+    }
+    return { .digits = digits, .exponent = exponent };
+}
+// Writes at most 24 bytes. Fixed notation for decimal exponents -5 < e < 15, "d.dddE+XX" otherwise.
+unsafe i32 djinn_float_text(i8* out, f64 value, i32 single) {
+    if (value != value) {
+        memcpy(out, "NaN", 3);
+        return 3;
+    }
+    mut i32 n = 0;
+    mut f64 magnitude = value;
+    if (value < 0.0 || (value == 0.0 && 1.0 / value < 0.0)) {
+        out[n] = 45;
+        n = n + 1;
+        magnitude = 0.0 - value;
+    }
+    if (magnitude > 1.7976931348623157e308) {
+        memcpy(out + n, "Infinity", 8);
+        return n + 8;
+    }
+    if (magnitude == 0.0) {
+        out[n] = 48;
+        return n + 1;
+    }
+    // Every integer below 2^24 (f32) or 1e15 < 2^53 (f64) is exact and its neighbours are one apart, so its own
+    // digits are already the shortest text that reads back, and the exponent keeps it in fixed notation.
+    mut f64 exact_limit = 1e15;
+    if (single != 0) {
+        exact_limit = 16777216.0;
+    }
+    if (magnitude < exact_limit && magnitude == (f64)(u64)magnitude) {
+        return n + __djinn_format_u64(out + n, (u64)magnitude);
+    }
+    DjinnDecimal decimal = djinn_float_decimal(magnitude, single);
+    i32 count = djinn_decimal_digits(decimal.digits);
+    i32 exponent = decimal.exponent + count - 1;
+    if (exponent > -5 && exponent < 0) {
+        out[n] = 48;
+        out[n + 1] = 46;
+        n = n + 2;
+        for (mut i32 i = 0; i < -exponent - 1; i = i + 1) {
+            out[n] = 48;
+            n = n + 1;
+        }
+        return n + __djinn_format_u64(out + n, decimal.digits);
+    }
+    if (exponent >= 0 && exponent < 15) {
+        i32 whole = exponent + 1;
+        if (count <= whole) {
+            n = n + __djinn_format_u64(out + n, decimal.digits);
+            for (mut i32 i = count; i < whole; i = i + 1) {
+                out[n] = 48;
+                n = n + 1;
+            }
+            return n;
+        }
+        __djinn_format_u64(out + n + 1, decimal.digits);
+        memmove(out + n, out + n + 1, (u64)whole);
+        out[n + whole] = 46;
+        return n + count + 1;
+    }
+    __djinn_format_u64(out + n + 1, decimal.digits);
+    out[n] = out[n + 1];
+    if (count > 1) {
+        out[n + 1] = 46;
+        n = n + count + 1;
+    } else {
+        n = n + 1;
+    }
+    out[n] = 69;
+    mut i32 shown = exponent;
+    if (exponent < 0) {
+        out[n + 1] = 45;
+        shown = -exponent;
+    } else {
+        out[n + 1] = 43;
+    }
+    n = n + 2;
+    if (shown >= 100) {
+        out[n] = (i8)(48 + shown / 100);
+        n = n + 1;
+    }
+    out[n] = (i8)(48 + (shown / 10) % 10);
+    out[n + 1] = (i8)(48 + shown % 10);
+    return n + 2;
+}
+unsafe i32 __djinn_format_f64(i8* out, f64 value, i32 single) {
+    return djinn_float_text(out, value, single);
+}
+unsafe void __djinn_text_f64(void* handle, f64 value) {
+    djinn_text_commit(handle, djinn_float_text(djinn_text_tail(handle, 32), value, 0));
+}
+unsafe void __djinn_text_f32(void* handle, f32 value) {
+    djinn_text_commit(handle, djinn_float_text(djinn_text_tail(handle, 32), (f64)value, 1));
+}
