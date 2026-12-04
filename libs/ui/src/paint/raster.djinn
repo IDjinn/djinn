@@ -67,7 +67,7 @@ struct Canvas {
 }
 
 // Draws a display list on the CPU with the same rules the GPU pipeline follows (triangles, the color times the atlas
-// coverage, source-over blending, pixel centers, top-left fill rule). Tests compare frames with it, and a machine
+// (its nearest texel among the glyphs, bilinear among the pictures), source-over blending, pixel centers, top-left fill rule). Tests compare frames with it, and a machine
 // without a Vulkan device falls back to it.
 struct SoftRaster {
     static f32 edge(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) {
@@ -119,6 +119,46 @@ struct SoftRaster {
 
     static f32 channel(u32 color, u32 shift) {
         return (f32)((color >> shift) & 255);
+    }
+
+    static unsafe u32 texel_at(Atlas* atlas, u32 x, u32 y) {
+        return *(u32*)(atlas.pixels + (size_long)((y * atlas.width + x) * 4));
+    }
+
+    // The atlas at (x, y) in texels, packed like a color: the texel itself among the glyphs (and the solid block), the
+    // four around the point mixed among the pictures, which are the ones drawn at other sizes.
+    static unsafe u32 sample(Atlas* atlas, f32 x, f32 y) {
+        if (y < (f32)Fonts.GLYPH_ROWS) {
+            return SoftRaster.texel_at(atlas, SoftRaster.index(x), SoftRaster.index(y));
+        }
+        f32 cx = x - (f32)0.5;
+        f32 cy = y - (f32)0.5;
+        u32 x0 = SoftRaster.index(cx);
+        u32 y0 = SoftRaster.index(cy);
+        mut u32 x1 = x0 + 1;
+        mut u32 y1 = y0 + 1;
+        if (x1 >= atlas.width) {
+            x1 = atlas.width - 1;
+        }
+        if (y1 >= atlas.height) {
+            y1 = atlas.height - 1;
+        }
+        f32 fx = Px.max((f32)0.0, cx - (f32)x0);
+        f32 fy = Px.max((f32)0.0, cy - (f32)y0);
+        u32 a = SoftRaster.texel_at(atlas, x0, y0);
+        if (fx < (f32)0.004 && fy < (f32)0.004) {
+            return a;
+        }
+        u32 b = SoftRaster.texel_at(atlas, x1, y0);
+        u32 c = SoftRaster.texel_at(atlas, x0, y1);
+        u32 d = SoftRaster.texel_at(atlas, x1, y1);
+        mut u32 mixed = 0;
+        for (mut u32 shift = 0; shift < 32; shift = shift + 8) {
+            f32 above = SoftRaster.channel(a, shift) + (SoftRaster.channel(b, shift) - SoftRaster.channel(a, shift)) * fx;
+            f32 below = SoftRaster.channel(c, shift) + (SoftRaster.channel(d, shift) - SoftRaster.channel(c, shift)) * fx;
+            mixed = mixed | ((u32)SoftRaster.byte(above + (below - above) * fy) << shift);
+        }
+        return mixed;
     }
 
     // 0 for the low side of a quad, 1 for the high side, -1 when the value is neither.
@@ -218,14 +258,14 @@ struct SoftRaster {
             if (fx >= atlas.width || fy >= atlas.height) {
                 return true;
             }
-            u8* texel = atlas.pixels + (size_long)((fy * atlas.width + fx) * 4);
-            flat_alpha = base * ((f32)texel[3] / (f32)255.0);
+            u32 texel = SoftRaster.sample(atlas, tl.u * (f32)atlas.width, tl.v * (f32)atlas.height);
+            flat_alpha = base * (SoftRaster.channel(texel, 24) / (f32)255.0);
             if (flat_alpha <= (f32)0.0) {
                 return true;
             }
-            flat_red = red * ((f32)texel[0] / (f32)255.0);
-            flat_green = green * ((f32)texel[1] / (f32)255.0);
-            flat_blue = blue * ((f32)texel[2] / (f32)255.0);
+            flat_red = red * (SoftRaster.channel(texel, 0) / (f32)255.0);
+            flat_green = green * (SoftRaster.channel(texel, 8) / (f32)255.0);
+            flat_blue = blue * (SoftRaster.channel(texel, 16) / (f32)255.0);
         }
         for (mut i32 y = y0; y < y1; y = y + 1) {
             f32 py = (f32)y + (f32)0.5 - min_y;
@@ -237,19 +277,19 @@ struct SoftRaster {
                 mut f32 pixel_blue = flat_blue;
                 if (!flat) {
                     f32 px = (f32)x + (f32)0.5 - min_x;
-                    u32 ax = SoftRaster.index((tl.u + px * du_dx + py * du_dy) * (f32)atlas.width);
-                    u32 ay = SoftRaster.index((tl.v + px * dv_dx + py * dv_dy) * (f32)atlas.height);
-                    if (ax >= atlas.width || ay >= atlas.height) {
+                    f32 ax = (tl.u + px * du_dx + py * du_dy) * (f32)atlas.width;
+                    f32 ay = (tl.v + px * dv_dx + py * dv_dy) * (f32)atlas.height;
+                    if (SoftRaster.index(ax) >= atlas.width || SoftRaster.index(ay) >= atlas.height) {
                         continue;
                     }
-                    u8* texel = atlas.pixels + (size_long)((ay * atlas.width + ax) * 4);
-                    alpha = base * ((f32)texel[3] / (f32)255.0);
+                    u32 texel = SoftRaster.sample(atlas, ax, ay);
+                    alpha = base * (SoftRaster.channel(texel, 24) / (f32)255.0);
                     if (alpha <= (f32)0.0) {
                         continue;
                     }
-                    pixel_red = red * ((f32)texel[0] / (f32)255.0);
-                    pixel_green = green * ((f32)texel[1] / (f32)255.0);
-                    pixel_blue = blue * ((f32)texel[2] / (f32)255.0);
+                    pixel_red = red * (SoftRaster.channel(texel, 0) / (f32)255.0);
+                    pixel_green = green * (SoftRaster.channel(texel, 8) / (f32)255.0);
+                    pixel_blue = blue * (SoftRaster.channel(texel, 16) / (f32)255.0);
                 }
                 u8* p = row + (size_long)((u32)x * 4);
                 if (alpha >= (f32)0.999) {
@@ -317,20 +357,20 @@ struct SoftRaster {
                 f32 l2 = w2 / area;
                 f32 u = a.u * l0 + v1.u * l1 + v2.u * l2;
                 f32 v = a.v * l0 + v1.v * l1 + v2.v * l2;
-                u32 ax = SoftRaster.index(u * (f32)atlas.width);
-                u32 ay = SoftRaster.index(v * (f32)atlas.height);
-                if (ax >= atlas.width || ay >= atlas.height) {
+                f32 ax = u * (f32)atlas.width;
+                f32 ay = v * (f32)atlas.height;
+                if (SoftRaster.index(ax) >= atlas.width || SoftRaster.index(ay) >= atlas.height) {
                     continue;
                 }
-                u8* texel = atlas.pixels + (size_long)((ay * atlas.width + ax) * 4);
-                f32 coverage = (f32)texel[3] / (f32)255.0;
+                u32 texel = SoftRaster.sample(atlas, ax, ay);
+                f32 coverage = SoftRaster.channel(texel, 24) / (f32)255.0;
                 f32 alpha = (SoftRaster.channel(a.color, 24) * l0 + SoftRaster.channel(v1.color, 24) * l1 + SoftRaster.channel(v2.color, 24) * l2) / (f32)255.0 * coverage;
                 if (alpha <= (f32)0.0) {
                     continue;
                 }
-                f32 red = (SoftRaster.channel(a.color, 0) * l0 + SoftRaster.channel(v1.color, 0) * l1 + SoftRaster.channel(v2.color, 0) * l2) * ((f32)texel[0] / (f32)255.0);
-                f32 green = (SoftRaster.channel(a.color, 8) * l0 + SoftRaster.channel(v1.color, 8) * l1 + SoftRaster.channel(v2.color, 8) * l2) * ((f32)texel[1] / (f32)255.0);
-                f32 blue = (SoftRaster.channel(a.color, 16) * l0 + SoftRaster.channel(v1.color, 16) * l1 + SoftRaster.channel(v2.color, 16) * l2) * ((f32)texel[2] / (f32)255.0);
+                f32 red = (SoftRaster.channel(a.color, 0) * l0 + SoftRaster.channel(v1.color, 0) * l1 + SoftRaster.channel(v2.color, 0) * l2) * (SoftRaster.channel(texel, 0) / (f32)255.0);
+                f32 green = (SoftRaster.channel(a.color, 8) * l0 + SoftRaster.channel(v1.color, 8) * l1 + SoftRaster.channel(v2.color, 8) * l2) * (SoftRaster.channel(texel, 8) / (f32)255.0);
+                f32 blue = (SoftRaster.channel(a.color, 16) * l0 + SoftRaster.channel(v1.color, 16) * l1 + SoftRaster.channel(v2.color, 16) * l2) * (SoftRaster.channel(texel, 16) / (f32)255.0);
                 u8* p = canvas.pixels + (size_long)(((u32)y * canvas.width + (u32)x) * 4);
                 f32 keep = (f32)1.0 - alpha;
                 p[0] = SoftRaster.byte(red * alpha + (f32)p[0] * keep);

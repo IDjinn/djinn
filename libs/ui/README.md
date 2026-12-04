@@ -588,10 +588,13 @@ track pages.
 - **Off the UI thread.** A picture is read and decoded by two worker threads (`djinn_image_request_*`); the host takes the
   finished ones between frames with `Images.pump()` and repaints when `Images.version()` moves. While one is loading
   the element shows its own background (the placeholder); a failed picture leaves it too.
-- **Decoded at the size it is shown.** `Images.acquire(src, width, height)` asks for the box size (in steps of 64 px, capped
-  at 1022): a JPEG is scaled by 1/2, 1/4 or 1/8 while decoding, a WebP by the decoder and a PNG after decoding, so a
-  12 MP photo becomes a tile-sized bitmap and never a 48 MB one. No bitmap is larger than the picture area of the atlas
-  (2046 x 1022): one that would be (a photo in a big box, a tall or very wide picture) is reduced further, its
+- **Decoded at the size it is shown.** `Images.acquire(src, width, height)` asks for the box size (in steps of 64 px): a
+  JPEG is scaled by 1/2, 1/4 or 1/8 while decoding, a WebP by the decoder and a PNG after decoding, so a 12 MP photo
+  becomes a tile-sized bitmap and never a 48 MB one. With `object-fit: cover` (and `background-size: cover`) only what the
+  box shows is kept, placed by `object-position` (`Images.acquire_cover`, in steps of 8 px), so every tile of a grid takes
+  the same room whatever the proportions of its photo; while a box that changed size is decoded again, the last decode
+  stands in. No bitmap is larger than the picture area of the atlas (2046 x 1022 in the starting one): one that would be
+  (a photo in a big box, a tall or very wide picture) is reduced further, its
   proportions kept, and drawn scaled up. The same happens, 3/4 at a time, to a picture that finds no room because of the
   ones the frame already draws (two large photos on screen): it is shown smaller rather than failing. Before
   that, the room scattered between pictures is used, and the pictures are moved together when needed. One that finds no
@@ -605,9 +608,14 @@ track pages.
   64 KB; it is decoded on a worker ahead of the waiting pictures, takes at most 384 px a side of the atlas and gives way
   to real pictures there. It fires no event and gives the element no size: an `<img>` that waits needs a width and a
   height of its own. Native renderers only; in the browser the attribute is ignored.
-- **One atlas.** The glyph atlas is RGBA8 now (2048 x 2048, glyphs in the top 1024 rows as white with coverage in alpha);
-  pictures live in the rows below it, in shelves with a one pixel repeated border. When the area is full the least
-  recently drawn pictures are dropped (`Images.CAPACITY` pictures at most) and decoded again when they come back.
+- **One atlas.** The glyph atlas is RGBA8 (2048 x 2048 to start with, glyphs in the top 1024 rows as white with coverage
+  in alpha); pictures live in the rows below it, in shelves with a one pixel repeated border. The Android host sizes it for
+  the screen (`Images.fit_screen`): the picture area holds two screens, within the largest image the GPU takes (the
+  renderer reports it; 4096 a side without one). How many pictures and shelves the cache keeps follows the area. A phone of 1080 x 2400 gets
+  2048 x 3584 (28 MB, and again on the GPU and in its upload buffer, against 16 MB for the starting one).
+  `Images.set_screens(n)`, before the host starts, asks for more or less room; 0 keeps the starting size. When the area is
+  full the least recently drawn pictures are dropped (`Images.CAPACITY` pictures at most) and decoded again when they
+  come back.
   Vulkan uploads only the rows that changed.
 - **CSS.** `object-fit` (`fill`, `contain`, `cover`, `none`, `scale-down`), `object-position`, `background-image`,
   `background-size` (`cover`, `contain`, `auto`), `background-position` (keywords and percentages) and `border-radius`
@@ -620,8 +628,10 @@ track pages.
 - **Sources.** A file path, or bytes the app has (`Images.acquire_bytes(key, data, length, w, h)`). Content URIs of
   Android's media store are not read yet.
 
-Limits: the sampler is nearest (a picture is decoded near the size it is drawn at, so it is not visibly blocky, but
-`object-fit` scaling is not filtered), no animated WebP or GIF, no CMYK JPEG, no color profiles.
+Pictures are sampled bilinearly (also when `object-fit` scales them), text as the nearest texel.
+
+Limits: no mipmaps (a picture drawn far smaller than its bitmap aliases), no animated WebP or GIF, no CMYK JPEG, no color
+profiles.
 
 ## Media (photos and videos, every platform)
 

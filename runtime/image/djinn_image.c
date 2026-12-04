@@ -444,6 +444,57 @@ uint8_t* djinn_image_decode_within(const uint8_t* data, size_t size, int max_wid
     return pixels;
 }
 
+static double at_most_one(double value) { return value < 1.0 ? value : 1.0; }
+
+uint8_t* djinn_image_decode_cover(const uint8_t* data, size_t size, int box_width, int box_height, int slack, int anchor_x,
+    int anchor_y, int bound_width, int bound_height, int* width, int* height, float* part)
+{
+    part[0] = part[1] = 0.0f;
+    part[2] = part[3] = 1.0f;
+    int iw = 0, ih = 0, orientation = 1;
+    if (box_width <= 0 || box_height <= 0 || djinn_image_probe(data, size, &iw, &ih, &orientation) == DJINN_IMAGE_UNKNOWN) return NULL;
+    if (orientation >= 5) {
+        int t = iw;
+        iw = ih;
+        ih = t;
+    }
+    double narrowest = box_width - slack > 1 ? box_width - slack : 1;
+    double lowest = box_height - slack > 1 ? box_height - slack : 1;
+    double across = at_most_one((double)box_width * ih / (lowest * iw));
+    double down = at_most_one((double)box_height * iw / (narrowest * ih));
+    // the bound is for what is kept, so the whole picture may be larger by as much as is cut away
+    int whole_w = bound_width > 0 ? (int)(bound_width / across) : 0;
+    int whole_h = bound_height > 0 ? (int)(bound_height / down) : 0;
+    int w = 0, h = 0;
+    uint8_t* pixels = djinn_image_decode_within(data, size, box_width, box_height, whole_w, whole_h, &w, &h);
+    if (pixels == NULL) return NULL;
+    int kw = (int)(w * across + 0.5), kh = (int)(h * down + 0.5);
+    if (kw < 1) kw = 1;
+    if (kh < 1) kh = 1;
+    if (kw < w || kh < h) {
+        if (anchor_x < 0 || anchor_x > 1000) anchor_x = 500;
+        if (anchor_y < 0 || anchor_y > 1000) anchor_y = 500;
+        int left = (int)((w - kw) * (anchor_x / 1000.0) + 0.5);
+        int top = (int)((h - kh) * (anchor_y / 1000.0) + 0.5);
+        // moved to the front of the same buffer: every row lands before where it was read
+        for (int row = 0; row < kh; row++)
+            memmove(pixels + (size_t)row * kw * 4, pixels + ((size_t)(top + row) * w + left) * 4, (size_t)kw * 4);
+        uint8_t* fitted = (uint8_t*)realloc(pixels, (size_t)kw * kh * 4);
+        if (fitted) pixels = fitted;
+        part[0] = (float)left / (float)w;
+        part[1] = (float)top / (float)h;
+        part[2] = (float)kw / (float)w;
+        part[3] = (float)kh / (float)h;
+        w = kw;
+        h = kh;
+    }
+    pixels = within(pixels, &w, &h, bound_width, bound_height);
+    if (pixels == NULL) return NULL;
+    *width = w;
+    *height = h;
+    return pixels;
+}
+
 // A placeholder is a tiny picture: one with a longer side than this is refused, and none is enlarged past PLACEHOLDER_SHOWN.
 #define PLACEHOLDER_STORED 256
 #define PLACEHOLDER_SHOWN 384
