@@ -59,12 +59,17 @@ typedef struct djinn_pipe_reader
 
 static void djinn_pipe_buffer_append(djinn_pipe_buffer_t* buffer, const char* data, int32_t length)
 {
-    if (buffer->length + length + 1 > buffer->capacity)
+    const int64_t needed = (int64_t)buffer->length + length + 1;
+    if (needed > buffer->capacity)
     {
-        int32_t capacity = buffer->capacity > 0 ? buffer->capacity : 4096;
-        while (capacity < buffer->length + length + 1) capacity *= 2;
-        buffer->data = (char*)realloc(buffer->data, (size_t)capacity);
-        buffer->capacity = capacity;
+        DJINN_ASSERT(needed <= INT32_MAX, "The output of a process is larger than 2 GB");
+        int64_t capacity = buffer->capacity > 0 ? buffer->capacity : 4096;
+        while (capacity < needed) capacity *= 2;
+        if (capacity > INT32_MAX) capacity = INT32_MAX;
+        char* grown = (char*)realloc(buffer->data, (size_t)capacity);
+        DJINN_ASSERT(grown, "Out of memory");
+        buffer->data = grown;
+        buffer->capacity = (int32_t)capacity;
     }
     memcpy(buffer->data + buffer->length, data, (size_t)length);
     buffer->length += length;
