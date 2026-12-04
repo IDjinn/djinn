@@ -1,0 +1,371 @@
+import std::types;
+import std::sys;
+import std::collections;
+import std::libc;
+import std::simd;
+import simdref;
+
+namespace app;
+
+// Every std::simd operation on one lane type and shape, next to the same operation on 'rvector': the Djinn bodies of
+// std/simd copied out of std::simd by tests/djinnc/simd_matrix.sh, where [Simd] does nothing. A lane that differs is
+// printed, and one hash per type and shape lets the script compare the builds with each other.
+struct Tally {
+    mut u64 hash;
+    mut u64 seed;
+    mut i32 failures;
+}
+
+struct Matrix {
+    static unsafe u64 next(Tally* tally) {
+        u64w state = (u64w)tally.seed * 6364136223846793005 + 1442695040888963407;
+        tally.seed = (u64)state;
+        return (u64)(state ^ (state >> 29));
+    }
+
+    static unsafe void mix(Tally* tally, u64 value) {
+        tally.hash = (u64)(((u64w)tally.hash ^ (u64w)value) * 1099511628211);
+    }
+
+    // The bits of a lane, every NaN counted as the same one.
+    static unsafe u128 bits_of<T>(T value) {
+        mut u128 raw = 0;
+        if constexpr is_float<T>() {
+            if (value != value) {
+                return (u128)1 << (u128)100;
+            }
+        }
+        memcpy((void*)&raw, (void*)&value, (u64)sizeof(T));
+        return raw;
+    }
+
+    // Edge patterns of the width of T (zero, one, all bits, the sign bit, shift limits) among random bits.
+    static unsafe T lane<T>(Tally* tally) {
+        i32 width = (i32)sizeof(T) * 8;
+        u128w all = (~(u128w)0) >> (u128w)(128 - width);
+        u128w top = (u128w)1 << (u128w)(width - 1);
+        u64 pick = Matrix.next(tally);
+        u128w random = ((u128w)Matrix.next(tally) << (u128w)64) | (u128w)Matrix.next(tally);
+        mut u128w raw = random;
+        u64 kind = pick % 16;
+        if (kind == 0) { raw = 0; }
+        if (kind == 1) { raw = 1; }
+        if (kind == 2) { raw = all; }
+        if (kind == 3) { raw = top; }
+        if (kind == 4) { raw = top - 1; }
+        if (kind == 5) { raw = top + 1; }
+        if (kind == 6) { raw = (u128w)(pick >> 8) % (u128w)(width + 2); }
+        mut T made = (T)0;
+        u128 bytes = (u128)raw;
+        memcpy((void*)&made, (void*)&bytes, (u64)sizeof(T));
+        if constexpr is_float<T>() {
+            if (kind >= 7 && kind <= 12) {
+                f64 small = (f64)((i64)((pick >> 8) % 4001) - 2000) / 4.0;
+                made = (T)small;
+            }
+            if (kind == 13) { made = (T)(1.0 / 0.0); }
+            if (kind == 14) { made = (T)(0.0 / 0.0); }
+            if (kind == 15) { made = (T)(-0.0); }
+        }
+        return made;
+    }
+
+    static unsafe vector<T, N> random<T, N>(Tally* tally) {
+        mut T[N] values = {};
+        for (mut i32 i = 0; i < N; i = i + 1) {
+            values[i] = Matrix.lane<T>(tally);
+        }
+        return vector<T, N>.of(values);
+    }
+
+    static unsafe void report(Tally* tally, str op, str shape, i32 lane) {
+        tally.failures = tally.failures + 1;
+        if (tally.failures <= 40) {
+            Console.writeSync($"MISMATCH {shape} {op} lane {lane}\n");
+        }
+    }
+
+    static unsafe void value<T>(Tally* tally, str op, str shape, i32 lane, T got, T want) {
+        u128 left = Matrix.bits_of(got);
+        u128 right = Matrix.bits_of(want);
+        Matrix.mix(tally, (u64)((u128w)left & 18446744073709551615));
+        Matrix.mix(tally, (u64)((u128w)left >> (u128w)64));
+        if (left != right) {
+            Matrix.report(tally, op, shape, lane);
+        }
+    }
+
+    static unsafe void same<T, N>(Tally* tally, str op, str shape, vector<T, N> got, rvector<T, N> want) {
+        for (mut i32 i = 0; i < N; i = i + 1) {
+            Matrix.value(tally, op, shape, i, got.lanes[i], want.lanes[i]);
+        }
+    }
+
+    static unsafe void picks<N>(Tally* tally, str op, str shape, mask<N> got, rmask<N> want) {
+        for (mut i32 i = 0; i < N; i = i + 1) {
+            Matrix.flag(tally, op, shape, got.lanes[i], want.lanes[i]);
+        }
+    }
+
+    static unsafe void flag(Tally* tally, str op, str shape, bool got, bool want) {
+        mut u64 seen = 0;
+        if (got) { seen = 1; }
+        Matrix.mix(tally, seen);
+        if (got != want) {
+            Matrix.report(tally, op, shape, 0);
+        }
+    }
+
+    static unsafe void common<T, N>(Tally* tally, str shape, vector<T, N> a, vector<T, N> b, vector<T, N> c) {
+        rvector<T, N> x = rvector<T, N>.of(a.lanes);
+        rvector<T, N> y = rvector<T, N>.of(b.lanes);
+        rvector<T, N> z = rvector<T, N>.of(c.lanes);
+        Matrix.same(tally, "splat", shape, vector<T, N>.splat(a[0]), rvector<T, N>.splat(a[0]));
+        Matrix.same(tally, "zero", shape, vector<T, N>.zero(), rvector<T, N>.zero());
+        Matrix.same(tally, "add", shape, a + b, x + y);
+        Matrix.same(tally, "subtract", shape, a - b, x - y);
+        Matrix.same(tally, "multiply", shape, a * b, x * y);
+        Matrix.same(tally, "negate", shape, a.negate(), x.negate());
+        Matrix.same(tally, "minimum", shape, a.minimum(b), x.minimum(y));
+        Matrix.same(tally, "maximum", shape, a.maximum(b), x.maximum(y));
+        Matrix.same(tally, "absolute", shape, a.absolute(), x.absolute());
+        Matrix.same(tally, "swap_pairs", shape, a.swap_pairs(), x.swap_pairs());
+        Matrix.same(tally, "reverse", shape, a.reverse(), x.reverse());
+        Matrix.same(tally, "interleave_low", shape, a.interleave_low(b), x.interleave_low(y));
+        Matrix.same(tally, "interleave_high", shape, a.interleave_high(b), x.interleave_high(y));
+        mask<N> equal = a.equals(b);
+        rmask<N> ref_equal = x.equals(y);
+        mask<N> below = a.less_than(c);
+        rmask<N> ref_below = x.less_than(z);
+        Matrix.picks(tally, "equals", shape, equal, ref_equal);
+        Matrix.picks(tally, "equals self", shape, a.equals(a), x.equals(x));
+        Matrix.picks(tally, "not_equals", shape, a.not_equals(b), x.not_equals(y));
+        Matrix.picks(tally, "less_than", shape, below, ref_below);
+        Matrix.picks(tally, "less_or_equal", shape, a.less_or_equal(b), x.less_or_equal(y));
+        Matrix.picks(tally, "greater_than", shape, a.greater_than(b), x.greater_than(y));
+        Matrix.picks(tally, "greater_or_equal", shape, a.greater_or_equal(b), x.greater_or_equal(y));
+        Matrix.flag(tally, "all_equal", shape, a == b, x == y);
+        Matrix.flag(tally, "all_equal self", shape, a == a, x == x);
+        Matrix.flag(tally, "any_different", shape, a != b, x != y);
+        Matrix.same(tally, "select", shape, a.select(below, b), x.select(ref_below, y));
+        Matrix.value(tally, "reduce_add", shape, 0, a.reduce_add(), x.reduce_add());
+        Matrix.value(tally, "reduce_minimum", shape, 0, a.reduce_minimum(), x.reduce_minimum());
+        Matrix.value(tally, "reduce_maximum", shape, 0, a.reduce_maximum(), x.reduce_maximum());
+
+        Matrix.picks(tally, "mask invert", shape, below.invert(), ref_below.invert());
+        Matrix.picks(tally, "mask and", shape, below & equal, ref_below & ref_equal);
+        Matrix.picks(tally, "mask or", shape, below | equal, ref_below | ref_equal);
+        Matrix.picks(tally, "mask xor", shape, below ^ equal, ref_below ^ ref_equal);
+        Matrix.flag(tally, "mask ==", shape, below == equal, ref_below == ref_equal);
+        Matrix.flag(tally, "mask any", shape, below.any(), ref_below.any());
+        Matrix.flag(tally, "mask all", shape, below.all(), ref_below.all());
+        Matrix.flag(tally, "mask any self", shape, a.equals(a).any(), x.equals(x).any());
+        Matrix.flag(tally, "mask all self", shape, a.equals(a).all(), x.equals(x).all());
+        Matrix.value(tally, "mask count", shape, 0, below.count(), ref_below.count());
+        Matrix.value(tally, "mask bits", shape, 0, below.bits(), ref_below.bits());
+
+        mut T[N] stored = {};
+        mut T[N] ref_stored = {};
+        slice<T> source = { .data = &a.lanes[0], .length = (size)N };
+        slice<T> sink = { .data = &stored[0], .length = (size)N };
+        slice<T> ref_sink = { .data = &ref_stored[0], .length = (size)N };
+        vector<T, N>.load(source, 0).store(sink, 0);
+        rvector<T, N>.load(source, 0).store(ref_sink, 0);
+        for (mut i32 i = 0; i < N; i = i + 1) {
+            Matrix.value(tally, "load and store", shape, i, stored[i], ref_stored[i]);
+        }
+    }
+
+    static unsafe void integers<T, N>(Tally* tally, str shape, vector<T, N> a, vector<T, N> b, vector<T, N> c) {
+        rvector<T, N> x = rvector<T, N>.of(a.lanes);
+        rvector<T, N> y = rvector<T, N>.of(b.lanes);
+        mut T[N] divisors = b.lanes;
+        for (mut i32 i = 0; i < N; i = i + 1) {
+            if (divisors[i] == (T)0) {
+                divisors[i] = 3;
+            }
+            if constexpr is_signed<T>() {
+                if (divisors[i] == (T)(-1)) {
+                    divisors[i] = 5;
+                }
+            }
+        }
+        vector<T, N> d = vector<T, N>.of(divisors);
+        rvector<T, N> w = rvector<T, N>.of(divisors);
+        Matrix.same(tally, "divide", shape, a / d, x / w);
+        Matrix.same(tally, "remainder", shape, a % d, x % w);
+        Matrix.same(tally, "and", shape, a & b, x & y);
+        Matrix.same(tally, "or", shape, a | b, x | y);
+        Matrix.same(tally, "xor", shape, a ^ b, x ^ y);
+        Matrix.same(tally, "bitwise_not", shape, a.bitwise_not(), x.bitwise_not());
+        Matrix.same(tally, "saturating_add", shape, a.saturating_add(b), x.saturating_add(y));
+        Matrix.same(tally, "saturating_subtract", shape, a.saturating_subtract(b), x.saturating_subtract(y));
+        Matrix.same(tally, "multiply_high", shape, a.multiply_high(b), x.multiply_high(y));
+        i32 width = (i32)sizeof(T) * 8;
+        i32 random_amount = (i32)(Matrix.next(tally) % 1000) - 500;
+        i32[6] amounts = [0, 1, width - 1, width, -1, random_amount];
+        for (mut i32 k = 0; k < 6; k = k + 1) {
+            Matrix.same(tally, "shift_left", shape, a.shift_left(amounts[k]), x.shift_left(amounts[k]));
+            Matrix.same(tally, "shift_right", shape, a.shift_right(amounts[k]), x.shift_right(amounts[k]));
+        }
+        Matrix.same(tally, "population_count", shape, a.population_count(), x.population_count());
+        Matrix.same(tally, "leading_zeros", shape, a.leading_zeros(), x.leading_zeros());
+        Matrix.same(tally, "trailing_zeros", shape, a.trailing_zeros(), x.trailing_zeros());
+        Matrix.same(tally, "byte_swap", shape, a.byte_swap(), x.byte_swap());
+        Matrix.value(tally, "reduce_and", shape, 0, a.reduce_and(), x.reduce_and());
+        Matrix.value(tally, "reduce_or", shape, 0, a.reduce_or(), x.reduce_or());
+        Matrix.value(tally, "reduce_xor", shape, 0, a.reduce_xor(), x.reduce_xor());
+        if constexpr is_unsigned<T>() {
+            Matrix.same(tally, "average_rounded", shape, a.average_rounded(b), x.average_rounded(y));
+        }
+        if constexpr sizeof(T) == 8 {
+            Matrix.same(tally, "multiply_low32", shape, a.multiply_low32(b), x.multiply_low32(y));
+        }
+        if constexpr sizeof(T) == 1 {
+            Matrix.same(tally, "shuffle_bytes", shape, a.shuffle_bytes(b), x.shuffle_bytes(y));
+            // Indices inside the block, which random bytes seldom are.
+            mut T[N] near = b.lanes;
+            for (mut i32 i = 0; i < N; i = i + 1) {
+                near[i] = near[i] & (T)31;
+            }
+            Matrix.same(tally, "shuffle_bytes near", shape, a.shuffle_bytes(vector<T, N>.of(near)), x.shuffle_bytes(rvector<T, N>.of(near)));
+        }
+    }
+
+    static unsafe void floats<T, N>(Tally* tally, str shape, vector<T, N> a, vector<T, N> b, vector<T, N> c) {
+        rvector<T, N> x = rvector<T, N>.of(a.lanes);
+        rvector<T, N> y = rvector<T, N>.of(b.lanes);
+        rvector<T, N> z = rvector<T, N>.of(c.lanes);
+        Matrix.same(tally, "divide", shape, a / b, x / y);
+        Matrix.same(tally, "fused_multiply_add", shape, a.fused_multiply_add(b, c), x.fused_multiply_add(y, z));
+        Matrix.same(tally, "square_root", shape, a.square_root(), x.square_root());
+        Matrix.same(tally, "floor", shape, a.floor(), x.floor());
+        Matrix.same(tally, "ceiling", shape, a.ceiling(), x.ceiling());
+        Matrix.same(tally, "round", shape, a.round(), x.round());
+        Matrix.same(tally, "truncate", shape, a.truncate(), x.truncate());
+    }
+
+    static unsafe void conversions<T, U, N>(Tally* tally, str shape, vector<T, N> a) {
+        rvector<T, N> x = rvector<T, N>.of(a.lanes);
+        Matrix.same(tally, "convert", shape, a.convert<U>(), x.convert<U>());
+    }
+
+    static unsafe void converts<T, N>(Tally* tally, str shape, vector<T, N> a) {
+        Matrix.conversions<T, i8, N>(tally, shape, a);
+        Matrix.conversions<T, u8, N>(tally, shape, a);
+        Matrix.conversions<T, i16, N>(tally, shape, a);
+        Matrix.conversions<T, u16, N>(tally, shape, a);
+        Matrix.conversions<T, i32, N>(tally, shape, a);
+        Matrix.conversions<T, u32, N>(tally, shape, a);
+        Matrix.conversions<T, i64, N>(tally, shape, a);
+        Matrix.conversions<T, u64, N>(tally, shape, a);
+        Matrix.conversions<T, i128, N>(tally, shape, a);
+        Matrix.conversions<T, u128, N>(tally, shape, a);
+        Matrix.conversions<T, f32, N>(tally, shape, a);
+        Matrix.conversions<T, f64, N>(tally, shape, a);
+        Matrix.conversions<T, f16, N>(tally, shape, a);
+    }
+
+    // The operations that change the shape: N lanes of T give 2N, N/2 or as many bytes.
+    static unsafe void joined<T, N>(Tally* tally, str shape, vector<T, N> a, vector<T, N> b) {
+        rvector<T, N> x = rvector<T, N>.of(a.lanes);
+        rvector<T, N> y = rvector<T, N>.of(b.lanes);
+        if constexpr N <= 32 {
+            Matrix.same(tally, "concatenate", shape, Vectors.concatenate(a, b), RVectors.concatenate(x, y));
+        }
+        if constexpr N >= 2 {
+            Matrix.same(tally, "low_half", shape, Vectors.low_half(a), RVectors.low_half(x));
+            Matrix.same(tally, "high_half", shape, Vectors.high_half(a), RVectors.high_half(x));
+        }
+        // WebAssembly computes 16-bit floats as f32, which does not keep the payload or the sign of a NaN, so their bits
+        // are compared without NaNs.
+        mut T[N] plain = a.lanes;
+        if constexpr is_float<T>() && sizeof(T) == 2 {
+            for (mut i32 i = 0; i < N; i = i + 1) {
+                if (plain[i] != plain[i]) {
+                    plain[i] = (T)1.0;
+                }
+            }
+        }
+        vector<T, N> bits = vector<T, N>.of(plain);
+        rvector<T, N> ref_bits = rvector<T, N>.of(plain);
+        if constexpr (i64)sizeof(T) * (i64)N <= 64 {
+            Matrix.same(tally, "reinterpret bytes", shape, bits.reinterpret<u8, ((i32)sizeof(T) * N)>(),
+                ref_bits.reinterpret<u8, ((i32)sizeof(T) * N)>());
+        }
+        if constexpr (i64)sizeof(T) * (i64)N % 8 == 0 && (i64)sizeof(T) * (i64)N <= 512 {
+            Matrix.same(tally, "reinterpret words", shape, bits.reinterpret<u64, ((i32)sizeof(T) * N / 8)>(),
+                ref_bits.reinterpret<u64, ((i32)sizeof(T) * N / 8)>());
+        }
+    }
+
+    static unsafe void shape_of<T, N>(Tally* tally, str shape, i32 rounds) {
+        tally.hash = 14695981039346656037;
+        tally.seed = (u64)N * 2654435761 + (u64)sizeof(T);
+        for (mut i32 round = 0; round < rounds; round = round + 1) {
+            vector<T, N> a = Matrix.random<T, N>(tally);
+            mut vector<T, N> b = Matrix.random<T, N>(tally);
+            vector<T, N> c = Matrix.random<T, N>(tally);
+            if (round % 4 == 1) {
+                b = { .lanes = a.lanes };
+            }
+            if (round % 4 == 2) {
+                b = { .lanes = a.lanes };
+                b.lanes[(i32)(Matrix.next(tally) % (u64)N)] = Matrix.lane<T>(tally);
+            }
+            Matrix.common(tally, shape, a, b, c);
+            if constexpr is_integer<T>() {
+                Matrix.integers(tally, shape, a, b, c);
+            } else {
+                Matrix.floats(tally, shape, a, b, c);
+            }
+            Matrix.joined(tally, shape, a, b);
+        }
+        Console.writeSync($"{shape} {tally.hash}\n");
+    }
+
+    static unsafe void converting<T, N>(Tally* tally, str shape, i32 rounds) {
+        tally.hash = 14695981039346656037;
+        tally.seed = (u64)N * 7919 + (u64)sizeof(T);
+        for (mut i32 round = 0; round < rounds; round = round + 1) {
+            Matrix.converts<T, N>(tally, shape, Matrix.random<T, N>(tally));
+        }
+        Console.writeSync($"{shape} {tally.hash}
+");
+    }
+
+    // To bf16, which WebAssembly does not have.
+    static unsafe void brain<T, N>(Tally* tally, str shape, i32 rounds) {
+        tally.hash = 14695981039346656037;
+        tally.seed = (u64)N * 104729 + (u64)sizeof(T);
+        for (mut i32 round = 0; round < rounds; round = round + 1) {
+            Matrix.conversions<T, bf16, N>(tally, shape, Matrix.random<T, N>(tally));
+        }
+        Console.writeSync($"{shape} {tally.hash}
+");
+    }
+
+    static unsafe void pairs<N>(Tally* tally, str shape, i32 rounds) {
+        tally.hash = 14695981039346656037;
+        tally.seed = (u64)N * 40503;
+        for (mut i32 round = 0; round < rounds; round = round + 1) {
+            vector<i16, N> a = Matrix.random<i16, N>(tally);
+            vector<i16, N> b = Matrix.random<i16, N>(tally);
+            Matrix.same(tally, "multiply_add_adjacent", shape, Vectors.multiply_add_adjacent(a, b),
+                RVectors.multiply_add_adjacent(rvector<i16, N>.of(a.lanes), rvector<i16, N>.of(b.lanes)));
+        }
+        Console.writeSync($"{shape} {tally.hash}\n");
+    }
+
+    static unsafe void differences<N>(Tally* tally, str shape, i32 rounds) {
+        tally.hash = 14695981039346656037;
+        tally.seed = (u64)N * 65599;
+        for (mut i32 round = 0; round < rounds; round = round + 1) {
+            vector<u8, N> a = Matrix.random<u8, N>(tally);
+            vector<u8, N> b = Matrix.random<u8, N>(tally);
+            Matrix.same(tally, "sum_absolute_differences", shape, Vectors.sum_absolute_differences(a, b),
+                RVectors.sum_absolute_differences(rvector<u8, N>.of(a.lanes), rvector<u8, N>.of(b.lanes)));
+        }
+        Console.writeSync($"{shape} {tally.hash}\n");
+    }
+}

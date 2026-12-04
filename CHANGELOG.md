@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `--cpu` names of AArch64 give their features (`sve`, `sve2`, `dotprod`, `i8mm`, ...) to `[Target]` checks and `std::simd`, as x86 names already did; before, only `neon` counted (#236).
+- Tests: a `std::simd` matrix over lane types and shapes against the Djinn bodies at `-O0`, `-O2`, x86-64-v2/v3 and WebAssembly (`tests/djinnc/simd_matrix.sh`), and assembly checks per target (`tests/djinnc/simd_asm.sh`).
 - Libraries record the libraries they were built on, and a program loads them transitively: naming the library it uses is enough. A missing dependency, one whose interface changed since, one written by another compiler version and a dependency cycle are reported. Existing libraries have no record and load as before; `--inspect-lib` prints `depends:` lines.
 
 ### Changed
@@ -10,6 +12,9 @@
 - `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
 
 ### Fixed
+- At `-O0` on x86, a value holding three or more `bf16` (a `vector<bf16, 3>`) returned by a function and passed straight into a call could arrive with other lanes, a bug of the fast instruction selector of LLVM 21. Programs that use `bf16` are built without it (#236).
+- `--target wasm -O2` failed to link `(f32)Math.sqrt((f64)x)`, so also the square root of `f32` lanes (undefined symbol `sqrtf`).
+- A program with very many generic instances no longer stops as early with `ast node capacity exceeded`: the compiler reserves room for about two million more syntax nodes.
 - Libraries honor `[ForceInline]` across the boundary: the bitcode section keeps such a function whatever its size, so an optimized consumer inlines it. Building a library warns when the body cannot cross (a coroutine, or a reference to a symbol internal to the library). Libraries must be built again to benefit.
 - On Windows, `--run` printed some floats halfway between two shortest forms differently from the built program (`(f32)1765629.25` as `1765629.3` instead of `1765629.2`).
 - A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
