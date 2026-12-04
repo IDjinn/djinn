@@ -705,6 +705,25 @@ Pictures are sampled bilinearly (also when `object-fit` scales them), text as th
 Limits: no mipmaps (a picture drawn far smaller than its bitmap aliases), no animated WebP or GIF, no CMYK JPEG, no color
 profiles.
 
+## Zoom
+
+`<img zoomable src={uri} on_swipeleft={...} on_swiperight={...}>` is a photo viewer's picture: drawn as
+`object-fit: contain`, clipped to its box.
+
+- **Pinch** enlarges around the point between the fingers; past 1x or the largest scale it gives a little and comes back.
+  The largest scale is twice the picture's own pixels and at least 3; `max-zoom="6"` sets another.
+- **Double tap** switches between the whole picture and a close view of the point tapped (filling the box, or 2.5x).
+- **Drag** moves an enlarged picture in both directions; a flick keeps going and stops at the edges.
+- **Swipe** sideways at 1x, or on from an edge while enlarged, fires `swipeleft` / `swiperight`; another `src` starts at
+  1x. A vertical drag at 1x scrolls the page as usual.
+- A **single tap** still fires `click`, 300 ms later, once no second tap followed.
+- **Sharpness**: while it rests enlarged, only the part on the screen is decoded again from the picture
+  (`Images.acquire_region`), at the screen's resolution. Pictures given as bytes (`acquire_bytes`) are only enlarged.
+
+The gestures live in `Zoom` (`src/input/zoom.djinn`): a host calls `Zoom.press`, `move` (one or two fingers) and
+`release`, and `Animation.advance` does the rest. The Android host does; the desktop window and the web target have no
+touch gestures yet. `Zoom.scale(id)` and `Zoom.toggle(id, x, y)` serve a button.
+
 ## Media (photos and videos, every platform)
 
 `Media` is one interface on every platform: the app calls the same functions and the platform installs its backend

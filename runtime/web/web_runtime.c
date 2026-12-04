@@ -1704,6 +1704,7 @@ void __djinn_mutex_destroy(void* mutex) { (void)mutex; }
 uint64_t djinn_image_request_file(const char* path, int32_t max_width, int32_t max_height) { (void)path; (void)max_width; (void)max_height; return 0; }
 uint64_t djinn_image_request_probe(const char* path) { (void)path; return 0; }
 uint64_t djinn_image_request_cover(const char* path, int32_t width, int32_t height, int32_t slack, int32_t anchor_x, int32_t anchor_y) { (void)path; (void)width; (void)height; (void)slack; (void)anchor_x; (void)anchor_y; return 0; }
+uint64_t djinn_image_request_region(const char* path, int32_t width, int32_t height, float left, float top, float part_width, float part_height) { (void)path; (void)width; (void)height; (void)left; (void)top; (void)part_width; (void)part_height; return 0; }
 void djinn_image_polled_part(float* part) { part[0] = 0.0f; part[1] = 0.0f; part[2] = 1.0f; part[3] = 1.0f; }
 uint64_t djinn_image_request_placeholder(const char* url, uint64_t length, int32_t max_width, int32_t max_height) { (void)url; (void)length; (void)max_width; (void)max_height; return 0; }
 void djinn_image_set_bounds(int32_t width, int32_t height) { (void)width; (void)height; }

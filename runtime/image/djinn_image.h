@@ -31,6 +31,12 @@ uint8_t* djinn_image_decode_within(const uint8_t* data, size_t size, int max_wid
 uint8_t* djinn_image_decode_cover(const uint8_t* data, size_t size, int box_width, int box_height, int slack, int anchor_x,
     int anchor_y, int bound_width, int bound_height, int* width, int* height, float* part);
 
+// The part of the picture at left, top, of part_width x part_height (fractions of it as it stands, upright), decoded to cover
+// width x height px, never past its own pixels, and kept inside the bound: what a view that is zoomed in shows. 'part'
+// gets the part the pixels hold, in whole pixels of the decode.
+uint8_t* djinn_image_decode_region(const uint8_t* data, size_t size, int width, int height, float left, float top, float part_width,
+    float part_height, int bound_width, int bound_height, int* out_width, int* out_height, float* part);
+
 // A tiny picture (at most 256 px a side) shown while the real one is on its way: enlarged with bilinear filtering until it
 // covers max_width x max_height, its proportions kept and no side past 384 px. Null for a larger or unreadable picture.
 uint8_t* djinn_image_placeholder(const uint8_t* data, size_t size, int max_width, int max_height, int* width, int* height);
@@ -48,6 +54,9 @@ uint64_t djinn_image_request_bytes(const uint8_t* data, size_t size, int max_wid
 uint64_t djinn_image_request_probe(const char* path);
 // djinn_image_decode_cover of the file at path, within the bounds of djinn_image_set_bounds.
 uint64_t djinn_image_request_cover(const char* path, int width, int height, int slack, int anchor_x, int anchor_y);
+// djinn_image_decode_region of the file at path, within the bounds of djinn_image_set_bounds.
+uint64_t djinn_image_request_region(const char* path, int width, int height, float left, float top, float part_width,
+    float part_height);
 // A "data:image/...;base64,..." url of 'length' bytes (at most 64 KB) through djinn_image_placeholder, ahead of the queued
 // requests. 0 when the text is not such a url.
 uint64_t djinn_image_request_placeholder(const char* url, size_t length, int max_width, int max_height);
@@ -60,7 +69,7 @@ void djinn_image_cancel(uint64_t ticket);
 typedef uint8_t* (*djinn_image_opener)(const char* path, size_t* size);
 void djinn_image_set_opener(djinn_image_opener opener);
 // Which part of the picture the pixels of the last polled request hold (left, top, width, height as fractions): all of it
-// except after djinn_image_request_cover.
+// except after djinn_image_request_cover and djinn_image_request_region.
 void djinn_image_polled_part(float* part);
 uint64_t djinn_image_poll(int* status, int* width, int* height, int* stored_width, int* stored_height, uint8_t** pixels);
 

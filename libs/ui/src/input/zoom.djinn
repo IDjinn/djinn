@@ -1,0 +1,623 @@
+import std::types;
+import std::libc;
+import std::math;
+
+namespace ui;
+
+unsafe static mut ptr zoom_system = null;
+
+// One zoomable element: where it was last drawn, how far it is enlarged and moved, and what still moves.
+struct mut ZoomEntry {
+    u32 id;
+    u32 source; // a hash of the picture shown: another one starts over at 1x
+    f32 left; // the box on the screen
+    f32 top;
+    f32 width;
+    f32 height;
+    f32 content_width; // the picture at 1x, centered in the box
+    f32 content_height;
+    f32 detail; // the picture's own pixels for each pixel it is drawn with at 1x
+    f32 scale;
+    f32 x; // how far the center of the picture is from the center of the box
+    f32 y;
+    f32 swipe; // how far a sideways swipe holds the picture, on top of 'x'
+    f32 goal_scale;
+    f32 goal_x;
+    f32 goal_y;
+    bool gliding;
+    bool coasting;
+    f32 speed_x; // px a millisecond, while coasting
+    f32 speed_y;
+    // the part of the picture asked for again while it is enlarged, and the last one that arrived, as fractions of it
+    f32 want_left;
+    f32 want_top;
+    f32 want_width;
+    f32 want_height;
+    u32 want_across; // the pixels it is asked for at
+    u32 want_down;
+    f32 shown_left;
+    f32 shown_top;
+    f32 shown_width;
+    f32 shown_height;
+    u32 shown_across;
+    u32 shown_down;
+}
+
+struct mut ZoomSystem {
+    ZoomEntry* entries;
+    u32 count;
+    u32 capacity;
+    // the gesture in progress: the element it is on (0 for none) and what it turned out to be
+    u32 active;
+    u32 target;
+    u8 mode;
+    u32 fingers;
+    f32 start_x;
+    f32 start_y;
+    f32 first_x;
+    f32 first_y;
+    f32 second_x;
+    f32 second_y;
+    f32 speed_x;
+    f32 speed_y;
+    u32 moved_at;
+    u32 pressed_at;
+    bool caught; // the finger came down on a picture still coasting: lifting it is no tap
+    f32 anchor_x; // the middle of the last pinch, from the center of the box
+    f32 anchor_y;
+    // a tap that waits to see whether a second one follows
+    bool waiting;
+    u32 waiting_id;
+    u32 waiting_target;
+    u32 waiting_since;
+    f32 waiting_x;
+    f32 waiting_y;
+    bool has_last;
+    u32 last;
+}
+
+// Zoom the way a photo viewer does it, for an element with the 'zoomable' attribute (an <img>: it is drawn as
+// 'object-fit: contain' and clipped to its box). Two fingers enlarge around the point between them; a double tap
+// switches between the whole picture and a close view of the point tapped; while enlarged one finger moves the picture,
+// which keeps going when flicked and stops at its edges. A sideways swipe that has nothing left to move fires
+// 'swipeleft' or 'swiperight' on the element (the next and the previous photo); a vertical drag at 1x scrolls the page
+// as usual. A single tap still clicks, once it is clear that no second tap follows.
+//
+// A host feeds the pointer: 'press', 'move' and 'release', and Animation.advance does the rest. Positions are in the
+// coordinates the painter draws in (device pixels of the window).
+struct Zoom {
+    const u8 UNDECIDED = 0;
+    const u8 PASS = 1; // not a zoom gesture: the host scrolls
+    const u8 PAN = 2;
+    const u8 PINCH = 3;
+    const u8 SWIPE = 4;
+    const f32 SLOP = 8.0; // dp a finger moves before it is a drag
+    const f32 TAP_REACH = 48.0; // dp between the two taps of a double tap
+    const u32 TAP_MS = 300;
+    const u32 REST_MS = 80; // a finger that was still this long lifts without speed
+    const f32 CLOSE = 2.5; // what a double tap enlarges to, when filling the box takes less
+    const f32 LEAST_MOST = 3.0; // the largest scale is at least this
+    const f32 SWIPE_SHARE = 0.25; // of the width of the box
+    const f32 SWIPE_SPEED = 0.3; // dp a millisecond
+    const f32 SLOWEST = 0.02; // dp a millisecond: coasting ends
+
+    static unsafe ZoomSystem* system() {
+        if (zoom_system == null) {
+            zoom_system = (ptr)__djinn_alloc_zeroed((size_long)sizeof(ZoomSystem));
+        }
+        return (ZoomSystem*)zoom_system;
+    }
+
+    // Forgets every element and any gesture (tests, or when a new app is mounted).
+    public static unsafe void reset() {
+        ZoomSystem* s = Zoom.system();
+        s.count = 0;
+        s.active = 0;
+        s.waiting = false;
+        s.has_last = false;
+    }
+
+    static unsafe ZoomEntry* find(u32 id) {
+        ZoomSystem* s = Zoom.system();
+        for (mut u32 i = 0; i < s.count; i = i + 1) {
+            if (s.entries[i].id == id) {
+                return &s.entries[i];
+            }
+        }
+        return (ZoomEntry*)0;
+    }
+
+    static unsafe ZoomEntry* make(u32 id) {
+        ZoomEntry* known = Zoom.find(id);
+        if (known != (ZoomEntry*)0) {
+            return known;
+        }
+        ZoomSystem* s = Zoom.system();
+        if (s.count == s.capacity) {
+            u32 grown = s.capacity * 2 + 4;
+            ZoomEntry* entries = (ZoomEntry*)__djinn_alloc_zeroed((size_long)(grown * (u32)sizeof(ZoomEntry)));
+            if (s.count > 0) {
+                memcpy((void*)entries, (void*)s.entries, (size_long)(s.count * (u32)sizeof(ZoomEntry)));
+            }
+            __djinn_free((void*)s.entries);
+            s.entries = entries;
+            s.capacity = grown;
+        }
+        ZoomEntry* e = &s.entries[s.count];
+        s.count = s.count + 1;
+        memset((void*)e, 0, (size_long)sizeof(ZoomEntry));
+        e.id = id;
+        Zoom.rest(e);
+        return e;
+    }
+
+    static unsafe void rest(ZoomEntry* e) {
+        e.scale = (f32)1.0;
+        e.x = (f32)0.0;
+        e.y = (f32)0.0;
+        e.swipe = (f32)0.0;
+        e.goal_scale = (f32)1.0;
+        e.goal_x = (f32)0.0;
+        e.goal_y = (f32)0.0;
+        e.gliding = false;
+        e.coasting = false;
+        e.want_width = (f32)0.0;
+        e.shown_width = (f32)0.0;
+    }
+
+    // The element the zoom gestures of 'target' go to: it or the nearest one around it with 'zoomable'; 0 for none.
+    public static unsafe u32 owner(u32 target) {
+        mut u32 id = target;
+        while (id != 0) {
+            if (Dom.kind(id) == DomKind.ELEMENT && Dom.has_attr(id, "zoomable")) {
+                return id;
+            }
+            id = Dom.parent(id);
+        }
+        return 0;
+    }
+
+    // Called by the painter: where the element is drawn, the size of its picture at 1x and how much finer the picture is.
+    static unsafe ZoomEntry* laid(u32 id, str source, f32 left, f32 top, f32 width, f32 height, f32 content_width,
+        f32 content_height, f32 detail) {
+        ZoomEntry* e = Zoom.make(id);
+        mut u32w hash = 2166136261w;
+        for (mut u32 i = 0; i < source.length; i = i + 1) {
+            hash = (hash ^ (u32w)(u8)source.data[i]) * 16777619w;
+        }
+        if (e.source != (u32)hash) {
+            Zoom.rest(e);
+            e.source = (u32)hash;
+        }
+        bool resized = e.width != width || e.height != height || e.content_width != content_width
+            || e.content_height != content_height;
+        e.left = left;
+        e.top = top;
+        e.width = width;
+        e.height = height;
+        e.content_width = content_width;
+        e.content_height = content_height;
+        e.detail = detail;
+        if (resized && !e.gliding) {
+            e.x = Zoom.held(e.x, Zoom.reach_x(e, e.scale));
+            e.y = Zoom.held(e.y, Zoom.reach_y(e, e.scale));
+        }
+        return e;
+    }
+
+    // How far the picture can be moved from the middle at 'scale': nothing while it is no larger than the box.
+    static unsafe f32 reach_x(ZoomEntry* e, f32 scale) {
+        return Px.max((f32)0.0, (e.content_width * scale - e.width) / (f32)2.0);
+    }
+
+    static unsafe f32 reach_y(ZoomEntry* e, f32 scale) {
+        return Px.max((f32)0.0, (e.content_height * scale - e.height) / (f32)2.0);
+    }
+
+    static f32 held(f32 value, f32 reach) {
+        return Px.max((f32)0.0 - reach, Px.min(reach, value));
+    }
+
+    static f32 size(f32 value) {
+        if (value < (f32)0.0) {
+            return (f32)0.0 - value;
+        }
+        return value;
+    }
+
+    // The largest scale: twice the picture's own pixels, and never less than LEAST_MOST. 'max-zoom' sets it instead.
+    static unsafe f32 most(ZoomEntry* e) {
+        str asked = Dom.attr(e.id, "max-zoom");
+        mut f32 number = (f32)0.0;
+        for (mut u32 i = 0; i < asked.length; i = i + 1) {
+            i32 digit = (i32)asked.data[i] - 48;
+            if (digit < 0 || digit > 9) {
+                break;
+            }
+            number = number * (f32)10.0 + (f32)digit;
+        }
+        if (number >= (f32)1.0) {
+            return number;
+        }
+        return Px.max(Zoom.LEAST_MOST, e.detail * (f32)2.0);
+    }
+
+    public static unsafe f32 scale(u32 id) {
+        ZoomEntry* e = Zoom.find(id);
+        if (e == (ZoomEntry*)0) {
+            return (f32)1.0;
+        }
+        return e.scale;
+    }
+
+    // How far the picture's center is from the box's, a swipe included.
+    public static unsafe f32 offset_x(u32 id) {
+        ZoomEntry* e = Zoom.find(id);
+        if (e == (ZoomEntry*)0) {
+            return (f32)0.0;
+        }
+        return e.x + e.swipe;
+    }
+
+    public static unsafe f32 offset_y(u32 id) {
+        ZoomEntry* e = Zoom.find(id);
+        if (e == (ZoomEntry*)0) {
+            return (f32)0.0;
+        }
+        return e.y;
+    }
+
+    // Whether the element is at rest: no finger on it and nothing moving.
+    public static unsafe bool settled(u32 id) {
+        ZoomEntry* e = Zoom.find(id);
+        return e == (ZoomEntry*)0 || (Zoom.system().active != id && !e.gliding && !e.coasting);
+    }
+
+    // True while the gesture in progress is a zoom one (the host neither scrolls nor takes it for a long press).
+    public static unsafe bool busy() {
+        ZoomSystem* s = Zoom.system();
+        return s.active != 0 && (s.mode == Zoom.PAN || s.mode == Zoom.PINCH || s.mode == Zoom.SWIPE);
+    }
+
+    // A finger came down on 'target' at (x, y). True when a zoomable element takes part.
+    public static unsafe bool press(u32 target, f32 x, f32 y, u32 now) {
+        ZoomSystem* s = Zoom.system();
+        u32 id = Zoom.owner(target);
+        if (s.waiting && id != s.waiting_id) {
+            Zoom.click();
+        }
+        s.active = 0;
+        if (id == 0) {
+            return false;
+        }
+        ZoomEntry* e = Zoom.find(id);
+        if (e == (ZoomEntry*)0 || !(e.width > (f32)0.0)) {
+            return false; // not drawn yet
+        }
+        s.active = id;
+        s.target = target;
+        s.mode = Zoom.UNDECIDED;
+        s.fingers = 1;
+        s.start_x = x;
+        s.start_y = y;
+        s.first_x = x;
+        s.first_y = y;
+        s.speed_x = (f32)0.0;
+        s.speed_y = (f32)0.0;
+        s.moved_at = now;
+        s.pressed_at = now;
+        s.caught = e.coasting;
+        e.coasting = false;
+        e.gliding = false;
+        return true;
+    }
+
+    // The fingers moved, came or went: 'fingers' is 1 or 2, (x2, y2) is read only for two. True when the movement is the
+    // zoom's, so the host must not scroll with it.
+    public static unsafe bool move(u32 fingers, f32 x, f32 y, f32 x2, f32 y2, u32 now) {
+        ZoomSystem* s = Zoom.system();
+        if (s.active == 0) {
+            return false;
+        }
+        ZoomEntry* e = Zoom.find(s.active);
+        if (fingers >= 2) {
+            if (s.mode == Zoom.PINCH && s.fingers >= 2) {
+                Zoom.pinch(s, e, x, y, x2, y2);
+            } else {
+                if (s.mode == Zoom.PASS) {
+                    Scroll.stop_fling();
+                }
+                s.mode = Zoom.PINCH;
+                e.swipe = (f32)0.0;
+                s.anchor_x = (x + x2) / (f32)2.0 - (e.left + e.width / (f32)2.0);
+                s.anchor_y = (y + y2) / (f32)2.0 - (e.top + e.height / (f32)2.0);
+            }
+            s.fingers = fingers;
+            s.first_x = x;
+            s.first_y = y;
+            s.second_x = x2;
+            s.second_y = y2;
+            Scroll.touch();
+            return true;
+        }
+        if (s.fingers >= 2) {
+            // one finger of a pinch lifted: the other one goes on moving the picture from where it is
+            s.fingers = 1;
+            s.mode = Zoom.PAN;
+            s.first_x = x;
+            s.first_y = y;
+            s.speed_x = (f32)0.0;
+            s.speed_y = (f32)0.0;
+            s.moved_at = now;
+            return true;
+        }
+        f32 dx = x - s.first_x;
+        f32 dy = y - s.first_y;
+        if (s.mode == Zoom.UNDECIDED) {
+            f32 slop = Zoom.SLOP * (f32)Styles.device_scale();
+            f32 across = x - s.start_x;
+            f32 down = y - s.start_y;
+            if (Zoom.size(across) <= slop && Zoom.size(down) <= slop) {
+                return false;
+            }
+            if (Zoom.size(across) > Zoom.size(down)) {
+                f32 reach = Zoom.reach_x(e, e.scale);
+                bool at_edge = (across > (f32)0.0 && e.x >= reach - (f32)0.5) || (across < (f32)0.0 && e.x <= (f32)0.5 - reach);
+                s.mode = Zoom.PAN;
+                if (at_edge) {
+                    s.mode = Zoom.SWIPE;
+                }
+            } else if (e.scale > (f32)1.001) {
+                s.mode = Zoom.PAN;
+            } else {
+                s.mode = Zoom.PASS;
+            }
+        }
+        if (s.mode == Zoom.PASS) {
+            return false;
+        }
+        u32 step = now - s.moved_at;
+        if (step > 0) {
+            s.speed_x = s.speed_x * (f32)0.4 + dx / (f32)step * (f32)0.6;
+            s.speed_y = s.speed_y * (f32)0.4 + dy / (f32)step * (f32)0.6;
+            s.moved_at = now;
+        }
+        if (s.mode == Zoom.SWIPE) {
+            e.swipe = x - s.start_x;
+        } else {
+            e.x = Zoom.held(e.x + dx, Zoom.reach_x(e, e.scale));
+            e.y = Zoom.held(e.y + dy, Zoom.reach_y(e, e.scale));
+        }
+        s.first_x = x;
+        s.first_y = y;
+        Scroll.touch();
+        return true;
+    }
+
+    // Enlarges by how the fingers spread, keeping what is between them under them.
+    static unsafe void pinch(ZoomSystem* s, ZoomEntry* e, f32 x, f32 y, f32 x2, f32 y2) {
+        f32 before = Zoom.apart(s.first_x, s.first_y, s.second_x, s.second_y);
+        f32 after = Zoom.apart(x, y, x2, y2);
+        if (!(before > (f32)1.0) || !(after > (f32)1.0)) {
+            return;
+        }
+        f32 center_x = e.left + e.width / (f32)2.0;
+        f32 center_y = e.top + e.height / (f32)2.0;
+        f32 was_x = (s.first_x + s.second_x) / (f32)2.0 - center_x;
+        f32 was_y = (s.first_y + s.second_y) / (f32)2.0 - center_y;
+        f32 is_x = (x + x2) / (f32)2.0 - center_x;
+        f32 is_y = (y + y2) / (f32)2.0 - center_y;
+        // past the limits it still gives a little, and returns when the fingers lift
+        f32 scale = Px.max((f32)0.6, Px.min(Zoom.most(e) * (f32)1.4, e.scale * after / before));
+        f32 ratio = scale / e.scale;
+        e.x = Zoom.held(is_x - (was_x - e.x) * ratio, Zoom.reach_x(e, scale));
+        e.y = Zoom.held(is_y - (was_y - e.y) * ratio, Zoom.reach_y(e, scale));
+        e.scale = scale;
+        s.anchor_x = is_x;
+        s.anchor_y = is_y;
+    }
+
+    static f32 apart(f32 x, f32 y, f32 x2, f32 y2) {
+        return Math.sqrt((x2 - x) * (x2 - x) + (y2 - y) * (y2 - y));
+    }
+
+    // The last finger lifted at (x, y); 'tap' is false when it may not click (cancelled, or it was a long press). True
+    // when the gesture was the zoom's: the host then neither clicks nor flings.
+    public static unsafe bool release(f32 x, f32 y, u32 now, bool tap) {
+        ZoomSystem* s = Zoom.system();
+        if (s.active == 0) {
+            return false;
+        }
+        u32 id = s.active;
+        ZoomEntry* e = Zoom.find(id);
+        s.active = 0;
+        Scroll.touch();
+        if (s.mode == Zoom.PASS) {
+            return false;
+        }
+        bool rested = now - s.moved_at > Zoom.REST_MS;
+        f32 density = (f32)Styles.device_scale();
+        if (s.mode == Zoom.UNDECIDED) {
+            if (tap && !s.caught) {
+                Zoom.tapped(s, id, x, y, now);
+            }
+            Zoom.settle(s, e);
+            return true;
+        }
+        s.waiting = false;
+        if (s.mode == Zoom.SWIPE) {
+            f32 far = e.swipe;
+            mut f32 speed = s.speed_x;
+            if (rested) {
+                speed = (f32)0.0;
+            }
+            bool flicked = Zoom.size(speed) >= Zoom.SWIPE_SPEED * density && speed * far > (f32)0.0;
+            bool dragged = Zoom.size(far) >= e.width * Zoom.SWIPE_SHARE && speed * far >= (f32)0.0;
+            e.goal_scale = e.scale;
+            e.goal_x = e.x;
+            e.goal_y = e.y;
+            e.gliding = true;
+            // a cancelled gesture turns no page; the listener may show another picture here, which starts over
+            if (tap && (flicked || dragged)) {
+                if (far < (f32)0.0) {
+                    Dom.dispatch(id, "swipeleft");
+                } else {
+                    Dom.dispatch(id, "swiperight");
+                }
+            }
+            return true;
+        }
+        if (e.scale < (f32)1.0 || e.scale > Zoom.most(e)) {
+            Zoom.settle(s, e);
+        } else if (s.mode == Zoom.PAN && !rested && e.scale > (f32)1.001) {
+            e.speed_x = s.speed_x;
+            e.speed_y = s.speed_y;
+            e.coasting = true;
+        }
+        return true;
+    }
+
+    // Brings a picture that was pinched past a limit back inside it.
+    static unsafe void settle(ZoomSystem* s, ZoomEntry* e) {
+        f32 scale = Px.max((f32)1.0, Px.min(Zoom.most(e), e.scale));
+        if (scale == e.scale && e.swipe == (f32)0.0) {
+            return;
+        }
+        f32 ratio = scale / e.scale;
+        Zoom.aim(e, scale, s.anchor_x - (s.anchor_x - e.x) * ratio, s.anchor_y - (s.anchor_y - e.y) * ratio);
+    }
+
+    static unsafe void aim(ZoomEntry* e, f32 scale, f32 x, f32 y) {
+        e.coasting = false;
+        e.goal_scale = scale;
+        e.goal_x = Zoom.held(x, Zoom.reach_x(e, scale));
+        e.goal_y = Zoom.held(y, Zoom.reach_y(e, scale));
+        e.gliding = true;
+        if (Styles.prefers_reduced_motion()) {
+            Zoom.arrive(e);
+        }
+        Scroll.touch();
+    }
+
+    static unsafe void arrive(ZoomEntry* e) {
+        e.scale = e.goal_scale;
+        e.x = e.goal_x;
+        e.y = e.goal_y;
+        e.swipe = (f32)0.0;
+        e.gliding = false;
+    }
+
+    static unsafe void tapped(ZoomSystem* s, u32 id, f32 x, f32 y, u32 now) {
+        f32 reach = Zoom.TAP_REACH * (f32)Styles.device_scale();
+        if (s.waiting && s.waiting_id == id && s.pressed_at - s.waiting_since <= Zoom.TAP_MS
+            && Zoom.apart(x, y, s.waiting_x, s.waiting_y) <= reach) {
+            s.waiting = false;
+            Zoom.toggle(id, x, y);
+            return;
+        }
+        if (s.waiting) {
+            Zoom.click();
+        }
+        s.waiting = true;
+        s.waiting_id = id;
+        s.waiting_target = s.target;
+        s.waiting_since = now;
+        s.waiting_x = x;
+        s.waiting_y = y;
+    }
+
+    static unsafe void click() {
+        ZoomSystem* s = Zoom.system();
+        s.waiting = false;
+        Dom.dispatch(s.waiting_target, "click");
+    }
+
+    // What a double tap at (x, y) does: from the whole picture to a close view of that point (filling the box, or CLOSE
+    // times when that is more), and from any enlarged view back.
+    public static unsafe void toggle(u32 id, f32 x, f32 y) {
+        ZoomEntry* e = Zoom.find(id);
+        if (e == (ZoomEntry*)0 || !(e.content_width > (f32)0.0) || !(e.content_height > (f32)0.0)) {
+            return;
+        }
+        if (e.scale > (f32)1.01) {
+            Zoom.aim(e, (f32)1.0, (f32)0.0, (f32)0.0);
+            return;
+        }
+        f32 filling = Px.max(e.width / e.content_width, e.height / e.content_height);
+        f32 scale = Px.min(Zoom.most(e), Px.max(Zoom.CLOSE, filling));
+        f32 ratio = scale / e.scale;
+        f32 ax = x - (e.left + e.width / (f32)2.0);
+        f32 ay = y - (e.top + e.height / (f32)2.0);
+        Zoom.aim(e, scale, ax - (ax - e.x) * ratio, ay - (ay - e.y) * ratio);
+    }
+
+    // Moves what glides or coasts on to 'now' and clicks a tap that stayed single. True while anything is left to do.
+    public static unsafe bool advance(u32 now) {
+        ZoomSystem* s = Zoom.system();
+        mut u32 step = 16;
+        if (s.has_last) {
+            step = now - s.last;
+            if (step > 64) {
+                step = 64;
+            }
+        }
+        s.last = now;
+        s.has_last = true;
+        mut bool busy = false;
+        mut bool changed = false;
+        f32 factor = (f32)1.0 - Math.exp((f32)0.0 - (f32)step / (f32)80.0);
+        f32 slowest = Zoom.SLOWEST * (f32)Styles.device_scale();
+        for (mut u32 i = 0; i < s.count; i = i + 1) {
+            ZoomEntry* e = &s.entries[i];
+            if (e.gliding) {
+                changed = true;
+                e.scale = e.scale + (e.goal_scale - e.scale) * factor;
+                e.x = e.x + (e.goal_x - e.x) * factor;
+                e.y = e.y + (e.goal_y - e.y) * factor;
+                e.swipe = e.swipe - e.swipe * factor;
+                if (Zoom.size(e.goal_scale - e.scale) < (f32)0.002 && Zoom.size(e.goal_x - e.x) < (f32)0.5
+                    && Zoom.size(e.goal_y - e.y) < (f32)0.5 && Zoom.size(e.swipe) < (f32)0.5) {
+                    Zoom.arrive(e);
+                } else {
+                    busy = true;
+                }
+            }
+            if (e.coasting) {
+                changed = true;
+                f32 reach_x = Zoom.reach_x(e, e.scale);
+                f32 reach_y = Zoom.reach_y(e, e.scale);
+                f32 x = e.x + e.speed_x * (f32)step;
+                f32 y = e.y + e.speed_y * (f32)step;
+                e.x = Zoom.held(x, reach_x);
+                e.y = Zoom.held(y, reach_y);
+                f32 keep = Math.exp((f32)0.0 - (f32)step / Scroll.FRICTION);
+                e.speed_x = e.speed_x * keep;
+                e.speed_y = e.speed_y * keep;
+                // an edge stops the axis that reached it
+                if (e.x != x) {
+                    e.speed_x = (f32)0.0;
+                }
+                if (e.y != y) {
+                    e.speed_y = (f32)0.0;
+                }
+                if (Zoom.size(e.speed_x) < slowest && Zoom.size(e.speed_y) < slowest) {
+                    e.coasting = false;
+                } else {
+                    busy = true;
+                }
+            }
+        }
+        if (s.waiting && s.active == 0) {
+            if (now - s.waiting_since > Zoom.TAP_MS) {
+                Zoom.click();
+                changed = true;
+            } else {
+                busy = true;
+            }
+        }
+        if (changed) {
+            Scroll.touch();
+        }
+        return busy;
+    }
+}
