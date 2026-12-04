@@ -12,6 +12,40 @@ const isNode = typeof process !== "undefined" && process.versions != null && pro
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 
+// std::net::HttpClient: one fetch per request. The codes are the values of HttpFailure; it never rejects.
+async function httpFetch(method, url, headers, body, timeout, limit) {
+    const failed = (code, status = 0) => ({ status, code, body: "", headers: "" });
+    let request;
+    try {
+        const sent = new Headers();
+        for (const line of headers.split("\n")) {
+            const at = line.indexOf(":");
+            if (at > 0) sent.append(line.slice(0, at).trim(), line.slice(at + 1).trim());
+        }
+        const address = new URL(url, typeof location === "object" ? location.href : undefined);
+        if (address.protocol !== "http:" && address.protocol !== "https:") return failed(1);
+        request = new Request(address, { method, headers: sent, body: body.length ? body : undefined, signal: AbortSignal.timeout(timeout) });
+    } catch {
+        return failed(1);
+    }
+    try {
+        const response = await fetch(request);
+        const chunks = [];
+        let length = 0;
+        if (response.body) {
+            for await (const chunk of response.body) {
+                length += chunk.length;
+                if (length > limit) return failed(5, response.status);
+                chunks.push(chunk);
+            }
+        }
+        const received = [...response.headers].map(([name, value]) => name + ": " + value).join("\r\n");
+        return { status: response.status, code: 0, body: await new Blob(chunks).text(), headers: received };
+    } catch (error) {
+        return failed(error && error.name === "TimeoutError" ? 3 : 2);
+    }
+}
+
 class DjinnExit extends Error {
     constructor(code) {
         super(`exit ${code}`);
@@ -281,6 +315,22 @@ export class DjinnProgram {
         this.resolveExit(code);
     }
 
+    // The answer of an HttpClient request: its texts are copied into the program, which then runs on.
+    httpDone(request, answer) {
+        if (this.exitCode !== null) return;
+        const store = (text) => {
+            const bytes = encoder.encode(text);
+            const at = this.exports.djinn_alloc(bytes.length + 1);
+            this.memory().set(bytes, at);
+            this.memory()[at + bytes.length] = 0;
+            return [at, bytes.length];
+        };
+        this.call(() => {
+            this.exports.djinn_http_done(request, answer.status, answer.code, ...store(answer.body), ...store(answer.headers));
+            this.exports.djinn_tick();
+        });
+    }
+
     tick() {
         this.timer = null;
         this.call(() => this.exports.djinn_tick());
@@ -290,6 +340,8 @@ export class DjinnProgram {
     call(body) {
         const result = this.guard(body);
         if (this.exports.ui_flush && this.exitCode === null) {
+            // the tasks an event or a frame started run before the page is updated
+            this.guard(() => this.exports.djinn_tick());
             const wants = this.guard(() => this.exports.ui_flush());
             if (wants && this.dom) this.dom.requestFrame();
         }
@@ -340,6 +392,11 @@ export class DjinnProgram {
             parse_f64: (pointer, length) => parseDouble(program.text(pointer, length)),
             math1: (op, x) => unary[op](x),
             math2: (op, a, b) => binary[op](a, b),
+            http_start: (request, method, methodLength, url, urlLength, headers, headersLength, body, bodyLength, timeout, limit) => {
+                const wanted = [program.text(method, methodLength), program.text(url, urlLength), program.text(headers, headersLength)];
+                const sent = program.memory().slice(body, body + bodyLength);
+                httpFetch(...wanted, sent, timeout, limit).then((answer) => program.httpDone(request, answer));
+            },
         };
         if (DjinnProgram.domImports) Object.assign(djinn, DjinnProgram.domImports(program));
         return { djinn };

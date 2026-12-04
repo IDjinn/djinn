@@ -35,62 +35,6 @@ __attribute__((noreturn)) static void djinn_abort(void)
 
 char __djinn_last_error_report[DJINN_ERROR_REPORT_SIZE];
 
-static struct
-{
-    djinn_frame_t frames[DJINN_MAX_FRAMES];
-    int depth;
-    int overflowed; /* frames were dropped past the cap */
-} djinn_shadow_stack;
-
-void __djinn_frame_push(const char* function_name, const char* file, const uint32_t line)
-{
-    if (djinn_shadow_stack.depth >= DJINN_MAX_FRAMES)
-    {
-        djinn_shadow_stack.overflowed = 1;
-        return;
-    }
-    djinn_frame_t* frame = &djinn_shadow_stack.frames[djinn_shadow_stack.depth++];
-    frame->function_name = function_name;
-    frame->file = file;
-    frame->line = line;
-}
-
-void __djinn_frame_pop(void)
-{
-    if (djinn_shadow_stack.depth > 0)
-        djinn_shadow_stack.depth--;
-}
-
-void __djinn_frame_set_line(const uint32_t line)
-{
-    if (djinn_shadow_stack.depth > 0)
-        djinn_shadow_stack.frames[djinn_shadow_stack.depth - 1].line = line;
-}
-
-// ── Uncaught-exception stack snapshot ──
-//
-// Thrown errors unwind normally (every propagation path returns and pops its
-// frame), so the shadow stack is empty by the time the uncaught report
-// renders. Throw sites snapshot the live stack here so the report keeps the
-// trace of where the error came from.
-
-static struct
-{
-    djinn_frame_t frames[DJINN_MAX_FRAMES];
-    int depth;
-} djinn_error_stack;
-
-void __djinn_capture_error_stack(const uint32_t line)
-{
-    if (djinn_shadow_stack.depth > 0)
-        djinn_shadow_stack.frames[djinn_shadow_stack.depth - 1].line = line;
-    djinn_error_stack.depth = djinn_shadow_stack.depth;
-    memcpy(djinn_error_stack.frames, djinn_shadow_stack.frames,
-           (size_t)djinn_shadow_stack.depth * sizeof(djinn_frame_t));
-}
-
-// ── Variable assignment history ──
-
 typedef struct
 {
     const char* line_text;
@@ -106,29 +50,174 @@ typedef struct
     int total; /* total assignments seen (drives the "..." marker) */
 } djinn_tracked_var_t;
 
-static struct
+/* What one thread records for its reports. */
+typedef struct
 {
-    djinn_tracked_var_t vars[DJINN_MAX_TRACKED_VARS];
-    int count;
-} djinn_var_registry;
+    struct
+    {
+        djinn_frame_t frames[DJINN_MAX_FRAMES];
+        int depth;
+        int overflowed; /* frames were dropped past the cap */
+    } calls;
+    /* the calls as they were at the last throw */
+    struct
+    {
+        djinn_frame_t frames[DJINN_MAX_FRAMES];
+        int depth;
+    } error;
+    struct
+    {
+        djinn_tracked_var_t vars[DJINN_MAX_TRACKED_VARS];
+        int count;
+    } registry;
+} djinn_trace_t;
+
+// Every thread has a trace of its own. The first thread that records one (the main one) uses a static, so its calls
+// cost a comparison; the others get theirs from the system's thread storage, not the compiler's, which the JIT does not
+// load.
+static djinn_trace_t djinn_main_trace;
+static uintptr_t djinn_main_traced;
+
+#ifdef _WIN32
+static INIT_ONCE djinn_trace_once = INIT_ONCE_STATIC_INIT;
+static DWORD djinn_trace_slot;
+
+static VOID WINAPI djinn_trace_release(PVOID trace) { free(trace); }
+
+static BOOL CALLBACK djinn_trace_slot_create(PINIT_ONCE once, PVOID parameter, PVOID* context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    djinn_trace_slot = FlsAlloc(djinn_trace_release);
+    return djinn_trace_slot != FLS_OUT_OF_INDEXES;
+}
+
+static djinn_trace_t* djinn_thread_trace(void)
+{
+    /* a recorded call may sit between a system call and the read of its error */
+    const DWORD error = GetLastError();
+    djinn_trace_t* trace = NULL;
+    if (InitOnceExecuteOnce(&djinn_trace_once, djinn_trace_slot_create, NULL, NULL))
+    {
+        trace = (djinn_trace_t*)FlsGetValue(djinn_trace_slot);
+        if (!trace)
+        {
+            trace = (djinn_trace_t*)calloc(1, sizeof *trace);
+            if (trace) FlsSetValue(djinn_trace_slot, trace);
+        }
+    }
+    SetLastError(error);
+    return trace;
+}
+#else
+static pthread_once_t djinn_trace_once = PTHREAD_ONCE_INIT;
+static pthread_key_t djinn_trace_key;
+static int djinn_trace_keyed = 0;
+
+static void djinn_trace_key_create(void) { djinn_trace_keyed = pthread_key_create(&djinn_trace_key, free) == 0; }
+
+static djinn_trace_t* djinn_thread_trace(void)
+{
+    const int error = errno;
+    djinn_trace_t* trace = NULL;
+    pthread_once(&djinn_trace_once, djinn_trace_key_create);
+    if (djinn_trace_keyed)
+    {
+        trace = (djinn_trace_t*)pthread_getspecific(djinn_trace_key);
+        if (!trace)
+        {
+            trace = (djinn_trace_t*)calloc(1, sizeof *trace);
+            if (trace) pthread_setspecific(djinn_trace_key, trace);
+        }
+    }
+    errno = error;
+    return trace;
+}
+#endif
+
+static djinn_trace_t* djinn_trace(void)
+{
+#ifdef _WIN32
+    const uintptr_t self = (uintptr_t)GetCurrentThreadId();
+#else
+    const uintptr_t self = (uintptr_t)pthread_self();
+#endif
+    uintptr_t owner = __atomic_load_n(&djinn_main_traced, __ATOMIC_RELAXED);
+    if (owner == self) return &djinn_main_trace;
+    if (owner == 0
+        && __atomic_compare_exchange_n(&djinn_main_traced, &owner, self, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return &djinn_main_trace;
+    djinn_trace_t* trace = djinn_thread_trace();
+    DJINN_ASSERT(trace, "Out of memory");
+    return trace;
+}
+
+void __djinn_frame_push(const char* function_name, const char* file, const uint32_t line)
+{
+    djinn_trace_t* trace = djinn_trace();
+    if (trace->calls.depth >= DJINN_MAX_FRAMES)
+    {
+        trace->calls.overflowed = 1;
+        return;
+    }
+    djinn_frame_t* frame = &trace->calls.frames[trace->calls.depth++];
+    frame->function_name = function_name;
+    frame->file = file;
+    frame->line = line;
+}
+
+void __djinn_frame_pop(void)
+{
+    djinn_trace_t* trace = djinn_trace();
+    if (trace->calls.depth > 0)
+        trace->calls.depth--;
+}
+
+void __djinn_frame_set_line(const uint32_t line)
+{
+    djinn_trace_t* trace = djinn_trace();
+    if (trace->calls.depth > 0)
+        trace->calls.frames[trace->calls.depth - 1].line = line;
+}
+
+// ── Uncaught-exception stack snapshot ──
+//
+// Thrown errors unwind normally (every propagation path returns and pops its
+// frame), so the shadow stack is empty by the time the uncaught report
+// renders. Throw sites snapshot the live stack here so the report keeps the
+// trace of where the error came from.
+
+void __djinn_capture_error_stack(const uint32_t line)
+{
+    djinn_trace_t* trace = djinn_trace();
+    if (trace->calls.depth > 0)
+        trace->calls.frames[trace->calls.depth - 1].line = line;
+    trace->error.depth = trace->calls.depth;
+    memcpy(trace->error.frames, trace->calls.frames,
+           (size_t)trace->calls.depth * sizeof(djinn_frame_t));
+}
+
+// ── Variable assignment history ──
 
 void __djinn_var_track(const void* slot, const char* name, const char* line_text, const uint32_t line)
 {
     if (slot == NULL) return;
+    djinn_trace_t* trace = djinn_trace();
 
     djinn_tracked_var_t* var = NULL;
-    for (int i = djinn_var_registry.count - 1; i >= 0; i--)
+    for (int i = trace->registry.count - 1; i >= 0; i--)
     {
-        if (djinn_var_registry.vars[i].slot == slot)
+        if (trace->registry.vars[i].slot == slot)
         {
-            var = &djinn_var_registry.vars[i];
+            var = &trace->registry.vars[i];
             break;
         }
     }
     if (var == NULL)
     {
-        if (djinn_var_registry.count >= DJINN_MAX_TRACKED_VARS) return;
-        var = &djinn_var_registry.vars[djinn_var_registry.count++];
+        if (trace->registry.count >= DJINN_MAX_TRACKED_VARS) return;
+        var = &trace->registry.vars[trace->registry.count++];
         memset(var, 0, sizeof *var);
         var->slot = slot;
         var->name = name;
@@ -144,6 +233,11 @@ void __djinn_var_track(const void* slot, const char* name, const char* line_text
     var->count++;
     var->total++;
 }
+
+/* The reports read the trace of the thread that fails. */
+#define djinn_shadow_stack (djinn_trace()->calls)
+#define djinn_error_stack (djinn_trace()->error)
+#define djinn_var_registry (djinn_trace()->registry)
 
 static const djinn_tracked_var_t* djinn_find_tracked(const void* slot);
 

@@ -1,0 +1,198 @@
+namespace ui;
+
+import testing;
+import std::types;
+import std::libc;
+import std::sys;
+import std::net;
+
+unsafe static mut i32 flaky_attempts = 0;
+
+struct BoundaryFetches {
+    static async task<i32> doubled(i32 value) {
+        await Task.delay(5);
+        return value * 2;
+    }
+
+    static async task<Fetched<i32>> flaky() {
+        await Task.delay(5);
+        unsafe {
+            flaky_attempts = flaky_attempts + 1;
+            if (flaky_attempts == 1) {
+                return Fetched<i32>.fail("no signal");
+            }
+        }
+        return Fetched<i32>.ok(7);
+    }
+
+    // Answers one request on a local socket, so the client runs for real without a network.
+    static unsafe async task<void> reply_once(mut Socket server) {
+        Socket accepted = await server.accept();
+        mut Socket client = accepted;
+        i8* buffer = (i8*)__djinn_alloc((size_long)4096);
+        await client.recv((void*)buffer, 4095);
+        str answer = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        await client.send((void*)answer.data, (i64)answer.length);
+        __djinn_free((void*)buffer);
+        client.close();
+        server.close();
+    }
+
+    static unsafe bool holds(str text, str part) {
+        for (mut u32 at = 0; at + (u32)part.length <= (u32)text.length; at = at + 1) {
+            if (memcmp((void*)(text.data + at), (void*)part.data, (size_long)part.length) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+struct DoubledView {
+    i32 base;
+
+    public unsafe Node render() {
+        i32 base = this.base;
+        resource<i32> total = resource<i32>(0, () => BoundaryFetches.doubled(base));
+        return html!{ <p>total {total.get()}</p> };
+    }
+}
+
+struct FlakyView {
+    i32 unused;
+
+    public unsafe Node render() {
+        resource<i32> number = resource<i32>.checked(0, () => BoundaryFetches.flaky());
+        return html!{ <p>number {number.get()}</p> };
+    }
+}
+
+struct SuspensePage {
+    i32 unused;
+
+    public unsafe Node render() {
+        return html!{ <main><Suspense><DoubledView base={21}/></Suspense></main> };
+    }
+}
+
+struct GuardedPage {
+    i32 unused;
+
+    public unsafe Node render() {
+        return html!{
+            <main>
+                <ErrorBoundary fallback={(str message, fn() -> void retry) => html!{ <button id="again" on_click={() => retry()}>{message}</button> }}>
+                    <Suspense fallback={html!{ <i>wait</i> }}><FlakyView unused={0}/></Suspense>
+                </ErrorBoundary>
+            </main>
+        };
+    }
+}
+
+struct UnguardedPage {
+    i32 unused;
+
+    public unsafe Node render() {
+        return html!{ <main><Suspense><FlakyView unused={0}/></Suspense></main> };
+    }
+}
+
+struct FetchPage {
+    str url;
+
+    public unsafe Node render() {
+        str url = this.url;
+        str none = "";
+        resource<str> body = resource<str>.checked(none, () => Fetch.text(url));
+        return html!{ <main>{Pending.show<str>(body, (str text) => html!{ <pre>{text}</pre> })}</main> };
+    }
+}
+
+struct BoundaryTests {
+    [Test]
+    unsafe void suspense_shows_a_skeleton_until_the_data_arrives() {
+        u32 before = Reactive.live();
+        Mounted app = App.mount<SuspensePage>(SuspensePage { .unused = 0 });
+        mut TextBuffer waiting = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(waiting.view(), "aria-label=\"loading\""), "aria-label=\"loading\"");
+        Expect.is_true(BoundaryFetches.holds(waiting.view(), "class=\"boundary\" hidden"), "class=\"boundary\" hidden");
+        Expect.is_true(Async.settle((i64)2000), "fetched");
+        mut TextBuffer done = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(done.view(), "42"), "42");
+        Expect.is_true(!BoundaryFetches.holds(done.view(), "loading"), "the skeleton is gone");
+        Expect.is_true(!BoundaryFetches.holds(done.view(), "hidden"), "the content is shown");
+        waiting.release();
+        done.release();
+        app.unmount();
+        Expect.equal((i64)before, (i64)Reactive.live(), "nothing is left in the graph");
+    }
+
+    [Test]
+    unsafe void an_error_boundary_shows_the_failure_and_retries() {
+        flaky_attempts = 0;
+        Mounted app = App.mount<GuardedPage>(GuardedPage { .unused = 0 });
+        mut TextBuffer waiting = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(waiting.view(), "<i>wait</i>"), "<i>wait</i>");
+        Expect.is_true(Async.settle((i64)2000), "failed");
+        mut TextBuffer failed = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(failed.view(), "no signal"), "no signal");
+        Expect.is_true(!BoundaryFetches.holds(failed.view(), "<i>wait</i>"), "a failure is not loading");
+        Dom.dispatch(Dom.find(app.node.id, "again"), "click");
+        Expect.is_true(Async.settle((i64)2000), "fetched again");
+        mut TextBuffer done = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(done.view(), "number "), "number ");
+        Expect.is_true(BoundaryFetches.holds(done.view(), "7"), "7");
+        Expect.is_true(!BoundaryFetches.holds(done.view(), "no signal"), "the error is gone");
+        Expect.is_true(!BoundaryFetches.holds(done.view(), "hidden"), "the content is shown");
+        waiting.release();
+        failed.release();
+        done.release();
+        app.unmount();
+    }
+
+    [Test]
+    unsafe void suspense_alone_shows_the_default_error() {
+        flaky_attempts = 0;
+        Mounted app = App.mount<UnguardedPage>(UnguardedPage { .unused = 0 });
+        Expect.is_true(Async.settle((i64)2000), "failed");
+        mut TextBuffer failed = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(failed.view(), "no signal"), "no signal");
+        Expect.is_true(BoundaryFetches.holds(failed.view(), "Try again"), "Try again");
+        failed.release();
+        app.unmount();
+    }
+
+    [Test]
+    unsafe void a_server_render_shows_the_skeleton() {
+        u32 before = Reactive.live();
+        mut TextBuffer html = App.render_to_string<SuspensePage>(SuspensePage { .unused = 0 }, RenderMode.SERVER);
+        Expect.is_true(BoundaryFetches.holds(html.view(), "aria-label=\"loading\""), "aria-label=\"loading\"");
+        Expect.equal((i64)before, (i64)Reactive.live());
+        html.release();
+    }
+
+    [Test]
+    unsafe void a_fetched_url_is_drawn_when_it_arrives() {
+        mut Socket server = Socket();
+        Expect.equal(0, server.bind((i8*)"127.0.0.1", 38517));
+        Expect.equal(0, server.listen(4));
+        spawn BoundaryFetches.reply_once(server);
+        Mounted app = App.mount<FetchPage>(FetchPage { .url = "http://127.0.0.1:38517/" });
+        Expect.is_true(Async.settle((i64)10000), "answered");
+        mut TextBuffer done = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(done.view(), "<pre>hello</pre>"), "<pre>hello</pre>");
+        done.release();
+        app.unmount();
+    }
+
+    [Test]
+    unsafe void a_bad_url_is_an_error_with_a_retry() {
+        Mounted app = App.mount<FetchPage>(FetchPage { .url = "ftp://nowhere/" });
+        Expect.is_true(Async.settle((i64)10000), "answered");
+        mut TextBuffer done = Html.render(app.node, false);
+        Expect.is_true(BoundaryFetches.holds(done.view(), "the request is not valid"), "the request is not valid");
+        Expect.is_true(BoundaryFetches.holds(done.view(), "Try again"), "Try again");
+        done.release();
+        app.unmount();
+    }
+}

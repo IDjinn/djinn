@@ -1,0 +1,259 @@
+import std::types;
+import std::libc;
+import std::net;
+
+namespace ui;
+
+// What a fetch that can fail returns: a value or why there is none. 'owned' is memory the value points into (the text
+// of a response); the resource releases it when the value is replaced or the resource goes away.
+struct Fetched<T> {
+    T value;
+    str problem;
+    void* owned;
+
+    public static Fetched<T> ok(T value) {
+        unsafe {
+            Fetched<T> made = { .value = value, .problem = "", .owned = (void*)0 };
+            return made;
+        }
+    }
+
+    // 'problem' is shown to a person and must outlive the resource (a literal, HttpResponse.error()).
+    public static Fetched<T> fail(str problem) {
+        unsafe {
+            Fetched<T>* blank = (Fetched<T>*)__djinn_alloc_zeroed((size_long)sizeof(Fetched<T>));
+            mut Fetched<T> made = *blank;
+            __djinn_free((void*)blank);
+            made.problem = "the request failed";
+            if (problem.length > 0) {
+                made.problem = problem;
+            }
+            return made;
+        }
+    }
+}
+
+// Requests as the fetch of a resource: resource<str>.checked("", () => Fetch.text(url)).
+struct Fetch {
+    public static task<Fetched<str>> text(str url) {
+        HttpResponse response = await HttpClient.get(url);
+        return Fetch.body(response);
+    }
+
+    // The body of a successful response, kept by the resource; the error of any other.
+    public static Fetched<str> body(HttpResponse response) {
+        if (!response.ok()) {
+            return Fetched<str>.fail(response.error());
+        }
+        unsafe {
+            str text = response.text();
+            i8* copy = (i8*)__djinn_alloc((size_long)(text.length + 1));
+            memcpy(copy, text.data, (size_long)text.length);
+            copy[text.length] = 0;
+            str kept = { .data = copy, .length = text.length };
+            Fetched<str> made = { .value = kept, .problem = "", .owned = (void*)copy };
+            return made;
+        }
+    }
+}
+
+struct mut ResourceCell {
+    u32 generation;
+    u32 running;
+    bool closed;
+    void* owned;
+}
+
+struct Resources {
+    static unsafe void close(void* handle) {
+        ResourceCell* cell = (ResourceCell*)handle;
+        cell.closed = true;
+        Resources.release(cell.owned);
+        cell.owned = (void*)0;
+        Resources.collect(handle);
+    }
+
+    static unsafe void release(void* memory) {
+        if (memory != (void*)0) {
+            __djinn_free(memory);
+        }
+    }
+
+    static unsafe void collect(void* handle) {
+        ResourceCell* cell = (ResourceCell*)handle;
+        if (cell.closed && cell.running == 0) {
+            __djinn_free(handle);
+        }
+    }
+
+    static unsafe u32 begin(void* handle) {
+        ResourceCell* cell = (ResourceCell*)handle;
+        cell.generation = cell.generation + 1;
+        cell.running = cell.running + 1;
+        return cell.generation;
+    }
+
+    // True when the result of the request 'generation' is still wanted: the component is alive and nothing newer was
+    // asked for.
+    static unsafe bool finish(void* handle, u32 generation) {
+        ResourceCell* cell = (ResourceCell*)handle;
+        cell.running = cell.running - 1;
+        bool wanted = !cell.closed && cell.generation == generation;
+        Resources.collect(handle);
+        return wanted;
+    }
+
+    static async task<Fetched<T>> certain<T>(task<T> work) {
+        T value = await work;
+        return Fetched<T>.ok(value);
+    }
+
+    static unsafe void start<T>(resource<T> made, fn() -> task<Fetched<T>> fetch) {
+        if (Reactive.is_static()) {
+            return;
+        }
+        void* cell = (void*)__djinn_alloc_zeroed((size_long)sizeof(ResourceCell));
+        Reactive.on_cleanup(() => Resources.close(cell));
+        effect(() => {
+            u32 request = made.requests.get();
+            task<Fetched<T>> work = fetch();
+            u32 generation = Resources.begin(cell);
+            made.busy.set(true);
+            str none = "";
+            made.problem.set(none);
+            spawn Resources.drive<T>(cell, generation, made, work);
+        });
+    }
+
+    static async task<void> drive<T>(void* handle, u32 generation, resource<T> made, task<Fetched<T>> work) {
+        Fetched<T> got = await work;
+        unsafe {
+            if (Resources.finish(handle, generation)) {
+                Resources.accept<T>(handle, made, got);
+            } else {
+                Resources.release(got.owned);
+            }
+        }
+    }
+
+    static unsafe void accept<T>(void* handle, resource<T> made, Fetched<T> got) {
+        ResourceCell* cell = (ResourceCell*)handle;
+        if (got.problem.length > 0) {
+            Resources.release(got.owned);
+            Reactive.batch(() => {
+                made.problem.set(got.problem);
+                made.busy.set(false);
+            });
+            return;
+        }
+        void* previous = cell.owned;
+        cell.owned = got.owned;
+        Reactive.batch(() => {
+            made.value.set(got.value);
+            made.arrived.set(true);
+            made.busy.set(false);
+        });
+        // every effect has drawn the new value by now
+        Resources.release(previous);
+    }
+}
+
+// A value that comes from an async function. It starts as 'initial', and the page keeps working while the value is
+// fetched. The signals read while 'fetch' is called are tracked: the value is fetched again when one changes, or with
+// 'reload'. A result that arrives after a newer request, or after its component went away, is dropped. T is a trivial
+// type, as for signal<T>. A page rendered on the server keeps 'initial' and 'loading'.
+//
+// Read with get() below a Suspense or an ErrorBoundary, the resource drives them; see also Pending.show.
+//
+//   resource<i32> total = resource<i32>(0, () => load_total(year.get()));
+//   resource<str> page = resource<str>.checked("", () => Fetch.text("https://example.com/"));
+struct resource<T> {
+    signal<T> value;
+    signal<bool> busy;
+    signal<u32> requests;
+    signal<bool> arrived;
+    signal<str> problem;
+    u32 home;
+
+    resource(T initial, fn() -> task<T> fetch) {
+        str none = "";
+        this.value = signal<T>(initial);
+        this.busy = signal<bool>(true);
+        this.requests = signal<u32>(0);
+        this.arrived = signal<bool>(false);
+        this.problem = signal<str>(none);
+        this.home = 0;
+        unsafe {
+            u32 owner = Reactive.owner();
+            if (owner != 0) {
+                this.home = Reactive.handle(owner);
+            }
+            resource<T> made = { .value = this.value, .busy = this.busy, .requests = this.requests, .arrived = this.arrived, .problem = this.problem, .home = this.home };
+            fn() -> task<Fetched<T>> wrapped = () => Resources.certain<T>(fetch());
+            Resources.start<T>(made, wrapped);
+        }
+    }
+
+    // A resource whose fetch can fail.
+    public static unsafe resource<T> checked(T initial, fn() -> task<Fetched<T>> fetch) {
+        str none = "";
+        mut u32 home = 0;
+        u32 owner = Reactive.owner();
+        if (owner != 0) {
+            home = Reactive.handle(owner);
+        }
+        resource<T> made = { .value = signal<T>(initial), .busy = signal<bool>(true), .requests = signal<u32>(0), .arrived = signal<bool>(false), .problem = signal<str>(none), .home = home };
+        Resources.start<T>(made, fetch);
+        return made;
+    }
+
+    // The value, 'initial' until one arrived. The boundaries above the reader follow the resource from here on.
+    public T get() {
+        unsafe {
+            Boundaries.follow(this.arrived, this.problem, this.requests, this.home);
+        }
+        return this.value.get();
+    }
+
+    public T peek() {
+        return this.value.peek();
+    }
+
+    // The value, followed by the caller but not by the boundaries.
+    public T current() {
+        return this.value.get();
+    }
+
+    // True from a request until its result arrives; the previous value stays readable meanwhile.
+    public bool loading() {
+        return this.busy.get();
+    }
+
+    public bool ready() {
+        return this.arrived.get();
+    }
+
+    public bool failed() {
+        return this.problem.get().length > 0;
+    }
+
+    // Why the last request failed, "" when it did not.
+    public str error() {
+        return this.problem.get();
+    }
+
+    public void reload() {
+        this.requests.set(this.requests.peek() + 1);
+    }
+
+    // 0 waiting for the first value, 1 failed, 2 there is a value.
+    public i32 stage() {
+        if (this.problem.get().length > 0) {
+            return 1;
+        }
+        if (this.arrived.get()) {
+            return 2;
+        }
+        return 0;
+    }
+}

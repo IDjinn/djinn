@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-03
+
+### Added
+- UI: async everywhere. Event handlers, timers, hotkeys and other callbacks may call async functions; the Windows and Android hosts run the tasks between frames, so the window keeps handling input while they wait.
+- UI: `resource<T>`, a value fetched by an async function, with `loading()` and `reload()`; it is fetched again when a signal it reads changes, and late results are dropped.
+- `std::net::HttpClient` with `get(url)` and `send(HttpRequest)`: HTTP and HTTPS on every target (WinHTTP, Android `HttpURLConnection`, libcurl on Linux and macOS, `fetch` on the web). Failures come back in the `HttpResponse`.
+- UI: `<Suspense>` (a skeleton by default) and `<ErrorBoundary>` (an alert with a retry button by default) for components that wait for data, `Pending.show` for a single resource, `resource<T>.checked` for fetches that can fail, and `Fetch.text`.
+- UI: `Background.run` and `Background.compute<T>` run CPU work on worker threads; `Async.run`, `Async.settle`.
+- `--target web` compiles `async`, `await` and `spawn` to promises, and `Task.delay` works there. A page running WebAssembly runs the tasks an event started.
+- Runtime: a non-blocking loop turn for hosts with a loop of their own, a worker pool and a parallel loop.
+
+### Changed
+- A lambda passed where a `fn` returning nothing is expected now spawns the `task` its expression returns. Before, the task was dropped and never ran.
+- UI: the software rasterizer draws with several threads (about 4x faster on a 9-thread machine in a release build).
+- UI: the development server (`--serve`) handles each connection on its own task.
+
+### Fixed
+- UI: reading or writing a signal after its component was removed (a task that finished late) no longer crashes or reaches the signal that reused its slot.
+- Debug builds: every thread has a stack trace and variable history of its own, so code running on worker threads no longer corrupts the main one and its failures show their own trace.
+
 ## [0.8.0] - 2026-12-03
 
 ### Added

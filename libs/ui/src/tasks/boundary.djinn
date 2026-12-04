@@ -1,0 +1,117 @@
+import std::types;
+
+namespace ui;
+
+// What a boundary counts: the resources below it that hold it back (still loading for a Suspense, failed for an
+// ErrorBoundary), the message of the last failure and how often a retry was asked for.
+struct BoundaryState {
+    signal<i32> count;
+    signal<str> message;
+    signal<u32> retry;
+
+    public static BoundaryState create() {
+        str none = "";
+        BoundaryState state = { .count = signal<i32>(0), .message = signal<str>(none), .retry = signal<u32>(0) };
+        return state;
+    }
+}
+
+// Shows 'fallback' (a skeleton unless one is given) while a resource read below it waits for its first value. The
+// content is built at once, hidden, so its requests start together; a later reload keeps the old value on screen.
+// With no ErrorBoundary above, a failed resource shows the default error with a retry button.
+//
+//   <Suspense><Profile/></Suspense>
+//   <Suspense fallback={<p>loading</p>}>{name.get()}</Suspense>
+struct Suspense {
+    fn() -> Node fallback;
+    fn() -> Node children;
+
+    public unsafe Node render() {
+        // the props live as long as the component, so the closures read them through 'this'
+        if (Boundaries.caught()) {
+            return BoundaryViews.waiting(() => this.fallback(), () => this.children());
+        }
+        return BoundaryViews.catching((str message, fn() -> void retry) => Defaults.failure(message, retry), () => BoundaryViews.waiting(() => this.fallback(), () => this.children()));
+    }
+}
+
+// Shows 'fallback' in place of its content when a resource read below it failed. 'retry' asks the failed resources
+// again.
+//
+//   <ErrorBoundary fallback={(str message, fn() -> void retry) => html!{ <button on_click={retry}>{message}</button> }}>
+//       <Profile/>
+//   </ErrorBoundary>
+struct ErrorBoundary {
+    fn(str, fn() -> void) -> Node fallback;
+    fn() -> Node children;
+
+    public unsafe Node render() {
+        return BoundaryViews.catching((str message, fn() -> void retry) => this.fallback(message, retry), () => this.children());
+    }
+}
+
+struct BoundaryViews {
+    public static unsafe Node waiting(fn() -> Node fallback, fn() -> Node children) {
+        BoundaryState state = BoundaryState.create();
+        signal<i32> count = state.count;
+        Node region = Node.fragment();
+        // the holder is made before its content, the order in which a page is read when the client takes it over
+        Node holder = Node.element("div").attr("class", "boundary");
+        holder.child(Boundaries.within(state, false, children));
+        return BoundaryViews.swap(region, holder, count, fallback);
+    }
+
+    public static unsafe Node catching(fn(str, fn() -> void) -> Node fallback, fn() -> Node children) {
+        BoundaryState state = BoundaryState.create();
+        signal<i32> count = state.count;
+        signal<str> message = state.message;
+        signal<u32> retry = state.retry;
+        Node region = Node.fragment();
+        Node holder = Node.element("div").attr("class", "boundary");
+        holder.child(Boundaries.within(state, true, children));
+        fn() -> Node instead = () => fallback(message.peek(), () => retry.set(retry.peek() + 1));
+        return BoundaryViews.swap(region, holder, count, instead);
+    }
+
+    // The content stays in the page, hidden, while the boundary holds it back. 'hidden' follows the content, which
+    // is built by now: a server render computes it once.
+    static unsafe Node swap(Node region, Node holder, signal<i32> count, fn() -> Node instead) {
+        holder.attr("hidden", () => count.get() > 0);
+        region.child(holder);
+        region.child(View.show(() => count.get() > 0, instead));
+        return region;
+    }
+}
+
+// What a boundary shows when it is not told otherwise.
+struct Defaults {
+    public static unsafe Node skeleton() {
+        return html!{ <div class="boundary-loading" role="status" aria-label="loading"><div class="skeleton" data-wide="true" data-pulse="true"></div><div class="skeleton" data-wide="true" data-pulse="true"></div><div class="skeleton" data-pulse="true"></div></div> };
+    }
+
+    public static unsafe Node failure(str message, fn() -> void retry) {
+        return html!{ <div class="alert" data-variant="destructive" role="alert"><div class="alert-description">{message}</div><button type="button" on_click={() => retry()}>Try again</button></div> };
+    }
+}
+
+// One resource with its own skeleton, error and retry, without a boundary: 'render' draws the value and draws it
+// again when a new one arrives.
+//
+//   Pending.show<str>(page, (str text) => html!{ <pre>{text}</pre> })
+struct Pending {
+    public static unsafe Node show<T>(resource<T> data, fn(T) -> Node render) {
+        memo<i32> stage = memo<i32>(() => data.stage());
+        fn() -> Node draw = () => {
+            i32 now = stage.get();
+            if (now == 1) {
+                return Defaults.failure(data.error(), () => data.reload());
+            }
+            if (now == 2) {
+                T value = data.current();
+                return render(value);
+            }
+            return Defaults.skeleton();
+        };
+        return Node.fragment().insert(draw);
+    }
+}

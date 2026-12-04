@@ -318,8 +318,8 @@ void __djinn_var_track(const void* slot, const char* name, const char* line_text
 //
 // The generator pushes a frame at each (sync) function entry, updates the
 // top frame's line at call sites, and a post-codegen pass inserts a pop
-// before every return. Plain global (not thread-local): reliable for
-// single-threaded sync code; async/coroutine functions do not participate.
+// before every return. Each thread has its own stack; async/coroutine
+// functions do not participate.
 
 #define DJINN_MAX_FRAMES 256
 
@@ -389,6 +389,14 @@ extern void __djinn_coro_destroy(void* handle);
 extern void* __djinn_coro_promise(void* handle, int align);
 
 void __djinn_spawn(void* coro_handle);
+void __djinn_runtime_ensure(void);
+int64_t __djinn_loop_poll(int64_t budget_ms);
+int32_t __djinn_loop_pending(void);
+void __djinn_loop_wait(int64_t milliseconds);
+void __djinn_loop_set_waker(void (*waker)(void));
+void __djinn_background_run(void (*run)(void*), void* argument, void* coro);
+int32_t __djinn_parallel_workers(void);
+void __djinn_parallel_for(void (*body)(void*, int32_t), void* context, int32_t count);
 int __djinn_event_loop(void* main_handle);
 void __djinn_event_loop_run(void* main_handle);
 

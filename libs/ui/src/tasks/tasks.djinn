@@ -1,0 +1,115 @@
+import std::types;
+import std::libc;
+import std::builtin;
+
+namespace ui;
+
+public extern "C" {
+    i64 __djinn_loop_poll(i64 budget_ms);
+    i32 __djinn_loop_pending();
+    void __djinn_loop_wait(i64 milliseconds);
+    void __djinn_runtime_ensure();
+    i64 __djinn_monotonic_precise_ms();
+    void __djinn_background_run(void* run, void* argument, void* coro);
+    i32 __djinn_parallel_workers();
+    void __djinn_parallel_for(void* body, void* context, i32 count);
+}
+
+unsafe static mut bool async_polling = false;
+
+// The event loop as a host drives it. Event handlers, timers and resources may be async: their tasks run on the UI
+// thread, a little between two frames, and while one waits (a timer, a file, a socket, background work) the window
+// keeps handling input and drawing. Every host calls 'poll' once per turn; a program only needs this to wait for tasks
+// in a test or a screenshot ('settle').
+struct Async {
+    // How long (milliseconds) the tasks of one turn may run before the host goes back to input and drawing.
+    const i64 FRAME_BUDGET = 4;
+
+    public static unsafe void start() {
+        __djinn_runtime_ensure();
+    }
+
+    // Starts a task; it runs from the next turn of the loop on.
+    public static void run(fn() -> task<void> work) {
+        spawn work();
+    }
+
+    // Runs what is ready without blocking. Returns how long the host may sleep: 0 when more is ready, the
+    // milliseconds to the next timer, or -1 when nothing is scheduled.
+    public static unsafe i64 poll() {
+        if (async_polling) {
+            return 0;
+        }
+        async_polling = true;
+        i64 next = __djinn_loop_poll(Async.FRAME_BUDGET);
+        async_polling = false;
+        return next;
+    }
+
+    public static unsafe bool pending() {
+        return __djinn_loop_pending() != 0;
+    }
+
+    // Sleeps up to 'milliseconds', less when a task becomes ready.
+    public static unsafe void wait(i64 milliseconds) {
+        __djinn_loop_wait(milliseconds);
+    }
+
+    // Runs tasks until none is left (tests, screenshots). False when some still waited after 'timeout' milliseconds.
+    public static unsafe bool settle(i64 timeout) {
+        i64 end = __djinn_monotonic_precise_ms() + timeout;
+        while (Async.pending()) {
+            Async.poll();
+            if (__djinn_monotonic_precise_ms() >= end) {
+                return !Async.pending();
+            }
+            if (Async.pending()) {
+                Async.wait((i64)1);
+            }
+        }
+        return true;
+    }
+}
+
+struct BackgroundJob {
+    mut fn() -> void work;
+}
+
+[Abi(C)]
+unsafe void djinn_ui_background_job(void* argument) {
+    BackgroundJob* job = (BackgroundJob*)argument;
+    job.work();
+}
+
+// Heavy CPU work off the UI thread. The work runs on a worker thread, so it only computes: it must not touch signals,
+// the DOM or anything else the UI thread uses. The awaiting task resumes on the UI thread with the result.
+struct Background {
+    public static unsafe async task<void> run(fn() -> void work) {
+        BackgroundJob* created = (BackgroundJob*)__djinn_alloc_zeroed((size_long)sizeof(BackgroundJob));
+        created.work = work;
+        void* job = (void*)created;
+        void* handle = std::builtin::coro.handle();
+        __djinn_background_run((void*)&djinn_ui_background_job, job, handle);
+        std::builtin::coro.suspend();
+        Background.release(job);
+    }
+
+    static unsafe void release(void* job) {
+        BackgroundJob* finished = (BackgroundJob*)job;
+        fn() -> void work = finished.work;
+        __djinn_free(job);
+    }
+
+    // The same with a result; T is a trivial type (numbers, bool, pointers, plain structs).
+    public static unsafe async task<T> compute<T>(fn() -> T work) {
+        void* slot = (void*)__djinn_alloc_zeroed((size_long)sizeof(T));
+        await Background.run(() => Background.store<T>(slot, work()));
+        T result = *(T*)slot;
+        __djinn_free(slot);
+        return result;
+    }
+
+    static unsafe void store<T>(void* slot, T value) {
+        *(T*)slot = value;
+    }
+}

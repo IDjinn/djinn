@@ -27,6 +27,13 @@ export function load(path, startPath = "/", page = null, extra = {}) {
         performance: { now: () => 0 },
         setTimeout,
         clearTimeout,
+        // the globals of a browser that std::net uses
+        fetch,
+        URL,
+        Headers,
+        Request,
+        AbortSignal,
+        Blob,
         ...extra,
         console: { log: (line) => output.push(line), error: console.error, warn: (message) => warnings.push(message) },
     };

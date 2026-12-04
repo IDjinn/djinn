@@ -25,29 +25,63 @@ struct HostState {
 
 unsafe static mut u64 host_state_address = 0;
 
-// What the system calls for every message of the window: 2 is WM_DESTROY, 5 is WM_SIZE, 15 is WM_PAINT and 20 is
-// WM_ERASEBKGND. A size or paint message draws the frame right away, so a resize follows the mouse instead of
+// The messages of the system the window procedure answers.
+struct WindowMessage {
+    const u32 DESTROY = 2;
+    const u32 SIZE = 5;
+    const u32 PAINT = 15;
+    const u32 CLOSE = 16;
+    const u32 ERASE_BACKGROUND = 20;
+    const u32 NC_CALC_SIZE = 131;
+    const u32 NC_HIT_TEST = 132;
+    const u32 NC_MOUSE_MOVE = 160;
+    const u32 NC_LEFT_DOWN = 161;
+    const u32 NC_LEFT_UP = 162;
+    const u32 TIMER = 275;
+    const u32 ENTER_SIZE_MOVE = 561;
+    const u32 EXIT_SIZE_MOVE = 562;
+    const u32 NC_MOUSE_LEAVE = 674;
+    // the timer that keeps tasks and animations going during the system's size and move loop
+    const u64 SIZE_TIMER = 1;
+}
+
+// What the system calls for every message of the window. A size or paint message draws the frame right away, so a resize follows the mouse instead of
 // stretching the old frame until the drag ends.
 [Abi(C)]
 unsafe i64 djinn_window_proc(void* window, u32 message, u64 param, i64 extra) {
-    if ((message == 5 || message == 15) && host_state_address != 0) {
+    if ((message == WindowMessage.SIZE || message == WindowMessage.PAINT) && host_state_address != 0) {
         HostState* current = (HostState*)host_state_address;
         // a software frame must be repainted when the window is exposed; a GPU frame stays on screen by itself, so a
         // paint message only draws if something changed (drawing it twice per size step doubled the resize cost)
-        if (message == 5 || current.gpu == (VulkanRenderer*)0) {
+        if (message == WindowMessage.SIZE || current.gpu == (VulkanRenderer*)0) {
             current.dirty = true;
         }
         WinHost.render(current);
     }
-    if (message == 2) {
+    // while the user drags the window Windows runs a loop of its own, and a timer keeps the tasks, the timers and the
+    // animations going
+    if (message == WindowMessage.ENTER_SIZE_MOVE) {
+        SetTimer(window, WindowMessage.SIZE_TIMER, 10, (void*)0);
+    }
+    if (message == WindowMessage.EXIT_SIZE_MOVE) {
+        KillTimer(window, WindowMessage.SIZE_TIMER);
+    }
+    if (message == WindowMessage.TIMER && param == WindowMessage.SIZE_TIMER && host_state_address != 0) {
+        HostState* current = (HostState*)host_state_address;
+        Async.poll();
+        Animation.advance((u32)(WinHost.ticks(current) / 1000));
+        WinHost.render(current);
+        return 0;
+    }
+    if (message == WindowMessage.DESTROY) {
         PostQuitMessage(0);
         return 0;
     }
-    if (message == 20) {
+    if (message == WindowMessage.ERASE_BACKGROUND) {
         return 1;
     }
-    // 131 is WM_NCCALCSIZE: the client area is the whole window, the frame is drawn by the host (see chrome)
-    if (message == 131) {
+    // the client area is the whole window, the frame is drawn by the host (see chrome)
+    if (message == WindowMessage.NC_CALC_SIZE) {
         if (param != 0 && IsZoomed(window) != 0) {
             // a maximized window overhangs the screen by its frame: keep the content on the screen
             void* area = (void*)extra;
@@ -61,12 +95,12 @@ unsafe i64 djinn_window_proc(void* window, u32 message, u64 param, i64 extra) {
         }
         return 0;
     }
-    // 132 is WM_NCHITTEST: edges resize, the strip on top drags and its three buttons are the system ones
-    if (message == 132) {
+    // edges resize, the strip on top drags and its three buttons are the system ones
+    if (message == WindowMessage.NC_HIT_TEST) {
         return WinHost.hit_test(window, extra);
     }
-    // 160 is WM_NCMOUSEMOVE, 674 is WM_NCMOUSELEAVE: which caption button is under the pointer
-    if (message == 160 && host_state_address != 0) {
+    // which caption button is under the pointer
+    if (message == WindowMessage.NC_MOUSE_MOVE && host_state_address != 0) {
         HostState* current = (HostState*)host_state_address;
         mut u32 over = 0;
         if (param == 8 || param == 9 || param == 20) {
@@ -83,14 +117,14 @@ unsafe i64 djinn_window_proc(void* window, u32 message, u64 param, i64 extra) {
         TrackMouseEvent(track);
         __djinn_free(track);
     }
-    if (message == 674 && host_state_address != 0) {
+    if (message == WindowMessage.NC_MOUSE_LEAVE && host_state_address != 0) {
         HostState* current = (HostState*)host_state_address;
         current.hover = 0;
         current.dirty = true;
     }
-    // 161 / 162 are WM_NCLBUTTONDOWN / UP: the buttons act on release, with no system tracking loop
-    if ((message == 161 || message == 162) && (param == 8 || param == 9 || param == 20)) {
-        if (message == 162) {
+    // the caption buttons act on release, with no system tracking loop
+    if ((message == WindowMessage.NC_LEFT_DOWN || message == WindowMessage.NC_LEFT_UP) && (param == 8 || param == 9 || param == 20)) {
+        if (message == WindowMessage.NC_LEFT_UP) {
             if (param == 8) {
                 ShowWindow(window, 6);
             } else if (param == 9) {
@@ -100,7 +134,7 @@ unsafe i64 djinn_window_proc(void* window, u32 message, u64 param, i64 extra) {
                     ShowWindow(window, 3);
                 }
             } else {
-                PostMessageA(window, 16, 0, 0);
+                PostMessageA(window, WindowMessage.CLOSE, 0, 0);
             }
         }
         return 0;
@@ -471,8 +505,7 @@ struct WinHost {
 ", w, h, s.gpu.width, s.gpu.height, attempts, (i32)(!s.dirty), s.list.count);
                 }
             } else {
-                s.canvas.clear(0xFFFFFFFF);
-                SoftRaster.draw(&s.canvas, &s.list);
+                SoftRaster.frame(&s.canvas, &s.list, 0xFFFFFFFF);
                 u64 t2 = WinHost.ticks(s);
                 WinHost.present(s.window, &s.canvas);
                 u64 t3 = WinHost.ticks(s);
@@ -507,6 +540,7 @@ struct WinHost {
         WinMedia media_backend = { .unused = 0 };
         Media.use<WinMedia>(media_backend);
         Scroll.set_smooth(true);
+        Async.start();
         mut u64 stage_start = DevTools.now();
         Mounted mounted = App.mount<T>(app);
         DevTools.stage(tools, "mount", stage_start);
@@ -665,6 +699,9 @@ struct WinHost {
             if (Animation.advance((u32)(WinHost.ticks(state) / 1000))) {
                 busy = true;
             }
+            if (running && Async.poll() == 0) {
+                busy = true;
+            }
             if (running) {
                 u32 before = state.stamp + state.epoch + Animation.version() + Scroll.version() + Images.version();
                 bool was_dirty = state.dirty;
@@ -674,8 +711,9 @@ struct WinHost {
                 }
             }
             DevTools.tick(tools);
+            // a finished file read, socket or background job ends the sleep early
             if (!busy) {
-                Sleep(8);
+                Async.wait((i64)8);
             }
         }
         host_state_address = 0;
@@ -704,6 +742,7 @@ struct WinHost {
         Mounted mounted = App.mount<T>(app);
         mut DisplayList list = DisplayList.create();
         Painter.frame(&list, (f32)pixel_width, (f32)pixel_height);
+        Async.settle((i64)5000);
         Images.settle();
         Painter.frame(&list, (f32)pixel_width, (f32)pixel_height);
         // a still image shows every animation finished: the first advance starts them, the second ends them
@@ -712,13 +751,13 @@ struct WinHost {
         if (click_x >= (f32)0.0) {
             u32 target = Hit.at(click_x, click_y);
             WinHost.announce(target, "click");
+            Async.settle((i64)5000);
             Painter.frame(&list, (f32)pixel_width, (f32)pixel_height);
             WinHost.settle();
             Painter.frame(&list, (f32)pixel_width, (f32)pixel_height);
         }
         mut Canvas canvas = Canvas.create(pixel_width, pixel_height);
-        canvas.clear(0xFFFFFFFF);
-        SoftRaster.draw(&canvas, &list);
+        SoftRaster.frame(&canvas, &list, 0xFFFFFFFF);
         bool saved = canvas.save_ppm(path);
         list.release();
         canvas.release();

@@ -25,7 +25,7 @@ detailed one), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `examples/`.
   payloads, interfaces + `impl`, generics with `where` constraints (monomorphized), namespaces/`import`, type aliases,
   `extern "C"` blocks for FFI.
 - **Closures**: `fn(A, B) -> R` types and `(a, b) => expr` lambdas (captures copied or moved, read-only inside; a `fn`
-  value moves and frees its environment). See `semantic/checker/type_checker_closures.djinn` and
+  value moves and frees its environment; a task returned where a `fn` returning nothing is expected is spawned). See `semantic/checker/type_checker_closures.djinn` and
   `codegen/code_generator_closures.djinn`.
 - **Expressions**: `$"interpolation {x:6}"`, `is` pattern matching (`obj is i32 v`), range-for (`for (i32 i in 0..10)`),
   `switch`, `auto { x, y } = expr;` destructuring, `likely`/`unlikely`/`sizeof`/`typeof`/`prefetch` intrinsics.
@@ -225,5 +225,6 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
   `spectre` (terminal UI: tables, trees, spinners), and the typed platform APIs over `runtime/os.c` (`environment`,
   `arguments`, `handle`, `module`, `memory_region`, `thread`, `system_info`, `duration`, `os_error`)
 - `meta/tokens.djinn` — `Token`, `TokenStream`, `TokenClass` for procedural macros (`proc macro` / `proc attribute`)
-- `net/socket.djinn` — async sockets; `util/` — `json` (document reader over the runtime parser), `version`
+- `net/socket.djinn` — async sockets; `net/http.djinn` — `HttpClient` over `runtime/io_http.c` (the web targets use
+  `fetch`: `runtime/js/std/net.djinn`, `runtime/web/djinn.js`); `util/` — `json` (document reader over the runtime parser), `version`
 - `builtin/coro.djinn` — coroutine utilities

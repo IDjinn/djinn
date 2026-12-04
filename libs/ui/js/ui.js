@@ -25,6 +25,9 @@ class $Computation {
     this.owned = null;
     this.cleanups = null;
     this.disposed = false;
+    // the nearest Suspense and ErrorBoundary above
+    this.suspense = $owner ? $owner.suspense : null;
+    this.catcher = $owner ? $owner.catcher : null;
     if ($owner) ($owner.owned || ($owner.owned = [])).push(this);
   }
 }
@@ -128,6 +131,85 @@ const $root = (fn) => {
   $owner = node; $observer = null;
   try { fn(); } finally { $owner = savedOwner; $observer = savedObserver; }
   return node;
+};
+
+// Async: a task is a promise.
+const $startTask = (work) => { Promise.resolve().then(work); };
+const $background = (work) => new Promise((done) => setTimeout(done)).then(work);
+const $resource = (initial, fetch) => $resourceChecked(initial, () => Promise.resolve(fetch()).then((value) => ({ value, problem: "" })));
+
+const $resourceChecked = (initial, fetch) => {
+  const made = { value: new $Signal(initial), busy: new $Signal(true), requests: new $Signal(0), arrived: new $Signal(false), problem: new $Signal(""), home: $owner };
+  let asked = 0, alive = true;
+  $onCleanup(() => { alive = false; });
+  $effect(() => {
+    $read(made.requests);
+    const request = ++asked;
+    const work = fetch();
+    $untrack(() => { $set(made.busy, true); $set(made.problem, ""); });
+    const wanted = () => alive && request === asked;
+    const failed = (problem) => $batch(() => { $set(made.problem, problem); $set(made.busy, false); });
+    Promise.resolve(work).then((result) => {
+      if (!wanted()) return;
+      if (result.problem) { failed(result.problem); return; }
+      $batch(() => { $set(made.value, result.value); $set(made.arrived, true); $set(made.busy, false); });
+    }, (error) => {
+      if (wanted()) failed("the request failed");
+      throw error;
+    });
+  });
+  return made;
+};
+
+const $resourceStage = (made) => $read(made.problem) !== "" ? 1 : $read(made.arrived) ? 2 : 0;
+
+// Boundaries (src/tasks/boundary.djinn): reading a resource below one makes the boundary follow it. The effects that
+// follow belong to the owner of the resource, so they end with it.
+const $caught = () => !!($owner && $owner.catcher);
+
+const $boundary = (state, catches, content) => {
+  const scope = new $Computation(null, false);
+  scope.state = $CLEAN;
+  const record = { state, seen: new Set() };
+  if (catches) scope.catcher = record;
+  else scope.suspense = record;
+  const savedOwner = $owner, savedObserver = $observer;
+  $owner = scope; $observer = null;
+  try { return content(); } finally { $owner = savedOwner; $observer = savedObserver; }
+};
+
+const $count = (signal) => {
+  $set(signal, $peek(signal) + 1);
+  $onCleanup(() => $set(signal, $peek(signal) - 1));
+};
+
+const $follow = (record, made, watch) => {
+  if (!record || record.seen.has(made)) return;
+  record.seen.add(made);
+  const savedOwner = $owner, savedObserver = $observer;
+  $owner = made.home; $observer = null;
+  try { watch(record.state); } finally { $owner = savedOwner; $observer = savedObserver; }
+};
+
+const $resourceRead = (made) => {
+  if ($owner) {
+    $follow($owner.suspense, made, (state) => $effect(() => {
+      if (!$read(made.arrived) && $read(made.problem) === "") $count(state.count);
+    }));
+    $follow($owner.catcher, made, (state) => {
+      $effect(() => {
+        const problem = $read(made.problem);
+        if (problem === "") return;
+        $set(state.message, problem);
+        $count(state.count);
+      });
+      const before = $peek(state.retry);
+      $effect(() => {
+        if ($read(state.retry) !== before && $peek(made.problem) !== "") $set(made.requests, $peek(made.requests) + 1);
+      });
+    });
+  }
+  return $read(made.value);
 };
 
 // Adoption: a page the server rendered is not built again. While $adopt is set, $el and $txt hand out the nodes

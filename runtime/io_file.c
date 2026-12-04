@@ -61,7 +61,7 @@ DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
 
             if (req->waiting_coro)
             {
-                djinn_enqueue_task(&djinn_rt.ready_queue, req->waiting_coro);
+                djinn_post_ready(req->waiting_coro);
             }
             __djinn_free(req);
         }
