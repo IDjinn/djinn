@@ -7,6 +7,7 @@
 - `tools/build_std.sh` builds the std through `std/djinn.proj` instead of repeating its sources and options, so the two cannot differ. `std.djlib` now gets the project's `reflection-mode: all`, which the script did not pass.
 
 ### Fixed
+- Libraries honor `[ForceInline]` across the boundary: the bitcode section keeps such a function whatever its size, so an optimized consumer inlines it. Building a library warns when the body cannot cross (a coroutine, or a reference to a symbol internal to the library). Libraries must be built again to benefit.
 - On Windows, `--run` printed some floats halfway between two shortest forms differently from the built program (`(f32)1765629.25` as `1765629.3` instead of `1765629.2`).
 - A `--cpu` name the target cannot use (unknown, or without support for the target) is reported as an error instead of stopping djinnc with `LLVM ERROR` (#47).
 - `tools/build_std.sh` no longer fails when the ignored cache directory `std/.djinn/` exists.

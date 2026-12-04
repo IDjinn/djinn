@@ -1,6 +1,6 @@
 # Djinn libraries (`.djlib`)
 
-A `.djlib` is a single file with the compiled object, the Djinn interface of the library (a compact token stream, never source text) and the optimizable bitcode of its small functions, so consumers keep the
+A `.djlib` is a single file with the compiled object, the Djinn interface of the library (a compact token stream, never source text) and the optimizable bitcode of its small and `[ForceInline]` functions, so consumers keep the
 full language semantics (macros, attributes, generics, constexpr, reflection) instead of only seeing symbols.
 
 ## CLI
@@ -99,7 +99,7 @@ Section table: one 32 byte entry per section: `u32 kind, u32 pad, u64 offset, u6
 | 3 | object | native object file |
 | 5 | interface, compressed | `u32 raw size` + an LZ4 block that decodes to the interface section (written instead of kind 2 when smaller) |
 | 6 | bitcode, compressed | same for the bitcode section (instead of kind 4) |
-| 4 | bitcode | LLVM bitcode of the small, self-contained exported functions (see below), always written in library mode. Readers that do not know the kind ignore it |
+| 4 | bitcode | LLVM bitcode of the self-contained exported functions that are small or `[ForceInline]` (see below), always written in library mode. Readers that do not know the kind ignore it |
 | 7 | macro object | native object file the procedural macro JIT loads instead of kind 3; only in native libraries that declare procedural macros |
 
 The format version stays 1. A library whose interface is the older minified text (no `DJI1` magic) is rejected with a message to build it again; a file with a greater version is rejected as unsupported. The interface is the token stream of the declarations, not text. It starts with the magic `DJI1` and holds, as varints:
@@ -147,11 +147,17 @@ A library project lists the system libraries it needs as quoted lines in its `dj
 ## Bitcode and cross-library inlining
 
 Every library stores a bitcode section, whatever its optimization level and with or without `-g`: a copy of the module
-before optimization, with debug info and the `-g` stack-trace instrumentation removed, where only the small exported functions keep their bodies (at most 60 instructions, no
+before optimization, with debug info and the `-g` stack-trace instrumentation removed, where only the small exported functions (at most 60 instructions) and the exported functions marked
+`[ForceInline]` (of any size) keep their bodies (no
 coroutines, no `main` or `__djinn_*`, and nothing that touches non constant library-private data or private functions).
 Everything else is a declaration, and what no kept body uses (string constants, prototypes) is dropped, so the section stays
 small and is the same with or without `-g`. The shared instances those bodies refer to are `weak_odr` in the object, so
 it keeps them even when its own optimizer inlined every use.
+
+A `[ForceInline]` function whose body cannot leave the library (a coroutine, or a reference to a symbol internal to the
+object) is dropped from the section like any other, and building the library warns about it. Only the attribute written in
+the source counts (it is recorded as the function attribute `djinn-force-inline`), not the `alwaysinline` the compiler adds
+on its own. Libraries built before this keep large functions out of the section until they are built again.
 
 When a consumer compiles with `-O1` or higher (not `--tiered`; `-g` is fine), it parses each bitcode section into its own
 LLVM context, marks the function bodies `available_externally` and links them into the program module. The
