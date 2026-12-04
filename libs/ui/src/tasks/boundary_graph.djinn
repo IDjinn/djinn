@@ -1,0 +1,109 @@
+import std::types;
+import std::libc;
+
+namespace ui;
+
+// A boundary in the reactive graph: every node created below its scope finds it (ReactiveGraph.suspends, catches).
+struct mut Boundary {
+    BoundaryState state;
+    IdList seen;
+}
+
+struct Boundaries {
+    // True when an ErrorBoundary is above what is being built.
+    public static unsafe bool caught() {
+        ReactiveGraph* g = Reactive.graph();
+        return g.owner != 0 && g.catches[g.owner] != (void*)0;
+    }
+
+    // Builds 'content' below a new boundary, an ErrorBoundary when 'catches' and a Suspense otherwise.
+    public static unsafe Node within(BoundaryState state, bool catches, fn() -> Node content) {
+        ReactiveGraph* g = Reactive.graph();
+        u32 scope = Reactive.create_root(g.owner);
+        Boundary* boundary = (Boundary*)__djinn_alloc_zeroed((size_long)sizeof(Boundary));
+        boundary.state = state;
+        void* home = (void*)boundary;
+        if (catches) {
+            g.catches[scope] = home;
+        } else {
+            g.suspends[scope] = home;
+        }
+        Scope saved = Reactive.enter(scope);
+        Reactive.on_cleanup(() => Boundaries.release(home));
+        Node made = content();
+        Reactive.leave(saved);
+        return made;
+    }
+
+    static unsafe void release(void* home) {
+        Boundary* boundary = (Boundary*)home;
+        IdList* seen = &boundary.seen;
+        seen.release();
+        __djinn_free(home);
+    }
+
+    // Called when a resource is read: the boundaries above the reader start to follow it. The effects that follow
+    // belong to 'home', the owner of the resource, so they end with it.
+    public static unsafe void follow(signal<bool> arrived, signal<str> problem, signal<u32> requests, u32 home) {
+        ReactiveGraph* g = Reactive.graph();
+        u32 reader = g.owner;
+        if (reader == 0) {
+            return;
+        }
+        void* suspense = g.suspends[reader];
+        void* catcher = g.catches[reader];
+        if (suspense != (void*)0 && Boundaries.first_read(suspense, requests.id)) {
+            BoundaryState state = ((Boundary*)suspense).state;
+            Scope saved = Reactive.enter(Reactive.slot(home));
+            Boundaries.hold(state.count, arrived, problem);
+            Reactive.leave(saved);
+        }
+        if (catcher != (void*)0 && Boundaries.first_read(catcher, requests.id)) {
+            BoundaryState state = ((Boundary*)catcher).state;
+            Scope saved = Reactive.enter(Reactive.slot(home));
+            Boundaries.report(state, problem, requests);
+            Reactive.leave(saved);
+        }
+    }
+
+    static unsafe bool first_read(void* home, u32 resource_id) {
+        Boundary* boundary = (Boundary*)home;
+        IdList* seen = &boundary.seen;
+        if (seen.contains(resource_id)) {
+            return false;
+        }
+        seen.push(resource_id);
+        return true;
+    }
+
+    static unsafe void hold(signal<i32> count, signal<bool> arrived, signal<str> problem) {
+        effect(() => {
+            bool ready = arrived.get();
+            str failure = problem.get();
+            if (!ready && failure.length == 0) {
+                count.set(count.peek() + 1);
+                Reactive.on_cleanup(() => count.set(count.peek() - 1));
+            }
+        });
+    }
+
+    static unsafe void report(BoundaryState state, signal<str> problem, signal<u32> requests) {
+        signal<i32> count = state.count;
+        signal<str> message = state.message;
+        signal<u32> retry = state.retry;
+        effect(() => {
+            str failure = problem.get();
+            if (failure.length > 0) {
+                message.set(failure);
+                count.set(count.peek() + 1);
+                Reactive.on_cleanup(() => count.set(count.peek() - 1));
+            }
+        });
+        u32 before = retry.peek();
+        effect(() => {
+            if (retry.get() != before && problem.peek().length > 0) {
+                requests.set(requests.peek() + 1);
+            }
+        });
+    }
+}

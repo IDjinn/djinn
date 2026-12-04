@@ -24,6 +24,9 @@ DJINN_IMPORT(format_f64) int32_t web_format_f64(double value, int32_t precision,
 DJINN_IMPORT(parse_f64) double web_parse_f64(const char* text, int32_t length);
 DJINN_IMPORT(math1) double web_math1(int32_t op, double x);
 DJINN_IMPORT(math2) double web_math2(int32_t op, double a, double b);
+DJINN_IMPORT(http_start) void web_http_start(void* request, const char* method, int32_t method_length, const char* url,
+    int32_t url_length, const char* headers, int32_t headers_length, const char* body, int32_t body_length, double timeout,
+    double limit);
 
 // ── Memory ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 //
@@ -1487,6 +1490,34 @@ int __djinn_web_start(void* handle, int has_result)
 DJINN_EXPORT(djinn_main_pending) int32_t djinn_main_pending(void) { return main_handle != 0; }
 
 void __djinn_runtime_init(int threads) { (void)threads; }
+void __djinn_runtime_ensure(void) {}
+
+// A page has no host loop to poll from: after a handler it runs what became ready and asks for the next timer.
+int64_t __djinn_loop_poll(int64_t budget_ms)
+{
+    (void)budget_ms;
+    djinn_tick();
+    return -1;
+}
+
+int32_t __djinn_loop_pending(void) { return ready.count > 0 || coro_count > 0 || timers != 0; }
+void __djinn_loop_wait(int64_t milliseconds) { (void)milliseconds; }
+void __djinn_loop_set_waker(void (*waker)(void)) { (void)waker; }
+
+// No threads: background work runs at once, and the coroutine resumes on the next turn of the loop.
+void __djinn_background_run(void (*run)(void*), void* argument, void* coro)
+{
+    __djinn_mark_waiting(coro);
+    run(argument);
+    enqueue(coro);
+}
+
+int32_t __djinn_parallel_workers(void) { return 1; }
+
+void __djinn_parallel_for(void (*body)(void*, int32_t), void* context, int32_t count)
+{
+    for (int32_t i = 0; i < count; i++) body(context, i);
+}
 void __djinn_runtime_shutdown(void) {}
 
 int __djinn_argc(void) { return 0; }
@@ -1496,6 +1527,105 @@ int __djinn_path_exists(const char* path) { (void)path; return 0; }
 void __djinn_make_parent_directories(const char* path) { (void)path; }
 int __djinn_stdin_is_tty(void) { return 0; }
 char* __djinn_list_files(const char* directory, const char* extension) { (void)directory; (void)extension; return 0; }
+
+// ── HTTP ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+//
+// std::net::HttpClient over the page's fetch (djinn.js): the request is read by the host when it starts, and the answer
+// comes back through djinn_http_done. The functions are those of runtime/io_http.c.
+
+typedef struct
+{
+    const char* part[4];
+    int32_t length[4];
+    int64_t timeout_ms;
+    int64_t max_bytes;
+    int32_t status;
+    int32_t failure;
+    char* body;
+    int64_t body_length;
+    char* headers;
+    int64_t headers_length;
+    void* coro;
+} web_http_t;
+
+void* __djinn_http_new(void)
+{
+    web_http_t* request = (web_http_t*)__djinn_alloc_zeroed(sizeof(web_http_t));
+    request->timeout_ms = 30000;
+    request->max_bytes = 16 * 1024 * 1024;
+    return request;
+}
+
+/* The text is read by the host in __djinn_http_start, which the caller runs before the views can go away. */
+void __djinn_http_set(void* handle, int32_t field, const void* data, int64_t length)
+{
+    web_http_t* request = (web_http_t*)handle;
+    if (field < 0 || field > 3) return;
+    request->part[field] = (const char*)data;
+    request->length[field] = (int32_t)length;
+}
+
+void __djinn_http_limits(void* handle, int64_t timeout_ms, int64_t max_bytes)
+{
+    web_http_t* request = (web_http_t*)handle;
+    if (timeout_ms > 0) request->timeout_ms = timeout_ms;
+    if (max_bytes > 0) request->max_bytes = max_bytes;
+}
+
+void __djinn_http_start(void* handle, void* coro)
+{
+    web_http_t* request = (web_http_t*)handle;
+    request->coro = coro;
+    __djinn_mark_waiting(coro);
+    web_http_start(request, request->part[0], request->length[0], request->part[1], request->length[1], request->part[2],
+        request->length[2], request->part[3], request->length[3], (double)request->timeout_ms, (double)request->max_bytes);
+}
+
+/* The answer: body and headers are NUL terminated blocks of djinn_alloc, which the request now owns. */
+DJINN_EXPORT(djinn_http_done)
+void djinn_http_done(void* handle, int32_t status, int32_t failure, char* body, int32_t body_length, char* headers, int32_t headers_length)
+{
+    web_http_t* request = (web_http_t*)handle;
+    request->status = status;
+    request->failure = failure;
+    request->body = body;
+    request->body_length = body_length;
+    request->headers = headers;
+    request->headers_length = headers_length;
+    take_waiting(request->coro);
+    enqueue(request->coro);
+}
+
+int32_t __djinn_http_failure(void* handle) { return ((web_http_t*)handle)->failure; }
+int32_t __djinn_http_status(void* handle) { return ((web_http_t*)handle)->status; }
+
+static char* web_http_take(char** text, int64_t stored, int64_t* length)
+{
+    char* data = *text ? *text : (char*)__djinn_alloc_zeroed(1);
+    *length = *text ? stored : 0;
+    *text = 0;
+    return data;
+}
+
+char* __djinn_http_take_body(void* handle, int64_t* length)
+{
+    web_http_t* request = (web_http_t*)handle;
+    return web_http_take(&request->body, request->body_length, length);
+}
+
+char* __djinn_http_take_headers(void* handle, int64_t* length)
+{
+    web_http_t* request = (web_http_t*)handle;
+    return web_http_take(&request->headers, request->headers_length, length);
+}
+
+void __djinn_http_free(void* handle)
+{
+    web_http_t* request = (web_http_t*)handle;
+    if (request->body) block_free(request->body);
+    if (request->headers) block_free(request->headers);
+    block_free(request);
+}
 
 // ── Services the web does not have: they fail as error values ───────────────────────────────────────────────────────
 

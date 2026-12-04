@@ -22,14 +22,19 @@ struct Canvas {
 
     // Fills every pixel with 0xRRGGBBAA.
     public unsafe void clear(u32 rgba) {
+        this.clear_rows(rgba, 0, this.height);
+    }
+
+    // The same for the rows [top, bottom).
+    public unsafe void clear_rows(u32 rgba, u32 top, u32 bottom) {
         u8 r = (u8)((rgba >> 24) & 255);
         u8 g = (u8)((rgba >> 16) & 255);
         u8 b = (u8)((rgba >> 8) & 255);
         u8 a = (u8)(rgba & 255);
         u32 packed = (u32)r | ((u32)g << 8) | ((u32)b << 16) | ((u32)a << 24);
         u32* words = (u32*)this.pixels;
-        u32 total = this.width * this.height;
-        for (mut u32 i = 0; i < total; i = i + 1) {
+        u32 total = this.width * bottom;
+        for (mut u32 i = this.width * top; i < total; i = i + 1) {
             words[i] = packed;
         }
     }
@@ -66,6 +71,27 @@ struct Canvas {
     }
 }
 
+// One frame being drawn by several threads, a band of rows each.
+struct RasterFrame {
+    Canvas* canvas;
+    DisplayList* list;
+    Atlas* atlas;
+    u32 background;
+    u32 rows;
+}
+
+[Abi(C)]
+unsafe void djinn_ui_raster_band(void* context, i32 index) {
+    RasterFrame* frame = (RasterFrame*)context;
+    u32 top = (u32)index * frame.rows;
+    mut u32 bottom = top + frame.rows;
+    if (bottom > frame.canvas.height) {
+        bottom = frame.canvas.height;
+    }
+    frame.canvas.clear_rows(frame.background, top, bottom);
+    SoftRaster.draw_rows(frame.canvas, frame.atlas, frame.list, (i32)top, (i32)bottom);
+}
+
 // Draws a display list on the CPU with the same rules the GPU pipeline follows (triangles, the color times the atlas
 // coverage, source-over blending, pixel centers, top-left fill rule). Tests compare frames with it, and a machine
 // without a Vulkan device falls back to it.
@@ -86,15 +112,34 @@ struct SoftRaster {
         return (dy == (f32)0.0 && dx > (f32)0.0) || dy < (f32)0.0;
     }
 
+    // Rows a thread takes at a time, and the smallest canvas worth sharing between threads.
+    const u32 BAND = 48;
+    const u32 SHARED_FROM = 65536;
+
     public static unsafe void draw(Canvas* canvas, DisplayList* list) {
-        Atlas* atlas = Fonts.atlas();
+        SoftRaster.draw_rows(canvas, Fonts.atlas(), list, 0, (i32)canvas.height);
+    }
+
+    // clear(background) and draw, the rows shared with the worker threads. The pixels are the same.
+    public static unsafe void frame(Canvas* canvas, DisplayList* list, u32 background) {
+        if (canvas.width * canvas.height < SoftRaster.SHARED_FROM || __djinn_parallel_workers() < 2) {
+            canvas.clear(background);
+            SoftRaster.draw(canvas, list);
+            return;
+        }
+        RasterFrame shared = { .canvas = canvas, .list = list, .atlas = Fonts.atlas(), .background = background, .rows = SoftRaster.BAND };
+        u32 bands = (canvas.height + SoftRaster.BAND - 1) / SoftRaster.BAND;
+        __djinn_parallel_for((void*)&djinn_ui_raster_band, (void*)&shared, (i32)bands);
+    }
+
+    static unsafe void draw_rows(Canvas* canvas, Atlas* atlas, DisplayList* list, i32 top, i32 bottom) {
         mut u32 i = 0;
         while (i + 2 < list.count) {
-            if (i + 5 < list.count && SoftRaster.quad(canvas, atlas, &list.vertices[i])) {
+            if (i + 5 < list.count && SoftRaster.quad(canvas, atlas, &list.vertices[i], top, bottom)) {
                 i = i + 6;
                 continue;
             }
-            SoftRaster.triangle(canvas, atlas, &list.vertices[i], &list.vertices[i + 1], &list.vertices[i + 2]);
+            SoftRaster.triangle(canvas, atlas, &list.vertices[i], &list.vertices[i + 1], &list.vertices[i + 2], top, bottom);
             i = i + 3;
         }
     }
@@ -135,7 +180,7 @@ struct SoftRaster {
     // The common case, two triangles that make an axis-aligned rectangle of one color (fills, borders, glyphs): the
     // pixels are visited row by row with the texture coordinates stepped linearly, which gives the same result as the
     // triangle path without the per-pixel edge tests. Returns false when the six vertices are not such a rectangle.
-    static unsafe bool quad(Canvas* canvas, Atlas* atlas, Vertex* v) {
+    static unsafe bool quad(Canvas* canvas, Atlas* atlas, Vertex* v, i32 top, i32 bottom) {
         mut f32 min_x = v[0].x;
         mut f32 max_x = v[0].x;
         mut f32 min_y = v[0].y;
@@ -148,6 +193,10 @@ struct SoftRaster {
         }
         if (!(max_x > min_x) || !(max_y > min_y)) {
             return false;
+        }
+        // nothing of these two triangles reaches the rows being drawn
+        if (max_y < (f32)top || min_y > (f32)bottom) {
+            return true;
         }
         mut Vertex* tl = (Vertex*)0;
         mut Vertex* tr = (Vertex*)0;
@@ -193,14 +242,14 @@ struct SoftRaster {
         if (x0 < 0) {
             x0 = 0;
         }
-        if (y0 < 0) {
-            y0 = 0;
+        if (y0 < top) {
+            y0 = top;
         }
         if (x1 > (i32)canvas.width) {
             x1 = (i32)canvas.width;
         }
-        if (y1 > (i32)canvas.height) {
-            y1 = (i32)canvas.height;
+        if (y1 > bottom) {
+            y1 = bottom;
         }
         u32 color = v[0].color;
         f32 red = SoftRaster.channel(color, 0);
@@ -269,7 +318,7 @@ struct SoftRaster {
         return true;
     }
 
-    static unsafe void triangle(Canvas* canvas, Atlas* atlas, Vertex* a, Vertex* b, Vertex* c) {
+    static unsafe void triangle(Canvas* canvas, Atlas* atlas, Vertex* a, Vertex* b, Vertex* c, i32 top, i32 bottom) {
         mut Vertex* v1 = b;
         mut Vertex* v2 = c;
         mut f32 area = SoftRaster.edge(a.x, a.y, v1.x, v1.y, v2.x, v2.y);
@@ -292,14 +341,14 @@ struct SoftRaster {
         if (x0 < 0) {
             x0 = 0;
         }
-        if (y0 < 0) {
-            y0 = 0;
+        if (y0 < top) {
+            y0 = top;
         }
         if (x1 > (i32)canvas.width) {
             x1 = (i32)canvas.width;
         }
-        if (y1 > (i32)canvas.height) {
-            y1 = (i32)canvas.height;
+        if (y1 > bottom) {
+            y1 = bottom;
         }
         for (mut i32 y = y0; y < y1; y = y + 1) {
             for (mut i32 x = x0; x < x1; x = x + 1) {

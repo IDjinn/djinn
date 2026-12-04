@@ -52,6 +52,78 @@ struct App {
 `examples/ui-showcase` uses every feature; `tests/djinnc/ui.sh` builds it against the `.djlib` files and checks its
 output and its interaction tests.
 
+## Async (`src/tasks`)
+
+Async is the default: nothing has to be turned on. A callback of the UI (an event handler, a timer, a hotkey, a
+component's callback) may call an async function; the task is spawned, the handler returns at once and the page keeps
+handling input and drawing while the task waits.
+
+```djinn
+static task<void> save(signal<bool> saved) {
+    await Task.delay(200);
+    saved.set(true);
+}
+
+<button on_click={() => save(saved)}>save</button>
+```
+
+- `resource<T> total = resource<T>(initial, () => load(year.get()));` is a value an async function fetches. It starts
+  as `initial`, `total.loading()` is true until the result arrives, the signals read when the function is called start
+  it again, `total.reload()` asks again, and a result that is no longer wanted is dropped. `T` is a trivial type.
+- `Background.compute<T>(() => ...)` and `Background.run` do CPU work on a worker thread; the awaiting task resumes on
+  the UI thread. The work must not touch signals or the tree. On the web (JavaScript and WebAssembly) there are no
+  workers for it, and it runs on the page's thread.
+- `Async.run(() => task)` starts a task; `Async.settle(milliseconds)` runs them to the end in a test or a screenshot.
+- Tasks run on the UI thread: between two frames on Windows and Android (4 ms a turn, also while the window is being
+  resized), in the browser's event loop on the web. `.sync` inside a handler still blocks the window: `await` instead.
+- A page rendered on the server shows the initial value of a resource; the client fetches it.
+- A task may outlive its component: a disposed signal ignores writes and reads as zero bytes, also after another
+  signal took its place.
+- The software rasterizer shares each frame between worker threads.
+
+### Loading and errors
+
+A component that fetches needs no code for the wait: put a boundary above it, as in SolidJS.
+
+```djinn
+struct Profile {
+    public Node render() {
+        resource<str> name = resource<str>.checked("", () => Fetch.text("https://example.com/name"));
+        return html!{ <h2>{name.get()}</h2> };
+    }
+}
+
+<ErrorBoundary><Suspense><Profile/></Suspense></ErrorBoundary>
+```
+
+- `<Suspense>` shows a pulsing skeleton, or `fallback={...}`, while a resource read below it with `get()` waits for its
+  first value. The content is built at once and kept hidden, so all its requests start together. A later reload keeps
+  the old value on screen; `loading()` says one is running.
+- `<ErrorBoundary>` replaces its content when a resource read below it failed. `fallback={(str message, fn() -> void
+  retry) => ...}` draws the error; without it, an alert with "Try again". `retry` asks the failed resources again. A
+  `<Suspense>` with no `<ErrorBoundary>` above shows that default alert itself.
+- `Pending.show<T>(resource, (T value) => ...)` gives one resource its own skeleton, error and retry, with no boundary.
+- Only `get()` reports to the boundaries; `current()` and `peek()` do not. `ready()`, `failed()`, `error()` and
+  `reload()` are there for a component that draws the states itself.
+- `resource<T>(initial, fetch)` is for work that cannot fail. `resource<T>.checked(initial, fetch)` takes a
+  `task<Fetched<T>>`: return `Fetched<T>.ok(value)` or `Fetched<T>.fail("why")`. The message is shown to a person.
+- These boundaries cover failures a resource reports. A panic is not caught: it still ends the program.
+- A server render writes the fallback; the client fetches and replaces it.
+
+### HTTP
+
+`std::net` has `HttpClient`, on every target (see the std documentation):
+
+```djinn
+HttpResponse response = await HttpClient.get("https://example.com/items");
+HttpResponse created = await HttpClient.send(HttpRequest("https://example.com/items").method("POST").body("{}"));
+```
+
+`Fetch.text(url)` is the request as the fetch of a resource, and the resource owns the text. `Fetch.body(response)` does
+the same for a response you asked for yourself, with headers or another method. A `T` of a resource owns no memory, so
+parse a response into plain values, or keep its text. An Android app declares `android.permission.INTERNET`; Linux and
+macOS need libcurl installed at run time.
+
 ## Reactivity (`src/reactive`)
 
 - `signal<T>` is a `u32` handle (copied and captured for free); `get()` tracks, `peek()` does not, `set()` compares the
@@ -713,6 +785,8 @@ The HTML writer (`view/html.djinn`, `view/html_safety.djinn`) treats every value
 libs/ui_macros/src   html.djinn (macro entry points), html_macro.djinn (markup parser), attributes.djinn, markup.djinn
 libs/ui/src
   reactive/          id_list, reactive (graph), signal (signal, memo, state, derived, effect)
+  tasks/             tasks (Async, Background), resource (resource<T>, Fetched, Fetch), boundary (Suspense,
+                     ErrorBoundary, Pending), boundary_graph
   style/             css_lexer, css_values (units, calc, colors), grid_values (track lists, placements), selectors,
                      stylesheet (parser), style (computed style, properties), styles (cascade, cache, environment),
                      theme, growable

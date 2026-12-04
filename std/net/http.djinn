@@ -1,0 +1,260 @@
+import std::types;
+import std::libc;
+
+namespace std::net;
+
+public extern "C" {
+    void* __djinn_http_new();
+    void __djinn_http_set(void* request, i32 field, i8* data, i64 length);
+    void __djinn_http_limits(void* request, i64 timeout_ms, i64 max_bytes);
+    void __djinn_http_start(void* request, void* coro_handle);
+    i32 __djinn_http_failure(void* request);
+    i32 __djinn_http_status(void* request);
+    i8* __djinn_http_take_body(void* request, i64* length);
+    i8* __djinn_http_take_headers(void* request, i64* length);
+    void __djinn_http_free(void* request);
+}
+
+// Why a request got no answer. An answer with an error status (404, 500) is not one of these: see HttpResponse.ok.
+enum HttpFailure {
+    None = 0,
+    BadRequest = 1,
+    Network = 2,
+    Timeout = 3,
+    Tls = 4,
+    TooLarge = 5,
+    Unsupported = 6
+}
+
+// What to ask for. The texts are views that only need to live until 'send' is called, which copies them.
+//
+//   HttpRequest request = HttpRequest("https://example.com/items").method("POST").body("{}");
+struct HttpRequest {
+    str verb;
+    str url;
+    str header_lines;
+    str content;
+    i64 timeout_ms;
+    i64 max_bytes;
+
+    HttpRequest(str url) {
+        this.verb = "GET";
+        this.url = url;
+        this.header_lines = "";
+        this.content = "";
+        this.timeout_ms = 30000;
+        this.max_bytes = 16777216;
+    }
+
+    public HttpRequest method(str verb) {
+        mut HttpRequest next = *this;
+        next.verb = verb;
+        return next;
+    }
+
+    // "Name: value" lines separated by "\n".
+    public HttpRequest headers(str lines) {
+        mut HttpRequest next = *this;
+        next.header_lines = lines;
+        return next;
+    }
+
+    public HttpRequest body(str content) {
+        mut HttpRequest next = *this;
+        next.content = content;
+        return next;
+    }
+
+    public HttpRequest timeout(i64 milliseconds) {
+        mut HttpRequest next = *this;
+        next.timeout_ms = milliseconds;
+        return next;
+    }
+
+    // The longest answer accepted, in bytes (16 MB when not set).
+    public HttpRequest limit(i64 bytes) {
+        mut HttpRequest next = *this;
+        next.max_bytes = bytes;
+        return next;
+    }
+}
+
+// The answer to a request, or why there is none. It owns the body and the headers.
+struct HttpResponse {
+    i32 status;
+    i32 code;
+    string content;
+    string header_text;
+
+    public HttpFailure failure() {
+        if (this.code == 0) {
+            return HttpFailure::None;
+        }
+        if (this.code == 1) {
+            return HttpFailure::BadRequest;
+        }
+        if (this.code == 3) {
+            return HttpFailure::Timeout;
+        }
+        if (this.code == 4) {
+            return HttpFailure::Tls;
+        }
+        if (this.code == 5) {
+            return HttpFailure::TooLarge;
+        }
+        if (this.code == 6) {
+            return HttpFailure::Unsupported;
+        }
+        return HttpFailure::Network;
+    }
+
+    // No answer arrived.
+    public bool failed() {
+        return this.code != 0;
+    }
+
+    // An answer arrived and its status is a success (200-299).
+    public bool ok() {
+        return this.code == 0 && this.status >= 200 && this.status < 300;
+    }
+
+    // What went wrong, as a sentence for a person; "" when ok().
+    public str error() {
+        if (this.ok()) {
+            return "";
+        }
+        if (this.code == 0) {
+            return "the server answered with an error";
+        }
+        if (this.code == 1) {
+            return "the request is not valid";
+        }
+        if (this.code == 3) {
+            return "the request timed out";
+        }
+        if (this.code == 4) {
+            return "the secure connection failed";
+        }
+        if (this.code == 5) {
+            return "the answer is too large";
+        }
+        if (this.code == 6) {
+            return "HTTP is not available here (on Linux and macOS it needs libcurl)";
+        }
+        return "could not reach the server";
+    }
+
+    // The body, valid while the response is.
+    public str text() {
+        str view = { .data = this.content.data, .length = this.content.length };
+        return view;
+    }
+
+    // The header lines as received.
+    public str headers() {
+        str view = { .data = this.header_text.data, .length = this.header_text.length };
+        return view;
+    }
+
+    // The value of the first header with this name (letter case does not matter), "" when there is none.
+    public str header(str name) {
+        unsafe {
+            i8* data = this.header_text.data;
+            i64 end = (i64)this.header_text.length;
+            i64 wanted = (i64)name.length;
+            mut i64 start = 0;
+            while (start < end) {
+                mut i64 stop = start;
+                while (stop < end && data[stop] != 10) {
+                    stop = stop + 1;
+                }
+                if (stop - start > wanted && data[start + wanted] == 58 && Headers.same(data + start, name)) {
+                    mut i64 from = start + wanted + 1;
+                    while (from < stop && data[from] == 32) {
+                        from = from + 1;
+                    }
+                    mut i64 to = stop;
+                    while (to > from && (data[to - 1] == 13 || data[to - 1] == 32)) {
+                        to = to - 1;
+                    }
+                    str value = { .data = data + from, .length = (size)(to - from) };
+                    return value;
+                }
+                start = stop + 1;
+            }
+        }
+        str missing = "";
+        return missing;
+    }
+}
+
+struct Headers {
+    static i8 lower(i8 c) {
+        if (c >= 65 && c <= 90) {
+            return (i8)(c + 32);
+        }
+        return c;
+    }
+
+    public static unsafe bool same(i8* at, str name) {
+        for (mut i64 i = 0; i < (i64)name.length; i = i + 1) {
+            if (Headers.lower(at[i]) != Headers.lower(name.data[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+// HTTP and HTTPS with the system's TLS and proxy: WinHTTP on Windows, HttpURLConnection on Android (the app needs the
+// android.permission.INTERNET permission), libcurl on Linux and macOS, fetch on the web. A request never blocks the
+// calling thread and redirects are followed.
+//
+//   HttpResponse response = await HttpClient.get("https://example.com/");
+//   if (!response.ok()) { Console.writeSync("{0}\n", response.error()); }
+struct HttpClient {
+    public static async task<HttpResponse> get(str url) {
+        void* request = HttpClient.prepare(HttpRequest(url));
+        void* handle = std::builtin::coro.handle();
+        __djinn_http_start(request, handle);
+        std::builtin::coro.suspend();
+        return HttpClient.collect(request);
+    }
+
+    public static async task<HttpResponse> send(HttpRequest wanted) {
+        void* request = HttpClient.prepare(wanted);
+        void* handle = std::builtin::coro.handle();
+        __djinn_http_start(request, handle);
+        std::builtin::coro.suspend();
+        return HttpClient.collect(request);
+    }
+
+    static void* prepare(HttpRequest wanted) {
+        unsafe {
+            void* request = __djinn_http_new();
+            __djinn_http_set(request, 0, wanted.verb.data, (i64)wanted.verb.length);
+            __djinn_http_set(request, 1, wanted.url.data, (i64)wanted.url.length);
+            __djinn_http_set(request, 2, wanted.header_lines.data, (i64)wanted.header_lines.length);
+            __djinn_http_set(request, 3, wanted.content.data, (i64)wanted.content.length);
+            __djinn_http_limits(request, wanted.timeout_ms, wanted.max_bytes);
+            return request;
+        }
+    }
+
+    static HttpResponse collect(void* request) {
+        unsafe {
+            mut i64 body_length = 0;
+            mut i64 header_length = 0;
+            i8* body = __djinn_http_take_body(request, &body_length);
+            i8* headers = __djinn_http_take_headers(request, &header_length);
+            HttpResponse response = {
+                .status = __djinn_http_status(request),
+                .code = __djinn_http_failure(request),
+                .content = { .data = body, .length = (size)body_length, .meta = StringMeta.heap() },
+                .header_text = { .data = headers, .length = (size)header_length, .meta = StringMeta.heap() }
+            };
+            __djinn_http_free(request);
+            return response;
+        }
+    }
+}

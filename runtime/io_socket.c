@@ -106,7 +106,7 @@ DWORD WINAPI djinn_socket_poller_thread_func(LPVOID arg)
         if (req->waiting_coro)
         {
             DJINN_TRACE("resuming coro %p after IO type=%d", req->waiting_coro, req->type);
-            djinn_enqueue_task(&djinn_rt.ready_queue, req->waiting_coro);
+            djinn_post_ready(req->waiting_coro);
         }
         else
         {
@@ -213,7 +213,7 @@ void* djinn_socket_poller_thread_func(void* arg)
                     *req->out_result = req->result;
 
                 if (req->waiting_coro)
-                    djinn_enqueue_task(&djinn_rt.ready_queue, req->waiting_coro);
+                    djinn_post_ready(req->waiting_coro);
 
                 __djinn_free(req);
             }

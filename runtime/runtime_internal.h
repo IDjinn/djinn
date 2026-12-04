@@ -49,6 +49,8 @@ DJINN_THREAD_FN(djinn_worker_thread);
 void djinn_init_queue(djinn_task_queue_t* q);
 void djinn_destroy_queue(djinn_task_queue_t* q);
 void djinn_enqueue_task(djinn_task_queue_t* q, void* handle);
+void djinn_post_ready(void* handle);
+void __djinn_thread_run(void (*run)(void*), void* argument, void* coro);
 void* djinn_dequeue_task(djinn_task_queue_t* q);
 void* djinn_dequeue_task_blocking(djinn_task_queue_t* q, volatile int* shutdown);
 int djinn_is_waiting(void* handle);
