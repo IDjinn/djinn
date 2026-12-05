@@ -1,5 +1,10 @@
 namespace djinnc;
 
+struct CaseLabel {
+    i64 low;
+    i64 high;
+}
+
 impl TypeChecker {
     public unsafe CheckState* enter_nested() {
         CheckState* state = (CheckState*)Memory.zalloc(sizeof(CheckState));
@@ -212,7 +217,7 @@ impl TypeChecker {
         node.set_symbol(SymbolKind.OPERATOR, (ptr)exact);
     }
 
-    void check_switch(Node* node) {
+    unsafe void check_switch(Node* node) {
         u32 value_type = this.check_expression(node.first(), 0);
         SymbolTable* symbols = this.symbols;
         StructInfo* enumeration = symbols.enum_of_type(value_type);
@@ -225,6 +230,7 @@ impl TypeChecker {
             this.resolve_text_switch_operator(node, value_type);
         }
         mut bool has_default = false;
+        PointerList* taken = PointerList.create();
         this.switch_depth = this.switch_depth + 1;
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
             Node* arm = node.child(i);
@@ -235,15 +241,33 @@ impl TypeChecker {
                 has_default = true;
             } else if (over_enum) {
                 this.check_enum_label(arm, enumeration);
+                Node* label = arm.first();
+                if (label.symbol_kind() == SymbolKind.CONSTANT) {
+                    Node* variant = (Node*)label.symbol();
+                    Node* tag = variant.first();
+                    this.take_case_label(taken, label, tag.int_value(), 0);
+                }
             } else if (over_text) {
                 u32 label_type = this.check_expression(arm.first(), value_type);
+                Node* label = arm.first();
                 if (label_type != value_type) {
-                    this.error_code(arm.first(), DiagnosticErrors.INVALID_CASE, "case label must have the same text type as the switched value");
+                    this.error_code(label, DiagnosticErrors.INVALID_CASE, "case label must have the same text type as the switched value");
+                } else if (label.kind() == NodeKind::STRING_LITERAL) {
+                    this.take_case_label(taken, label, (i64)label.text_atom(), (i64)label.text_length());
                 }
             } else {
                 u32 label_type = this.check_expression(arm.first(), value_type);
                 if (!Types.is_integer(label_type)) {
                     this.error_code(arm.first(), DiagnosticErrors.INVALID_CASE, "case label must be an integer constant");
+                } else if (Types.is_integer(value_type)) {
+                    ConstEval* evaluator = this.const_eval;
+                    if (evaluator.evaluate(arm.first(), label_type, value_type)) {
+                        mut i64 high = 0;
+                        if (ConstEval.wide(ConstEval.describe(value_type))) {
+                            high = evaluator.rh;
+                        }
+                        this.take_case_label(taken, arm.first(), evaluator.ri, high);
+                    }
                 }
             }
             LocalScopes* scopes = this.scopes;
@@ -254,6 +278,22 @@ impl TypeChecker {
             scopes.reset_to(mark);
         }
         this.switch_depth = this.switch_depth - 1;
+    }
+
+    // A label seen before is reported: its arm could never run, and a switch over numbers takes each value once. The two
+    // words are a number (the high one only past 64 bits) or the atom and length of a text literal.
+    unsafe void take_case_label(PointerList* taken, Node* label, i64 low, i64 high) {
+        for (mut i32 i = 0; i < taken.length; i = i + 1) {
+            CaseLabel* seen = (CaseLabel*)taken.get(i);
+            if (seen.low == low && seen.high == high) {
+                this.error_code(label, DiagnosticErrors.INVALID_CASE, "this case label repeats an earlier one");
+                return;
+            }
+        }
+        CaseLabel* added = (CaseLabel*)Memory.zalloc(sizeof(CaseLabel));
+        added.low = low;
+        added.high = high;
+        taken.push((ptr)added);
     }
 
     void check_loop_body(Node* body) {
