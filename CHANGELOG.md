@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+- **Breaking:** a field, property or method of a type parameter without a `where` bound is an error (`E3074`) where the generic declares it, instantiated or not; before, it was accepted until an instance was checked. Declare the member in an interface and bound the parameter by it.
+- A type argument that does not satisfy a `where` bound is `E3005` (it was `E3050`), with a message naming the argument, the bound and the generic, and the bodies of that instance are no longer checked, so the failure is not repeated from inside the generic.
+- `libs/ui`: `Components.mount<T>` requires `where T : Renderable` and `StaticPages.html<T>` requires `where T : StaticRenderable`.
+
 ## [0.9.0] - 2026-12-04
 
 ### Added

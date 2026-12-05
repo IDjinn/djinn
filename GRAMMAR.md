@@ -395,8 +395,9 @@ one explicit argument per parameter (`E3004`). `impl Box<T> { ... }` names its o
 The body of a generic is also checked where it is declared, instantiated or not. A member missing from a type that does
 not depend on the parameters is an error there (`E3017`, `E3027`). On a parameter with `where` bounds, a member that
 neither the bounds nor any type implementing all of them has is `E3074`. A type implements a bound when it declares the
-interface or has a member of every name the interface requires. A parameter without bounds accepts any member until the
-instance is checked.
+interface or has a member of every name the interface requires. A parameter without bounds has no members: any field,
+property or method of it is `E3074`. A type argument that does not satisfy a bound is `E3005` where it is chosen (the call
+or the type written), and the bodies of that instance are not checked.
 
 A parameter is a template parameter as in C++: an untyped one (`struct S<T, N>`) takes a type or a constant, a typed one
 (`struct S<T, i32 N>`) only a constant of that type (integer, bool, char or enum; `E3080` for a type, `E3078` when the value

@@ -2,8 +2,8 @@ namespace djinnc;
 
 // Checks the member accesses of generic bodies where they are declared, so a generic nobody instantiates is not
 // accepted with them wrong. It reports only what is wrong before any instantiation: a member missing from a type that
-// does not depend on the parameters, or one that neither the 'where' bounds of a parameter nor a type implementing
-// them has. A parameter without bounds, and every type this pass cannot name, is left to the check of each instance.
+// does not depend on the parameters, any member of a parameter without 'where' bounds, or one that neither the bounds
+// of a parameter nor a type implementing them has. A type this pass cannot name is left to the check of each instance.
 struct GenericDefinitionCheck {
     TypeChecker* checker;
     SymbolTable* symbols;
@@ -349,23 +349,27 @@ struct GenericDefinitionCheck {
     unsafe bool bounds_declare(GenericShape* parameter, Node* member, bool call) {
         SymbolTable* symbols = this.symbols;
         PointerList* bounds = parameter.bounds;
-        u32 getter = GenericDefinitionCheck.accessor_atom("get:", member.text());
-        u32 setter = GenericDefinitionCheck.accessor_atom("set:", member.text());
         for (mut i32 b = 0; b < bounds.length; b = b + 1) {
             TypeRef* bound = (TypeRef*)bounds.get(b);
             InterfaceInfo* contract = symbols.find_interface(bound.full_atom, bound.name_atom, parameter.scope);
-            if (contract == null) {
+            if (contract == null || GenericDefinitionCheck.declares(contract, member, call)) {
                 return true;
             }
-            Node* declaration = contract.node;
-            for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
-                Node* required = declaration.child(i);
-                if (required.name() == member.name() && (call || required.kind() == NodeKind::FIELD_DECL)) {
-                    return true;
-                }
-                if (!call && (required.name() == getter || required.name() == setter)) {
-                    return true;
-                }
+        }
+        return false;
+    }
+
+    static unsafe bool declares(InterfaceInfo* contract, Node* member, bool call) {
+        u32 getter = GenericDefinitionCheck.accessor_atom("get:", member.text());
+        u32 setter = GenericDefinitionCheck.accessor_atom("set:", member.text());
+        Node* declaration = contract.node;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* required = declaration.child(i);
+            if (required.name() == member.name() && (call || required.kind() == NodeKind::FIELD_DECL)) {
+                return true;
+            }
+            if (!call && (required.name() == getter || required.name() == setter)) {
+                return true;
             }
         }
         return false;
@@ -444,15 +448,62 @@ struct GenericDefinitionCheck {
         return info.is_primitive && Types.is_float(info.type_id) && FloatBuiltin.lookup(member.text()) != FloatBuiltin.NONE;
     }
 
+    static ptr<i8> member_noun(bool call) {
+        if (call) {
+            return "method '";
+        }
+        return "field or property '";
+    }
+
+    unsafe void report_unconstrained(GenericShape* parameter, Node* member, bool call) {
+        AtomTable* atoms = Atoms.get();
+        ptr<i8> name = atoms.text(parameter.name_atom);
+        ByteBuffer* message = ByteBuffer.create();
+        message.append(GenericDefinitionCheck.member_noun(call));
+        message.append(member.text());
+        message.append("' is not available on '");
+        message.append(name);
+        message.append("': a type parameter without a 'where' bound has no members; ");
+        InterfaceInfo* contract = this.interface_declaring(member, call);
+        if (contract == null) {
+            message.append("declare it in an interface and bound '");
+            message.append(name);
+            message.append("' by it");
+        } else {
+            message.append("add 'where ");
+            message.append(name);
+            message.append(" : ");
+            message.append(contract.name);
+            message.append("'");
+        }
+        this.report_member(parameter, member, message.cstr());
+    }
+
+    unsafe InterfaceInfo* interface_declaring(Node* member, bool call) {
+        SymbolTable* symbols = this.symbols;
+        PointerList* interfaces = symbols.interfaces;
+        for (mut i32 i = 0; i < interfaces.length; i = i + 1) {
+            InterfaceInfo* contract = (InterfaceInfo*)interfaces.get(i);
+            if (GenericDefinitionCheck.declares(contract, member, call)) {
+                return contract;
+            }
+        }
+        return (InterfaceInfo*)0;
+    }
+
+    unsafe void report_member(GenericShape* parameter, Node* member, ptr<i8> message) {
+        AtomTable* atoms = Atoms.get();
+        Diagnostics.add_argument(member.text());
+        Diagnostics.add_argument(atoms.text(parameter.name_atom));
+        TypeChecker* checker = this.checker;
+        checker.error_code(member, DiagnosticErrors.GENERIC_MEMBER_NOT_BOUND, message);
+    }
+
     unsafe void report_unbound(GenericShape* parameter, Node* member, bool call) {
         AtomTable* atoms = Atoms.get();
         ptr<i8> name = atoms.text(parameter.name_atom);
         ByteBuffer* message = ByteBuffer.create();
-        if (call) {
-            message.append("method '");
-        } else {
-            message.append("field or property '");
-        }
+        message.append(GenericDefinitionCheck.member_noun(call));
         message.append(member.text());
         message.append("' is not declared by the 'where' bounds of '");
         message.append(name);
@@ -466,10 +517,7 @@ struct GenericDefinitionCheck {
             message.append(atoms.text(bound.name_atom));
         }
         message.append("), and no type implementing them has it");
-        Diagnostics.add_argument(member.text());
-        Diagnostics.add_argument(name);
-        TypeChecker* checker = this.checker;
-        checker.error_code(member, DiagnosticErrors.GENERIC_MEMBER_NOT_BOUND, message.cstr());
+        this.report_member(parameter, member, message.cstr());
     }
 
     unsafe GenericShape* access(GenericShape* base, Node* member, bool call, i32 arguments) {
@@ -482,7 +530,9 @@ struct GenericDefinitionCheck {
         }
         if (target.kind == GenericShapeKind::PARAMETER) {
             PointerList* bounds = target.bounds;
-            if (bounds.length > 0 && !this.bounds_declare(target, member, call) && !this.implementor_has(target, member, call, arguments)) {
+            if (bounds.length == 0) {
+                this.report_unconstrained(target, member, call);
+            } else if (!this.bounds_declare(target, member, call) && !this.implementor_has(target, member, call, arguments)) {
                 this.report_unbound(target, member, call);
             }
             return (GenericShape*)0;
