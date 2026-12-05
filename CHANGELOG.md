@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A repeated arm of a `switch` is an error: a variant matched twice no longer counts as covering another one, and
+  a repeated `case` number or enum value no longer ends in an LLVM verification failure. Repeated text labels and
+  repeated `Result`/`_`, `Error` or error type arms, which compiled and never ran, are rejected too.
+- Writing to a constant is `E3042` and says so: `Limits.MAXIMUM = 2` no longer reports that a constant "cannot be
+  used as a variable", `MAXIMUM = 2` inside the struct no longer crashes the compiler, and assigning an element of a
+  constant array, which compiled and changed nothing, is rejected. Taking the address of a constant is `E3015`.
+- Indexing a constant array by its bare name inside the struct no longer crashes the compiler.
+
 ### Changed
 - **Breaking:** a field, property or method of a type parameter without a `where` bound is an error (`E3074`) where the generic declares it, instantiated or not; before, it was accepted until an instance was checked. Declare the member in an interface and bound the parameter by it.
 - A type argument that does not satisfy a `where` bound is `E3005` (it was `E3050`), with a message naming the argument, the bound and the generic, and the bodies of that instance are no longer checked, so the failure is not repeated from inside the generic.
