@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
 ### Added
 
 - Opaque types: `struct Handle : opaque void*;` is a type of its own with the representation of its base. It converts
