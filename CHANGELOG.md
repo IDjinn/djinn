@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opaque types: `struct Handle : opaque void*;` is a type of its own with the representation of its base. It converts
+  to and from the base only with a cast (`E3095`), has only `==` and `!=` (`E3096`), and its base is an integer, float,
+  `bool` or non-nullable pointer (`E3097`). `transparent` says explicitly that an alias is its base (the default).
+  Both words are contextual and also go before the base of a refinement (`struct P : opaque u32 where value > 0;`
+  converts to `u32` only with a cast). On a struct with interfaces or type parameters they are `E3098`.
+- A type alias written with `opaque` or `transparent` can have a body of methods and constants (`struct Duration : transparent i64 { ... }`), and `impl`
+  accepts an alias: an opaque type owns its members, a transparent alias adds them to its base.
+- Type traits: `is_opaque`, `is_refined`, `is_void`, `is_void_pointer`, `is_raw_pointer`, `is_nullable`, `is_scalar`,
+  `is_union`, `is_function` and `is_disposable` in `std::types`, over the new `type_trait` names.
+
 ### Fixed
 
 - A repeated arm of a `switch` is an error: a variant matched twice no longer counts as covering another one, and

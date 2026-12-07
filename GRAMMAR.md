@@ -12,7 +12,7 @@ keyword              = "void" | "return" | "auto" | "extern" | "struct" | "names
                      | "public" | "private" | "static" | "this" | "enum" | "new" | "impl" | "where" | "async"
                      | "await" | "yield" | "spawn" | "in" | "true" | "false" | "operator" | "const" | "constexpr"
                      | "consteval" | "macro" | "is" | "null" | "throw" | "throws" | "try" | "require" | "ensure" | "unsafe" ;
-(* contextual, not reserved: "var" (same as "auto"), "union", "attribute", "get", "set", "typeof", "sizeof", ... *)
+(* contextual, not reserved: "var" (same as "auto"), "union", "attribute", "opaque", "transparent", "get", "set", "typeof", "sizeof", ... *)
 
 punctuation          = "(" ")" "{" "}" "[" "]" ";" "," ":" "::" "." ".." "..=" "..." "#" "$" "@" "?" "?." "??" "??=" "!." "=>" "->" ;
 operators            = "+" "-" "*" "/" "%" "++" "--" "==" "!=" "<" "<=" ">" ">=" "!" "&&" "||" "&" "|" "^" "~" "<<" ">>"
@@ -44,8 +44,15 @@ top_level            = import | extern_block | namespace | type_alias | enum | u
 import               = "import" qualified_name ";" ;
 qualified_name       = IDENTIFIER { "::" IDENTIFIER } ;
 namespace            = "namespace" qualified_name ( ";" | "{" { top_level } "}" ) ;
-type_alias           = "struct" IDENTIFIER ":" type ";" ;               (* struct size : u32; *)
+type_alias           = "struct" IDENTIFIER ":" [ alias_kind ] type ( ";" | struct_body ) ;   (* struct size : u32; *)
+alias_kind           = "opaque" | "transparent" ;   (* contextual: only between ':' and a type *)
 ```
+
+`struct Name : base;` (or `: transparent base`) is another name for `base`. `struct Name : opaque base;` is a type of its
+own with the representation of `base` (an integer, float, `bool` or non-nullable pointer, `E3097`): it converts to and
+from the base only with a cast (`E3095`) and has only `==` and `!=` (`E3096`). With either word written, a body holds methods
+and constants and is the same as `impl Name { ... }`: an opaque type owns them, a transparent alias adds them to its base. `opaque` or
+`transparent` on a struct with interfaces or type parameters is `E3098`.
 
 `import` makes a namespace visible inside the namespace declared in the same file (namespaces are flat: `std::types`
 is one namespace). In a library, `import` goes after `namespace`.
@@ -122,7 +129,7 @@ operator_signature   = type "operator" operator_symbol "(" [ param_list ] ")" ";
 
 ```ebnf
 struct               = [ attributes ] [ "constexpr" | "abstract" ] "struct" [ "mut" ] IDENTIFIER [ generic_params ] [ primary_ctor ] [ where_clause ] [ struct_base ] ( ";" | struct_body ) ;
-refinement           = [ attributes ] "struct" IDENTIFIER ":" type "where" expression ";" ;   (* see Refinement types *)
+refinement           = [ attributes ] "struct" IDENTIFIER ":" [ alias_kind ] type "where" expression ";" ;   (* see Refinement types *)
 primary_ctor         = "(" [ param_list ] ")" ;   (* record form: each parameter becomes a field plus a constructor that assigns it *)
 struct_base          = ":" [ "interface" ] type { "," type } ;
 struct_body          = "{" { member } "}" ;
@@ -230,7 +237,9 @@ i32 main() {
 of type `base`; it is compiled as a function of that file. The declaration has no body and no type parameters: a struct
 with members states its conditions with `invariant`.
 
-A refinement converts to its base (and to what the base widens to) implicitly, and its operators yield the base:
+With `opaque` before the base (`struct Positive : opaque u32 where value > 0;`) it does not: it is read back with
+`(u32)p` and has only `==` and `!=`. Otherwise a refinement converts to its base (and to what the base widens to)
+implicitly, and its operators yield the base:
 `Positive + Positive` is a `u32`. Methods of the base are available on it. The other direction needs a construction:
 
 | Form | `check` (default) | `observe` | `ignore` |
@@ -410,8 +419,9 @@ constant: it folds like a literal, sizes inline arrays and can be passed on (`S<
 written. `Name<args>.member(...)` calls a static member of an instance.
 
 `type_trait(T, integer)` and `same_type(A, B)` are bool constants answered while checking (traits: integer, signed,
-unsigned, float, number, bool, char, pointer, struct, enum, array, copyable; `E3083` for another name); `std::types`
-wraps them as `is_integer<T>()`, `is_same<A, B>()` and so on. With `if constexpr` only the taken branch is checked, so
+unsigned, float, number, bool, char, void, pointer, void_pointer, raw_pointer, nullable, scalar, struct, enum, union,
+array, function, copyable, disposable, opaque, refined; `E3083` for another name); `std::types` wraps them as
+`is_integer<T>()`, `is_opaque<T>()`, `is_same<A, B>()` and so on. With `if constexpr` only the taken branch is checked, so
 generic code can have one branch per kind of type. A template that instantiates itself without end stops at 256
 levels (`E3084`).
 
