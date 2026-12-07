@@ -11,6 +11,8 @@
   used as a variable", `MAXIMUM = 2` inside the struct no longer crashes the compiler, and assigning an element of a
   constant array, which compiled and changed nothing, is rejected. Taking the address of a constant is `E3015`.
 - Indexing a constant array by its bare name inside the struct no longer crashes the compiler.
+- `std::sys`: an empty `{}` placeholder in `Console.writeSync`, `Console.write` and `Console.format` takes the next
+  argument; before, every `{}` printed the first one (`"{} {}", 1, 2` printed `1 1`). `{n}` still takes argument `n`.
 
 ### Changed
 - **Breaking:** a field, property or method of a type parameter without a `where` bound is an error (`E3074`) where the generic declares it, instantiated or not; before, it was accepted until an instance was checked. Declare the member in an interface and bound the parameter by it.
