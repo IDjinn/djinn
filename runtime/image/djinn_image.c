@@ -26,6 +26,21 @@ static int is_png(const uint8_t* d, size_t n)
     return n >= 8 && memcmp(d, magic, 8) == 0;
 }
 
+// stb_image sizes its IDAT buffer from the length a chunk declares before it reads the chunk, so 68 bytes that claim a
+// 512 MB chunk cost 512 MB. Every chunk up to IEND has to fit in the bytes that are there (a truncated file fails in stb
+// all the same).
+static int png_chunks_fit(const uint8_t* d, size_t n)
+{
+    size_t at = 8;
+    while (n - at >= 12) {
+        uint32_t length = ((uint32_t)d[at] << 24) | ((uint32_t)d[at + 1] << 16) | ((uint32_t)d[at + 2] << 8) | d[at + 3];
+        if (length > n - at - 12) return 0;
+        if (memcmp(d + at + 4, "IEND", 4) == 0) return 1;
+        at += 12 + (size_t)length;
+    }
+    return 1;
+}
+
 static int is_jpeg(const uint8_t* d, size_t n) { return n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF; }
 
 static int is_webp(const uint8_t* d, size_t n) { return n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0; }
@@ -105,7 +120,7 @@ int djinn_image_probe(const uint8_t* data, size_t size, int* width, int* height,
     if (data == NULL) return DJINN_IMAGE_UNKNOWN;
     if (is_png(data, size)) {
         int comp;
-        if (stbi_info_from_memory(data, (int)size, &w, &h, &comp)) format = DJINN_IMAGE_PNG;
+        if (png_chunks_fit(data, size) && stbi_info_from_memory(data, (int)size, &w, &h, &comp)) format = DJINN_IMAGE_PNG;
     } else if (is_jpeg(data, size)) {
         if (probe_jpeg(data, size, &w, &h, &o)) format = DJINN_IMAGE_JPEG;
     } else if (is_webp(data, size)) {

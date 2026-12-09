@@ -28,6 +28,18 @@
 
 - `djinn-scaffold` (`djinnc new|init|doctor`) reads its command line with `std::cli`: `--help` per command, typo suggestions, and exit code 2 for unknown options.
 
+### Fixed
+
+Found by the libFuzzer targets in `fuzz/`:
+
+- `HttpServer` crashed on a chunked request body whose chunk size had 16 hex digits: the size overflowed (checked
+  arithmetic panics) before the digit limit was checked; such a size is now a malformed body (400) (#297).
+- `toml_reader` panicked on a line that is only `[` or `[[`; such a line names no table and is skipped (#298).
+- djinnc panicked on a type name such as `i99999999999` while reading its width; a width above LLVM's 2^23 bits is not a
+  primitive type, so the name is reported as an unknown type (#299).
+- Image decoding: a PNG whose chunk declares more bytes than the file holds is refused before decoding. stb_image grew
+  its buffer to the declared length first, so a 66-byte upload made it allocate 512 MB (#300).
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
