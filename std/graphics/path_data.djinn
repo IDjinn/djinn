@@ -1,0 +1,445 @@
+import std::types;
+import std::math;
+import std::collections;
+
+namespace std::graphics;
+
+// Polylines in device space: the flattened form of an SVG path. 'points' holds x, y pairs; subpath i spans the
+// points from starts[i] to starts[i + 1] (the last one to the end) and is closed when closed[i] is 1.
+struct FlatPath {
+    public array<f64> points;
+    public array<u32> starts;
+    public array<u32> closed;
+
+    FlatPath() {
+        this.points = array<f64>();
+        this.starts = array<u32>();
+        this.closed = array<u32>();
+    }
+
+    public size subpaths() {
+        return this.starts.length;
+    }
+
+    public unsafe u32 begin_of(size index) {
+        return this.starts.get(index);
+    }
+
+    public unsafe u32 end_of(size index) {
+        if (index + 1u < this.starts.length) {
+            return this.starts.get(index + 1u);
+        }
+        return (u32)(this.points.length / 2u);
+    }
+
+    public unsafe void move_to(f64 x, f64 y) {
+        this.starts.push((u32)(this.points.length / 2u));
+        this.closed.push(0);
+        this.points.push(x);
+        this.points.push(y);
+    }
+
+    public unsafe void line_to(f64 x, f64 y) {
+        this.points.push(x);
+        this.points.push(y);
+    }
+
+    public unsafe void close() {
+        if (this.closed.length > 0u) {
+            this.closed.set(this.closed.length - 1u, 1);
+        }
+    }
+}
+
+// An affine transform from path units to device pixels: x' = a x + c y + e, y' = b x + d y + f.
+struct Affine {
+    public f64 a;
+    public f64 b;
+    public f64 c;
+    public f64 d;
+    public f64 e;
+    public f64 f;
+
+    public static Affine identity() {
+        Affine m = { .a = 1.0, .b = 0.0, .c = 0.0, .d = 1.0, .e = 0.0, .f = 0.0 };
+        return m;
+    }
+
+    // Maps the viewBox (x, y, width, height) into a box of 'size' x 'size' px, centered and keeping the aspect ratio.
+    public static Affine fit(f64 x, f64 y, f64 width, f64 height, f64 box_width, f64 box_height) {
+        mut f64 scale = box_width / width;
+        if (box_height / height < scale) {
+            scale = box_height / height;
+        }
+        f64 left = (box_width - width * scale) / 2.0;
+        f64 top = (box_height - height * scale) / 2.0;
+        Affine m = { .a = scale, .b = 0.0, .c = 0.0, .d = scale, .e = left - x * scale, .f = top - y * scale };
+        return m;
+    }
+
+    public f64 scale() {
+        return Math.sqrt(Scalar.abs(this.a * this.d - this.b * this.c));
+    }
+
+    [ForceInline] public f64 map_x(f64 x, f64 y) {
+        return this.a * x + this.c * y + this.e;
+    }
+
+    [ForceInline] public f64 map_y(f64 x, f64 y) {
+        return this.b * x + this.d * y + this.f;
+    }
+}
+
+// Reads SVG path data (every command, relative and absolute, arcs included) into polylines. Curves are cut
+// into segments that stay within about a tenth of a pixel after the transform.
+struct PathData {
+    static bool is_space(i8 c) {
+        return c == 32 || c == 44 || c == 10 || c == 9 || c == 13;
+    }
+
+    static unsafe void skip(str d, size* at) {
+        while (*at < d.length && PathData.is_space(d.data[*at])) {
+            *at = *at + 1u;
+        }
+    }
+
+    static unsafe bool number(str d, size* at, f64* out) {
+        PathData.skip(d, at);
+        mut size i = *at;
+        if (i >= d.length) {
+            return false;
+        }
+        mut f64 sign = 1.0;
+        if (d.data[i] == 45) {
+            sign = 0.0 - 1.0;
+            i = i + 1u;
+        } else if (d.data[i] == 43) {
+            i = i + 1u;
+        }
+        mut f64 value = 0.0;
+        mut bool digits = false;
+        while (i < d.length && d.data[i] >= 48 && d.data[i] <= 57) {
+            value = value * 10.0 + (f64)(d.data[i] - 48);
+            digits = true;
+            i = i + 1u;
+        }
+        if (i < d.length && d.data[i] == 46) {
+            i = i + 1u;
+            mut f64 scale = 0.1;
+            while (i < d.length && d.data[i] >= 48 && d.data[i] <= 57) {
+                value = value + (f64)(d.data[i] - 48) * scale;
+                scale = scale / 10.0;
+                digits = true;
+                i = i + 1u;
+            }
+        }
+        if (!digits) {
+            return false;
+        }
+        if (i < d.length && (d.data[i] == 101 || d.data[i] == 69)) {
+            mut size j = i + 1u;
+            mut f64 exp_sign = 1.0;
+            if (j < d.length && (d.data[j] == 45 || d.data[j] == 43)) {
+                if (d.data[j] == 45) {
+                    exp_sign = 0.0 - 1.0;
+                }
+                j = j + 1u;
+            }
+            if (j < d.length && d.data[j] >= 48 && d.data[j] <= 57) {
+                mut f64 exponent = 0.0;
+                while (j < d.length && d.data[j] >= 48 && d.data[j] <= 57) {
+                    exponent = exponent * 10.0 + (f64)(d.data[j] - 48);
+                    j = j + 1u;
+                }
+                value = value * Math.pow(10.0, exp_sign * exponent);
+                i = j;
+            }
+        }
+        *at = i;
+        *out = value * sign;
+        return true;
+    }
+
+    static unsafe bool flag(str d, size* at, bool* out) {
+        PathData.skip(d, at);
+        if (*at >= d.length) {
+            return false;
+        }
+        i8 c = d.data[*at];
+        if (c != 48 && c != 49) {
+            return false;
+        }
+        *out = c == 49;
+        *at = *at + 1u;
+        return true;
+    }
+
+    static unsafe void cubic(FlatPath* out, Affine* m, f64 x0, f64 y0, f64 x1, f64 y1, f64 x2, f64 y2, f64 x3, f64 y3) {
+        f64 px0 = m.map_x(x0, y0);
+        f64 py0 = m.map_y(x0, y0);
+        f64 px1 = m.map_x(x1, y1);
+        f64 py1 = m.map_y(x1, y1);
+        f64 px2 = m.map_x(x2, y2);
+        f64 py2 = m.map_y(x2, y2);
+        f64 px3 = m.map_x(x3, y3);
+        f64 py3 = m.map_y(x3, y3);
+        f64 reach = Scalar.abs(px1 - px0) + Scalar.abs(py1 - py0) + Scalar.abs(px2 - px1) + Scalar.abs(py2 - py1)
+            + Scalar.abs(px3 - px2) + Scalar.abs(py3 - py2);
+        mut u32 steps = (u32)Math.ceiling(Math.sqrt(reach) * 1.5);
+        if (steps < 2) {
+            steps = 2;
+        }
+        if (steps > 64) {
+            steps = 64;
+        }
+        for (mut u32 i = 1; i <= steps; i = i + 1) {
+            f64 t = (f64)i / (f64)steps;
+            f64 u = 1.0 - t;
+            f64 b0 = u * u * u;
+            f64 b1 = 3.0 * u * u * t;
+            f64 b2 = 3.0 * u * t * t;
+            f64 b3 = t * t * t;
+            out.line_to(b0 * px0 + b1 * px1 + b2 * px2 + b3 * px3, b0 * py0 + b1 * py1 + b2 * py2 + b3 * py3);
+        }
+    }
+
+    static unsafe void arc(FlatPath* out, Affine* m, f64 x1, f64 y1, f64 rx_in, f64 ry_in, f64 degrees, bool large, bool sweep, f64 x2, f64 y2) {
+        mut f64 rx = Scalar.abs(rx_in);
+        mut f64 ry = Scalar.abs(ry_in);
+        if (rx == 0.0 || ry == 0.0 || (x1 == x2 && y1 == y2)) {
+            out.line_to(m.map_x(x2, y2), m.map_y(x2, y2));
+            return;
+        }
+        f64 phi = degrees * 0.017453292519943295;
+        f64 cos_phi = Math.cos(phi);
+        f64 sin_phi = Math.sin(phi);
+        f64 dx = (x1 - x2) / 2.0;
+        f64 dy = (y1 - y2) / 2.0;
+        f64 x1p = cos_phi * dx + sin_phi * dy;
+        f64 y1p = 0.0 - sin_phi * dx + cos_phi * dy;
+        f64 lambda = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry);
+        if (lambda > 1.0) {
+            f64 root = Math.sqrt(lambda);
+            rx = rx * root;
+            ry = ry * root;
+        }
+        f64 numerator = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+        f64 denominator = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+        mut f64 coefficient = 0.0;
+        if (denominator != 0.0 && numerator > 0.0) {
+            coefficient = Math.sqrt(numerator / denominator);
+        }
+        if (large == sweep) {
+            coefficient = 0.0 - coefficient;
+        }
+        f64 cxp = coefficient * rx * y1p / ry;
+        f64 cyp = 0.0 - coefficient * ry * x1p / rx;
+        f64 cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) / 2.0;
+        f64 cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) / 2.0;
+        f64 ux = (x1p - cxp) / rx;
+        f64 uy = (y1p - cyp) / ry;
+        f64 vx = (0.0 - x1p - cxp) / rx;
+        f64 vy = (0.0 - y1p - cyp) / ry;
+        f64 start = Math.arcTan2(uy, ux);
+        mut f64 sweep_angle = Math.arcTan2(ux * vy - uy * vx, ux * vx + uy * vy);
+        if (!sweep && sweep_angle > 0.0) {
+            sweep_angle = sweep_angle - 6.283185307179586;
+        } else if (sweep && sweep_angle < 0.0) {
+            sweep_angle = sweep_angle + 6.283185307179586;
+        }
+        f64 radius_px = Scalar.max(rx, ry) * m.scale();
+        mut u32 steps = (u32)Math.ceiling(Scalar.abs(sweep_angle) * Math.sqrt(radius_px + 1.0) * 0.9);
+        if (steps < 2) {
+            steps = 2;
+        }
+        if (steps > 96) {
+            steps = 96;
+        }
+        for (mut u32 i = 1; i <= steps; i = i + 1) {
+            f64 angle = start + sweep_angle * (f64)i / (f64)steps;
+            f64 ex = rx * Math.cos(angle);
+            f64 ey = ry * Math.sin(angle);
+            mut f64 x = cos_phi * ex - sin_phi * ey + cx;
+            mut f64 y = sin_phi * ex + cos_phi * ey + cy;
+            if (i == steps) {
+                x = x2;
+                y = y2;
+            }
+            out.line_to(m.map_x(x, y), m.map_y(x, y));
+        }
+    }
+
+    // Returns false when the data is malformed (what was read before the error stays in 'out').
+    public static unsafe bool flatten(str d, Affine* m, FlatPath* out) {
+        mut size at = 0u;
+        mut i8 command = 0;
+        mut f64 x = 0.0;
+        mut f64 y = 0.0;
+        mut f64 start_x = 0.0;
+        mut f64 start_y = 0.0;
+        mut f64 last_cx = 0.0;
+        mut f64 last_cy = 0.0;
+        mut bool last_cubic = false;
+        mut f64 last_qx = 0.0;
+        mut f64 last_qy = 0.0;
+        mut bool last_quad = false;
+        mut bool open = false;
+        while (true) {
+            PathData.skip(d, &at);
+            if (at >= d.length) {
+                break;
+            }
+            i8 c = d.data[at];
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                command = c;
+                at = at + 1u;
+                if (c == 122 || c == 90) {
+                    out.close();
+                    x = start_x;
+                    y = start_y;
+                    open = false;
+                    last_cubic = false;
+                    last_quad = false;
+                    continue;
+                }
+            } else if (command == 0) {
+                return false;
+            }
+            bool relative = command >= 97;
+            mut i8 upper = command;
+            if (relative) {
+                upper = command - 32;
+            }
+            mut f64 ox = 0.0;
+            mut f64 oy = 0.0;
+            if (relative) {
+                ox = x;
+                oy = y;
+            }
+            mut f64 a = 0.0;
+            mut f64 b = 0.0;
+            mut f64 p = 0.0;
+            mut f64 q = 0.0;
+            mut f64 r = 0.0;
+            mut f64 s = 0.0;
+            mut bool next_cubic = false;
+            mut bool next_quad = false;
+            if (upper == 77) {
+                if (!PathData.number(d, &at, &a) || !PathData.number(d, &at, &b)) {
+                    return false;
+                }
+                x = ox + a;
+                y = oy + b;
+                start_x = x;
+                start_y = y;
+                out.move_to(m.map_x(x, y), m.map_y(x, y));
+                open = true;
+                if (relative) {
+                    command = 108;
+                } else {
+                    command = 76;
+                }
+            } else if (upper == 76 || upper == 72 || upper == 86) {
+                if (upper == 76) {
+                    if (!PathData.number(d, &at, &a) || !PathData.number(d, &at, &b)) {
+                        return false;
+                    }
+                    x = ox + a;
+                    y = oy + b;
+                } else if (upper == 72) {
+                    if (!PathData.number(d, &at, &a)) {
+                        return false;
+                    }
+                    x = ox + a;
+                } else {
+                    if (!PathData.number(d, &at, &a)) {
+                        return false;
+                    }
+                    y = oy + a;
+                }
+                if (!open) {
+                    out.move_to(m.map_x(start_x, start_y), m.map_y(start_x, start_y));
+                    open = true;
+                }
+                out.line_to(m.map_x(x, y), m.map_y(x, y));
+            } else if (upper == 67 || upper == 83) {
+                f64 x1 = x;
+                f64 y1 = y;
+                mut f64 c1x = x;
+                mut f64 c1y = y;
+                if (upper == 67) {
+                    if (!PathData.number(d, &at, &a) || !PathData.number(d, &at, &b)) {
+                        return false;
+                    }
+                    c1x = ox + a;
+                    c1y = oy + b;
+                } else if (last_cubic) {
+                    c1x = 2.0 * x - last_cx;
+                    c1y = 2.0 * y - last_cy;
+                }
+                if (!PathData.number(d, &at, &p) || !PathData.number(d, &at, &q) || !PathData.number(d, &at, &r) || !PathData.number(d, &at, &s)) {
+                    return false;
+                }
+                if (!open) {
+                    out.move_to(m.map_x(start_x, start_y), m.map_y(start_x, start_y));
+                    open = true;
+                }
+                PathData.cubic(out, m, x1, y1, c1x, c1y, ox + p, oy + q, ox + r, oy + s);
+                last_cx = ox + p;
+                last_cy = oy + q;
+                x = ox + r;
+                y = oy + s;
+                next_cubic = true;
+            } else if (upper == 81 || upper == 84) {
+                mut f64 qx = x;
+                mut f64 qy = y;
+                if (upper == 81) {
+                    if (!PathData.number(d, &at, &a) || !PathData.number(d, &at, &b)) {
+                        return false;
+                    }
+                    qx = ox + a;
+                    qy = oy + b;
+                } else if (last_quad) {
+                    qx = 2.0 * x - last_qx;
+                    qy = 2.0 * y - last_qy;
+                }
+                if (!PathData.number(d, &at, &p) || !PathData.number(d, &at, &q)) {
+                    return false;
+                }
+                f64 ex = ox + p;
+                f64 ey = oy + q;
+                if (!open) {
+                    out.move_to(m.map_x(start_x, start_y), m.map_y(start_x, start_y));
+                    open = true;
+                }
+                PathData.cubic(out, m, x, y, x + 2.0 / 3.0 * (qx - x), y + 2.0 / 3.0 * (qy - y),
+                    ex + 2.0 / 3.0 * (qx - ex), ey + 2.0 / 3.0 * (qy - ey), ex, ey);
+                last_qx = qx;
+                last_qy = qy;
+                x = ex;
+                y = ey;
+                next_quad = true;
+            } else if (upper == 65) {
+                mut bool large = false;
+                mut bool sweep = false;
+                if (!PathData.number(d, &at, &a) || !PathData.number(d, &at, &b) || !PathData.number(d, &at, &p)
+                    || !PathData.flag(d, &at, &large) || !PathData.flag(d, &at, &sweep)
+                    || !PathData.number(d, &at, &q) || !PathData.number(d, &at, &r)) {
+                    return false;
+                }
+                if (!open) {
+                    out.move_to(m.map_x(start_x, start_y), m.map_y(start_x, start_y));
+                    open = true;
+                }
+                PathData.arc(out, m, x, y, a, b, p, large, sweep, ox + q, oy + r);
+                x = ox + q;
+                y = oy + r;
+            } else {
+                return false;
+            }
+            last_cubic = next_cubic;
+            last_quad = next_quad;
+        }
+        return true;
+    }
+}

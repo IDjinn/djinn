@@ -1,0 +1,258 @@
+import std::types;
+import std::math;
+import std::libc;
+import std::collections;
+
+namespace std::graphics;
+
+// Anti-aliased fills and strokes of flattened paths: SUBSCANLINES horizontal samples per pixel row with exact
+// horizontal coverage inside each, so edges get 64 levels at any angle.
+struct VectorRaster {
+    const u32 SUBSCANLINES = 8;
+
+    // Fills every closed polyline of 'path' (open ones are closed implicitly) with 'color'. 'even_odd' picks the
+    // fill rule, otherwise it is non-zero winding.
+    public static unsafe void fill(Bitmap* bitmap, FlatPath* path, bool even_odd, u32 color) {
+        size subpaths = path.subpaths();
+        mut size count = 0u;
+        for (mut size s = 0u; s < subpaths; s = s + 1u) {
+            u32 begin = path.begin_of(s);
+            u32 end = path.end_of(s);
+            if (end > begin + 1) {
+                count = count + (size)(end - begin);
+            }
+        }
+        if (count == 0u) {
+            return;
+        }
+        f64* ex0 = (f64*)__djinn_alloc_zeroed((size_long)count * 8 * 4);
+        f64* ey0 = ex0 + count;
+        f64* ex1 = ey0 + count;
+        f64* ey1 = ex1 + count;
+        mut size edges = 0u;
+        mut f64 top = 1.0e30;
+        mut f64 bottom = 0.0 - 1.0e30;
+        for (mut size s = 0u; s < subpaths; s = s + 1u) {
+            u32 begin = path.begin_of(s);
+            u32 end = path.end_of(s);
+            if (end <= begin + 1) {
+                continue;
+            }
+            for (mut u32 i = begin; i < end; i = i + 1) {
+                mut u32 j = i + 1;
+                if (j == end) {
+                    j = begin;
+                }
+                f64 x0 = path.points.get((size)i * 2u);
+                f64 y0 = path.points.get((size)i * 2u + 1u);
+                f64 x1 = path.points.get((size)j * 2u);
+                f64 y1 = path.points.get((size)j * 2u + 1u);
+                if (y0 == y1) {
+                    continue;
+                }
+                ex0[edges] = x0;
+                ey0[edges] = y0;
+                ex1[edges] = x1;
+                ey1[edges] = y1;
+                edges = edges + 1u;
+                top = Scalar.min(top, Scalar.min(y0, y1));
+                bottom = Scalar.max(bottom, Scalar.max(y0, y1));
+            }
+        }
+        if (edges == 0u) {
+            __djinn_free((void*)ex0);
+            return;
+        }
+        f64* xs = (f64*)__djinn_alloc_zeroed((size_long)edges * 8);
+        i32* dirs = (i32*)__djinn_alloc_zeroed((size_long)edges * 4);
+        f32* row = (f32*)__djinn_alloc_zeroed((size_long)(bitmap.width + 2) * 4);
+        mut i32 first = (i32)Math.floor(top);
+        mut i32 last = (i32)Math.ceiling(bottom);
+        if (first < 0) {
+            first = 0;
+        }
+        if (last > (i32)bitmap.height) {
+            last = (i32)bitmap.height;
+        }
+        f32 weight = (f32)1.0 / (f32)VectorRaster.SUBSCANLINES;
+        f64 width = (f64)bitmap.width;
+        for (mut i32 y = first; y < last; y = y + 1) {
+            memset((void*)row, 0, (size_long)(bitmap.width + 2) * 4);
+            mut bool touched = false;
+            for (mut u32 k = 0; k < VectorRaster.SUBSCANLINES; k = k + 1) {
+                f64 sample = (f64)y + ((f64)k + 0.5) / (f64)VectorRaster.SUBSCANLINES;
+                mut size crossings = 0u;
+                for (mut size e = 0u; e < edges; e = e + 1u) {
+                    f64 y0 = ey0[e];
+                    f64 y1 = ey1[e];
+                    mut f64 low = y0;
+                    mut f64 high = y1;
+                    mut i32 direction = 1;
+                    if (y1 < y0) {
+                        low = y1;
+                        high = y0;
+                        direction = 0 - 1;
+                    }
+                    if (sample < low || sample >= high) {
+                        continue;
+                    }
+                    f64 x = ex0[e] + (sample - y0) * (ex1[e] - ex0[e]) / (y1 - y0);
+                    mut size at = crossings;
+                    while (at > 0u && xs[at - 1u] > x) {
+                        xs[at] = xs[at - 1u];
+                        dirs[at] = dirs[at - 1u];
+                        at = at - 1u;
+                    }
+                    xs[at] = x;
+                    dirs[at] = direction;
+                    crossings = crossings + 1u;
+                }
+                mut i32 winding = 0;
+                for (mut size c = 0u; c + 1u < crossings + 1u; c = c + 1u) {
+                    if (even_odd) {
+                        winding = winding ^ 1;
+                    } else {
+                        winding = winding + dirs[c];
+                    }
+                    if (winding == 0 || c + 1u >= crossings) {
+                        continue;
+                    }
+                    mut f64 from = xs[c];
+                    mut f64 to = xs[c + 1u];
+                    if (to <= 0.0 || from >= width) {
+                        continue;
+                    }
+                    if (from < 0.0) {
+                        from = 0.0;
+                    }
+                    if (to > width) {
+                        to = width;
+                    }
+                    touched = true;
+                    i32 a = (i32)Math.floor(from);
+                    i32 b = (i32)Math.floor(to);
+                    if (a == b) {
+                        row[a] = row[a] + (f32)(to - from) * weight;
+                    } else {
+                        row[a] = row[a] + (f32)((f64)(a + 1) - from) * weight;
+                        for (mut i32 x = a + 1; x < b; x = x + 1) {
+                            row[x] = row[x] + weight;
+                        }
+                        row[b] = row[b] + (f32)(to - (f64)b) * weight;
+                    }
+                }
+            }
+            if (!touched) {
+                continue;
+            }
+            for (mut u32 x = 0; x < bitmap.width; x = x + 1) {
+                mut f32 coverage = row[x];
+                if (coverage > (f32)0.001) {
+                    if (coverage > (f32)1.0) {
+                        coverage = (f32)1.0;
+                    }
+                    bitmap.blend(x, (u32)y, color, coverage);
+                }
+            }
+        }
+        __djinn_free((void*)ex0);
+        __djinn_free((void*)xs);
+        __djinn_free((void*)dirs);
+        __djinn_free((void*)row);
+    }
+
+    static unsafe void circle(FlatPath* out, f64 cx, f64 cy, f64 radius) {
+        mut u32 sides = (u32)Math.ceiling(radius * 2.0) + 8;
+        if (sides > 40) {
+            sides = 40;
+        }
+        for (mut u32 i = 0; i < sides; i = i + 1) {
+            f64 angle = 0.0 - 6.283185307179586 * (f64)i / (f64)sides;
+            f64 x = cx + radius * Math.cos(angle);
+            f64 y = cy + radius * Math.sin(angle);
+            if (i == 0) {
+                out.move_to(x, y);
+            } else {
+                out.line_to(x, y);
+            }
+            if (i + 1 == sides) {
+                out.close();
+            }
+        }
+    }
+
+    // The outline of a stroke as polygons that all wind the same way, so a non-zero fill gives their union: a
+    // rectangle per segment and a disc at ends and corners (round caps and joins).
+    public static unsafe void outline(FlatPath* path, f64 width, FlatPath* out) {
+        f64 half = width / 2.0;
+        size subpaths = path.subpaths();
+        for (mut size s = 0u; s < subpaths; s = s + 1u) {
+            u32 begin = path.begin_of(s);
+            u32 end = path.end_of(s);
+            bool closed = path.closed.get(s) == 1 && end - begin > 2;
+            if (end - begin == 1) {
+                VectorRaster.circle(out, path.points.get((size)begin * 2u), path.points.get((size)begin * 2u + 1u), half);
+                continue;
+            }
+            mut u32 segments = end - begin - 1;
+            if (closed) {
+                segments = end - begin;
+            }
+            for (mut u32 i = 0; i < segments; i = i + 1) {
+                u32 a = begin + i;
+                mut u32 b = begin + i + 1;
+                if (b == end) {
+                    b = begin;
+                }
+                f64 x0 = path.points.get((size)a * 2u);
+                f64 y0 = path.points.get((size)a * 2u + 1u);
+                f64 x1 = path.points.get((size)b * 2u);
+                f64 y1 = path.points.get((size)b * 2u + 1u);
+                f64 dx = x1 - x0;
+                f64 dy = y1 - y0;
+                f64 length = Math.sqrt(dx * dx + dy * dy);
+                if (length < 0.000001) {
+                    continue;
+                }
+                f64 nx = 0.0 - dy / length * half;
+                f64 ny = dx / length * half;
+                out.move_to(x0 + nx, y0 + ny);
+                out.line_to(x1 + nx, y1 + ny);
+                out.line_to(x1 - nx, y1 - ny);
+                out.line_to(x0 - nx, y0 - ny);
+                out.close();
+                mut bool round = (i == 0 && !closed) || (i + 1 == segments && !closed);
+                if (!round && i + 1 <= segments) {
+                    mut u32 c = b + 1;
+                    if (c >= end) {
+                        c = begin + 1;
+                        if (!closed) {
+                            c = b;
+                        }
+                    }
+                    f64 x2 = path.points.get((size)c * 2u);
+                    f64 y2 = path.points.get((size)c * 2u + 1u);
+                    f64 ex = x2 - x1;
+                    f64 ey = y2 - y1;
+                    f64 el = Math.sqrt(ex * ex + ey * ey);
+                    if (el > 0.000001) {
+                        f64 cosine = (dx * ex + dy * ey) / (length * el);
+                        round = cosine < 0.99;
+                    }
+                }
+                if (round) {
+                    VectorRaster.circle(out, x1, y1, half);
+                }
+                if (i == 0) {
+                    VectorRaster.circle(out, x0, y0, half);
+                }
+            }
+        }
+    }
+
+    public static unsafe void stroke(Bitmap* bitmap, FlatPath* path, f64 width, u32 color) {
+        FlatPath polygons = FlatPath();
+        VectorRaster.outline(path, width, &polygons);
+        VectorRaster.fill(bitmap, &polygons, false, color);
+    }
+}

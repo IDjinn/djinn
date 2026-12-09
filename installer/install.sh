@@ -12,6 +12,7 @@
 #   --no-extension        do not install the VS Code extension
 #   --ui                  also install the UI framework libraries (ui, ui_macros and the platform host)
 #   --vulkan              also install the Vulkan renderer (vulkan, spirv); implies --ui
+#   --icons               also install the vector icon and emoji libraries (icons_lucide, icons_tabler, icons_material, icons_phosphor, icons_bootstrap, icons_heroicons, icons_twemoji)
 #   --android             also install the Android target libraries and build tools (needs the Android SDK and NDK to use)
 #   --no-auto-update      do not register the cron job
 #   --no-path             do not touch shell profiles
@@ -29,6 +30,7 @@ TAG=""
 EXTENSION="ask"
 UI=ask
 VULKAN=ask
+ICONS=ask
 ANDROID=ask
 CRON=1
 PATH_SETUP=1
@@ -46,12 +48,13 @@ while [ $# -gt 0 ]; do
         --no-extension) EXTENSION=no; shift ;;
         --ui) UI=yes; shift ;;
         --vulkan) UI=yes; VULKAN=yes; shift ;;
+        --icons) ICONS=yes; shift ;;
         --android) ANDROID=yes; shift ;;
         --no-auto-update) CRON=0; shift ;;
         --no-path) PATH_SETUP=0; shift ;;
         --quiet) QUIET=1; shift ;;
         -y|--yes) YES=1; shift ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "djinn-setup: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -132,6 +135,11 @@ choose_components() {
         elif [ "$MODE" = install ] && ask_yes "Install the Vulkan renderer for the UI (GPU drawing)?"; then VULKAN=yes
         else VULKAN=no; fi
     fi
+    if [ "$ICONS" = ask ]; then
+        if [ -f "$saved" ] && grep -qx icons "$saved"; then ICONS=yes
+        elif [ "$MODE" = install ] && ask_yes "Install the vector icon and emoji libraries (about 25 MB)?"; then ICONS=yes
+        else ICONS=no; fi
+    fi
     if [ "$ANDROID" = ask ]; then
         if [ -f "$saved" ] && grep -qx android "$saved"; then ANDROID=yes
         elif [ "$MODE" = install ] && ask_yes "Install the Android target (libraries and build tools; needs the Android SDK and NDK)?"; then ANDROID=yes
@@ -142,10 +150,11 @@ choose_components() {
 install_components() { # <version dir>
     staged="$1/optional"
     : > "$HOME_DIR/.components"
-    for part in ui vulkan android; do
+    for part in ui vulkan icons android; do
         want=no
         [ "$part" = ui ] && want="$UI"
         [ "$part" = vulkan ] && want="$VULKAN"
+        [ "$part" = icons ] && want="$ICONS"
         [ "$part" = android ] && want="$ANDROID"
         [ "$want" = yes ] || continue
         if [ -d "$staged/$part" ]; then

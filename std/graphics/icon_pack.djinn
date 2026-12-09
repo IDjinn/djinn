@@ -1,0 +1,218 @@
+import std::types;
+import std::math;
+import std::libc;
+
+namespace std::graphics;
+
+// One icon of a pack, as views into the pack's text.
+struct IconRecord {
+    public str name;
+    public f64 x;
+    public f64 y;
+    public f64 width;
+    public f64 height;
+    public f64 stroke;
+    public str layers;
+}
+
+// A set of vector icons in the text format of tools/icons/svg_pack.py: one icon per line,
+// "name<TAB>x y w h<TAB>stroke width<TAB>layers", layers joined by '|', each "<F|S>[e]<color>:<svg path data>"
+// (F fills, S strokes with round caps and joins, 'e' is the even-odd rule, color is '-' for the tint or rrggbb[aa]).
+struct IconPack {
+    public str data;
+
+    public static IconPack of(str data) {
+        IconPack pack = { .data = data };
+        return pack;
+    }
+
+    static unsafe size line_end(str text, size from) {
+        mut size i = from;
+        while (i < text.length && text.data[i] != 10) {
+            i = i + 1u;
+        }
+        return i;
+    }
+
+    static unsafe str slice(str text, size from, size to) {
+        str part = { .data = text.data + from, .length = to - from };
+        return part;
+    }
+
+    static unsafe f64 field_number(str text, size* at) {
+        mut f64 value = 0.0;
+        PathData.number(text, at, &value);
+        return value;
+    }
+
+    static unsafe bool parse_line(str line, IconRecord* out) {
+        mut size tab = 0u;
+        while (tab < line.length && line.data[tab] != 9) {
+            tab = tab + 1u;
+        }
+        if (tab == 0u || tab >= line.length) {
+            return false;
+        }
+        out.name = IconPack.slice(line, 0u, tab);
+        size second = IconPack.next_tab(line, tab + 1u);
+        str box = IconPack.slice(line, tab + 1u, second);
+        mut size at = 0u;
+        out.x = IconPack.field_number(box, &at);
+        out.y = IconPack.field_number(box, &at);
+        out.width = IconPack.field_number(box, &at);
+        out.height = IconPack.field_number(box, &at);
+        size third = IconPack.next_tab(line, second + 1u);
+        str stroke = IconPack.slice(line, second + 1u, third);
+        mut size stroke_at = 0u;
+        out.stroke = IconPack.field_number(stroke, &stroke_at);
+        out.layers = IconPack.slice(line, third + 1u, line.length);
+        return out.width > 0.0 && out.height > 0.0;
+    }
+
+    static unsafe size next_tab(str line, size from) {
+        mut size i = from;
+        while (i < line.length && line.data[i] != 9) {
+            i = i + 1u;
+        }
+        if (i >= line.length) {
+            return line.length - 1u;
+        }
+        return i;
+    }
+
+    static unsafe bool same(str a, str b) {
+        return a.length == b.length && memcmp((void*)a.data, (void*)b.data, (u64)a.length) == 0;
+    }
+
+    // The icon with this name. A scan of the pack: callers that draw it every frame keep the rendered bitmap.
+    public unsafe bool find(str name, IconRecord* out) {
+        mut size at = 0u;
+        while (at < this.data.length) {
+            size end = IconPack.line_end(this.data, at);
+            if (end - at > name.length + 1u && this.data.data[at + name.length] == 9 && this.data.data[at] == name.data[0]) {
+                str line = IconPack.slice(this.data, at, end);
+                if (memcmp((void*)line.data, (void*)name.data, (u64)name.length) == 0) {
+                    return IconPack.parse_line(line, out);
+                }
+            }
+            at = end + 1u;
+        }
+        return false;
+    }
+
+    public unsafe size count() {
+        mut size lines = 0u;
+        mut size at = 0u;
+        while (at < this.data.length) {
+            size end = IconPack.line_end(this.data, at);
+            if (end > at) {
+                lines = lines + 1u;
+            }
+            at = end + 1u;
+        }
+        return lines;
+    }
+
+    // The icon at position 'index' in the pack (names in file order, which is alphabetical).
+    public unsafe bool at(size index, IconRecord* out) {
+        mut size position = 0u;
+        mut size at = 0u;
+        while (at < this.data.length) {
+            size end = IconPack.line_end(this.data, at);
+            if (end > at) {
+                if (position == index) {
+                    return IconPack.parse_line(IconPack.slice(this.data, at, end), out);
+                }
+                position = position + 1u;
+            }
+            at = end + 1u;
+        }
+        return false;
+    }
+
+    public unsafe bool contains(str name) {
+        IconRecord record = { .name = name, .x = 0.0, .y = 0.0, .width = 0.0, .height = 0.0, .stroke = 0.0, .layers = name };
+        return this.find(name, &record);
+    }
+
+    static unsafe u32 parse_color(str text, u32 tint) {
+        if (text.length == 1u && text.data[0] == 45) {
+            return tint;
+        }
+        mut u32 value = 0;
+        for (mut size i = 0u; i < text.length; i = i + 1u) {
+            i8 c = text.data[i];
+            mut u32 digit = 0;
+            if (c >= 48 && c <= 57) {
+                digit = (u32)(c - 48);
+            } else if (c >= 97 && c <= 102) {
+                digit = (u32)(c - 87);
+            } else if (c >= 65 && c <= 70) {
+                digit = (u32)(c - 55);
+            }
+            value = (value << 4) | digit;
+        }
+        if (text.length == 6u) {
+            return (value << 8) | 255;
+        }
+        return value;
+    }
+
+    // Draws the icon scaled into 'bitmap' (viewBox fitted and centered), tinting the layers that have no color of
+    // their own with 'tint'. 'inset' keeps that many pixels free around it.
+    public static unsafe void draw(IconRecord* icon, Bitmap* bitmap, f64 inset, u32 tint) {
+        f64 box_width = (f64)bitmap.width - inset * 2.0;
+        f64 box_height = (f64)bitmap.height - inset * 2.0;
+        Affine m = Affine.fit(icon.x, icon.y, icon.width, icon.height, box_width, box_height);
+        m.e = m.e + inset;
+        m.f = m.f + inset;
+        str layers = icon.layers;
+        mut size at = 0u;
+        while (at < layers.length) {
+            mut size end = at;
+            while (end < layers.length && layers.data[end] != 124) {
+                end = end + 1u;
+            }
+            str layer = IconPack.slice(layers, at, end);
+            at = end + 1u;
+            if (layer.length < 4u) {
+                continue;
+            }
+            bool stroked = layer.data[0] == 83;
+            mut size k = 1u;
+            mut bool even_odd = false;
+            if (layer.data[k] == 101) {
+                even_odd = true;
+                k = k + 1u;
+            }
+            mut size colon = k;
+            while (colon < layer.length && layer.data[colon] != 58) {
+                colon = colon + 1u;
+            }
+            if (colon >= layer.length) {
+                continue;
+            }
+            str color_text = IconPack.slice(layer, k, colon);
+            u32 color = IconPack.parse_color(color_text, tint);
+            str d = IconPack.slice(layer, colon + 1u, layer.length);
+            FlatPath path = FlatPath();
+            PathData.flatten(d, &m, &path);
+            if (stroked) {
+                VectorRaster.stroke(bitmap, &path, icon.stroke * m.scale(), color);
+            } else {
+                VectorRaster.fill(bitmap, &path, even_odd, color);
+            }
+        }
+    }
+
+    // Renders the icon at 'size' x 'size' pixels. A missing name gives a 0 x 0 bitmap.
+    public unsafe Bitmap render(str name, u32 size, u32 tint) {
+        IconRecord icon = { .name = name, .x = 0.0, .y = 0.0, .width = 0.0, .height = 0.0, .stroke = 0.0, .layers = name };
+        if (!this.find(name, &icon)) {
+            return Bitmap(0, 0);
+        }
+        Bitmap bitmap = Bitmap(size, size);
+        IconPack.draw(&icon, &bitmap, 0.0, tint);
+        return bitmap;
+    }
+}
