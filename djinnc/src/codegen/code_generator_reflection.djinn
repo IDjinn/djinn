@@ -32,7 +32,77 @@ impl CodeGenerator {
         if (this.reflect_mode == ReflectionMode.ALL) {
             return true;
         }
-        return Attributes.has(this.reflection_node(info), "Reflect");
+        if (Attributes.has(this.reflection_node(info), "Reflect")) {
+            return true;
+        }
+        U32Map* deep = this.deep_reflection();
+        return deep.contains(type);
+    }
+
+    // The type arguments of an instance of a struct marked [ReflectTypeArguments] are reflected, with every type
+    // they reach through fields, variant payloads and type arguments: std::cli::commands<T> reads T this way.
+    unsafe U32Map* deep_reflection() {
+        if (this.deep_reflected != null) {
+            return this.deep_reflected;
+        }
+        U32Map* deep = U32Map.create(Memory.arena(), 64);
+        this.deep_reflected = deep;
+        SymbolTable* symbols = this.symbols;
+        PointerList* structs = symbols.structs;
+        for (mut i32 i = 0; i < structs.length; i = i + 1) {
+            StructInfo* info = (StructInfo*)structs.get(i);
+            if (info.origin == null || info.type_args == null) {
+                continue;
+            }
+            StructInfo* origin = info.origin;
+            if (origin.node == null || !Attributes.has(origin.node, "ReflectTypeArguments")) {
+                continue;
+            }
+            IdList* arguments = info.type_args;
+            for (mut i32 a = 0; a < arguments.length; a = a + 1) {
+                this.reflect_deeply(deep, arguments.get(a));
+            }
+        }
+        return deep;
+    }
+
+    unsafe void reflect_deeply(U32Map* deep, u32 type) {
+        mut u32 reached = type;
+        while (reached != 0 && Types.is_pointer(reached)) {
+            reached = Types.element(reached);
+        }
+        StructInfo* info = this.reflectable_info(reached);
+        if (info == null || info.is_template || info.is_primitive || info.node == null || deep.contains(reached)) {
+            return;
+        }
+        deep.put(reached, 1);
+        if (info.type_args != null) {
+            IdList* arguments = info.type_args;
+            for (mut i32 a = 0; a < arguments.length; a = a + 1) {
+                this.reflect_deeply(deep, arguments.get(a));
+            }
+        }
+        if (info.is_enum) {
+            Node* declaration = info.node;
+            for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+                Node* variant = declaration.child(i);
+                if (variant.kind() != NodeKind::FIELD_DECL || variant.first() == null) {
+                    continue;
+                }
+                for (mut i32 p = 0; p < variant.payload_count(); p = p + 1) {
+                    Node* payload = variant.child(p);
+                    this.reflect_deeply(deep, payload.value_type());
+                }
+            }
+            return;
+        }
+        if (info.fields != null) {
+            PointerList* fields = info.fields;
+            for (mut i32 f = 0; f < fields.length; f = f + 1) {
+                FieldInfo* field = (FieldInfo*)fields.get(f);
+                this.reflect_deeply(deep, field.type);
+            }
+        }
     }
 
     unsafe void register_reflected_types() {
@@ -42,8 +112,12 @@ impl CodeGenerator {
         mut i32 count = 0;
         for (mut i32 i = 0; i < structs.length; i = i + 1) {
             StructInfo* info = (StructInfo*)structs.get(i);
-            u32 type = Types.structure((u32)i);
-            if (info.origin == null && !info.is_enum && this.is_reflected(type)) {
+            mut u32 type = Types.structure((u32)i);
+            if (info.type_id != 0) {
+                type = info.type_id;
+            }
+            U32Map* deep = this.deep_reflection();
+            if ((info.origin == null && !info.is_enum && this.is_reflected(type)) || deep.contains(type)) {
                 values[count] = this.type_info_of(type);
                 count = count + 1;
             }
@@ -304,6 +378,9 @@ impl CodeGenerator {
             if (declaration != null) {
                 if (declaration.flag()) {
                     flags = (u64)ReflectionKind.FIELD_MUTABLE;
+                }
+                if (declaration.second() != null && info.origin == null) {
+                    flags = flags | (u64)ReflectionKind.FIELD_DEFAULT;
                 }
                 PointerList* uses = Attributes.of(declaration);
                 attribute_count = uses.length;
@@ -604,7 +681,11 @@ impl CodeGenerator {
         Node* declaration = this.reflection_node(info);
         PointerList* uses = Attributes.of(declaration);
         ptr attribute_pointer = this.attribute_table(declaration, this.table_name(prefix.cstr(), "", ".attrs"));
-        ptr<ptr> values = CodeGenerator.array_of(10);
+        mut ptr defaults = this.null_pointer();
+        if (!info.is_enum) {
+            defaults = this.default_instance(info, type, prefix.cstr());
+        }
+        ptr<ptr> values = CodeGenerator.array_of(11);
         values[0] = base;
         values[1] = LLVMConstInt(i16_type, (u64)fields.length, 0);
         values[2] = LLVMConstInt(i16_type, (u64)method_count[0], 0);
@@ -615,7 +696,38 @@ impl CodeGenerator {
         values[7] = detail;
         values[8] = interface_pointer;
         values[9] = LLVMConstInt(i16_type, (u64)interface_count[0], 0);
-        return LLVMConstNamedStruct(ext_llvm, values, 10);
+        values[10] = defaults;
+        return LLVMConstNamedStruct(ext_llvm, values, 11);
+    }
+
+    // A constant instance holding the default value of every field that declares one ('T name = value;'), so code
+    // that builds a reflected type at run time starts from the same values an initializer would.
+    unsafe ptr default_instance(StructInfo* info, u32 type, ptr<i8> prefix) {
+        PointerList* fields = info.fields;
+        if (info.origin != null || fields == null || fields.length == 0) {
+            return this.null_pointer();
+        }
+        mut bool any = false;
+        ptr<ptr> values = CodeGenerator.array_of(fields.length);
+        for (mut i32 f = 0; f < fields.length; f = f + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(f);
+            Node* member = field.node;
+            if (member != null && member.second() != null) {
+                values[f] = this.constant_data(field.type, member.second());
+                any = true;
+            } else {
+                values[f] = LLVMConstNull(this.llvm_type(field.type));
+            }
+        }
+        if (!any) {
+            return this.null_pointer();
+        }
+        ptr struct_type = this.llvm_type(type);
+        ptr global = LLVMAddGlobal(this.module, struct_type, this.table_name(prefix, "", ".defaults"));
+        LLVMSetInitializer(global, LLVMConstNamedStruct(struct_type, values, (u32)fields.length));
+        LLVMSetGlobalConstant(global, 1);
+        LLVMSetLinkage(global, LlvmConst.LINKAGE_INTERNAL);
+        return global;
     }
 
     unsafe ptr contract_field_table(Node* declaration, ptr<i8> prefix, ptr<i32> count) {
@@ -710,7 +822,7 @@ impl CodeGenerator {
         base_values[2] = LLVMBuildGlobalStringPtr(this.builder, contract.name, "typeinfo.name");
         base_values[3] = LLVMConstInt(i8_type, (u64)ReflectionKind.INTERFACE, 0);
         base_values[4] = LLVMConstInt(i8_type, (u64)ReflectionKind.TYPE_REFLECTED, 0);
-        ptr<ptr> values = CodeGenerator.array_of(10);
+        ptr<ptr> values = CodeGenerator.array_of(11);
         values[0] = LLVMConstNamedStruct(info_llvm, base_values, 5);
         values[1] = LLVMConstInt(i16_type, (u64)field_count[0], 0);
         values[2] = LLVMConstInt(i16_type, (u64)method_count[0], 0);
@@ -721,7 +833,8 @@ impl CodeGenerator {
         values[7] = this.null_pointer();
         values[8] = this.null_pointer();
         values[9] = LLVMConstInt(i16_type, 0, 0);
-        ptr initializer = LLVMConstNamedStruct(ext_llvm, values, 10);
+        values[10] = this.null_pointer();
+        ptr initializer = LLVMConstNamedStruct(ext_llvm, values, 11);
         ptr global = LLVMAddGlobal(this.module, LLVMTypeOf(initializer), global_name.cstr());
         LLVMSetInitializer(global, initializer);
         LLVMSetGlobalConstant(global, 1);

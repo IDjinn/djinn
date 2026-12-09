@@ -1,0 +1,442 @@
+import std::types;
+import std::text;
+import std::sys;
+
+namespace std::cli;
+
+// Walks the command line over a command tree and writes the chosen command into a value.
+struct CliParser {
+    CommandSpec* root;
+    str* tokens;
+    i32 count;
+    i32 position;
+    // the colors of the help text (it goes to the standard output)
+    bool color;
+
+    public unsafe bool run(i8* value, CliError* error) {
+        mut CommandSpec* current = this.root;
+        mut i8* place = value;
+        CliParser.start(current, place);
+        while (current.group) {
+            if (this.position >= this.count) {
+                *error = CliError.of(CliErrorKind::MissingCommand, current.name);
+                error.usage = CliSpecs.usage(current);
+                return false;
+            }
+            str token = this.tokens[this.position];
+            if (this.global(current, token, error)) {
+                return false;
+            }
+            if (token == "help") {
+                this.position = this.position + 1;
+                return this.help_for(current, error);
+            }
+            if (CliText.starts_with(token, "-") && token.length > 1u) {
+                *error = CliError.of(CliErrorKind::UnknownOption, token);
+                error.usage = CliSpecs.usage(current);
+                return false;
+            }
+            CommandSpec* child = CliParser.child_named(current, token);
+            if (child == null) {
+                *error = CliError.of(CliErrorKind::UnknownCommand, token);
+                error.suggestion = CliParser.close_command(current, token);
+                error.usage = CliSpecs.usage(current);
+                return false;
+            }
+            *(i32*)place = (i32)child.tag;
+            place = place + child.payload;
+            current = child;
+            CliParser.start(current, place);
+            this.position = this.position + 1;
+        }
+        return this.command(current, place, error);
+    }
+
+    // A command starts from the defaults of its fields.
+    static unsafe void start(CommandSpec* command, i8* place) {
+        if (command.group) {
+            return;
+        }
+        TypeInfoExt* ext = Reflection.ext(command.type);
+        if (ext != null && ext.defaults != null) {
+            memcpy(place, (i8*)ext.defaults, (u64)command.type.size);
+        }
+    }
+
+    // --help, -h, --version and -V, understood everywhere.
+    unsafe bool global(CommandSpec* command, str token, CliError* error) {
+        if (token == "--help" || token == "-h") {
+            *error = CliError.of(CliErrorKind::Help, command.name);
+            error.text = CliHelp.render(command, this.color);
+            return true;
+        }
+        if ((token == "--version" || token == "-V") && this.root.version.length > 0u) {
+            *error = CliError.of(CliErrorKind::Version, this.root.name);
+            string_builder out = string_builder();
+            out.append(this.root.name);
+            out.append(" ");
+            out.append(this.root.version);
+            out.append("\n");
+            error.text = CliText.keep(&out);
+            return true;
+        }
+        return false;
+    }
+
+    // 'help', 'help build', 'help remote add'.
+    unsafe bool help_for(CommandSpec* group, CliError* error) {
+        mut CommandSpec* target = group;
+        while (this.position < this.count && target.group) {
+            str token = this.tokens[this.position];
+            CommandSpec* child = CliParser.child_named(target, token);
+            if (child == null) {
+                *error = CliError.of(CliErrorKind::UnknownCommand, token);
+                error.suggestion = CliParser.close_command(target, token);
+                error.usage = CliSpecs.usage(target);
+                return false;
+            }
+            target = child;
+            this.position = this.position + 1;
+        }
+        *error = CliError.of(CliErrorKind::Help, target.name);
+        error.text = CliHelp.render(target, this.color);
+        return false;
+    }
+
+    static unsafe CommandSpec* child_named(CommandSpec* group, str name) {
+        for (mut i32 c = 0; c < group.child_count; c = c + 1) {
+            CommandSpec* child = group.children[c];
+            if (child.name == name || (child.short_name.length > 0u && child.short_name == name) || CliSpecs.has_alias(child.aliases, name)) {
+                return child;
+            }
+        }
+        return (CommandSpec*)0;
+    }
+
+    static unsafe str close_command(CommandSpec* group, str name) {
+        for (mut i32 c = 0; c < group.child_count; c = c + 1) {
+            CommandSpec* child = group.children[c];
+            if (child.hidden) {
+                continue;
+            }
+            if (CliText.close(name, child.name)) {
+                return child.name;
+            }
+            str alias = CliSpecs.close_alias(child.aliases, name);
+            if (alias.length > 0u) {
+                return alias;
+            }
+        }
+        return "";
+    }
+
+    unsafe bool command(CommandSpec* command, i8* place, CliError* error) {
+        mut bool only_values = false;
+        mut i32 positional = 0;
+        while (this.position < this.count) {
+            str token = this.tokens[this.position];
+            this.position = this.position + 1;
+            if (!only_values) {
+                if (token == "--") {
+                    only_values = true;
+                    continue;
+                }
+                if (CliText.starts_with(token, "--") && token.length > 2u) {
+                    if (!this.long_option(command, token, error)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (CliText.starts_with(token, "-") && token.length > 1u && !CliParser.looks_numeric(command, token)) {
+                    if (!this.short_options(command, token, error)) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            ArgSpec* arg = CliSpecs.positional_at(command, positional);
+            if (arg == null) {
+                *error = CliError.of(CliErrorKind::TooManyArguments, command.name);
+                error.value = token;
+                error.usage = CliSpecs.usage(command);
+                return false;
+            }
+            CliParser.seen(arg, CliSpecs.display_name(arg));
+            CliParser.push(arg, token);
+            if (!arg.rest && arg.value.kind != ValueKinds.ARRAY) {
+                positional = positional + 1;
+            }
+        }
+        return CliParser.resolve(command, place, error);
+    }
+
+    unsafe bool long_option(CommandSpec* command, str token, CliError* error) {
+        str body = CliText.tail(token, 2u);
+        i32 equals = CliText.index_of(body, 61);
+        mut str name = body;
+        mut str inline_value = "";
+        if (equals >= 0) {
+            name = CliText.head(body, (size)equals);
+            inline_value = CliText.tail(body, (size)(equals + 1));
+        }
+        mut ArgSpec* arg = CliParser.long_named(command, name);
+        mut bool negated = false;
+        if (arg == null && CliText.starts_with(name, "no-")) {
+            ArgSpec* positive = CliParser.long_named(command, CliText.tail(name, 3u));
+            if (positive != null && positive.flag) {
+                arg = positive;
+                negated = true;
+            }
+        }
+        if (arg == null) {
+            if (this.global(command, token, error)) {
+                return false;
+            }
+            *error = CliError.of(CliErrorKind::UnknownOption, CliText.head(token, (size)(2 + (i32)name.length)));
+            error.suggestion = CliParser.close_option(command, name);
+            error.usage = CliSpecs.usage(command);
+            return false;
+        }
+        CliParser.seen(arg, CliText.head(token, (size)(2 + (i32)name.length)));
+        if (negated) {
+            CliParser.push(arg, "false");
+            return true;
+        }
+        if (arg.flag) {
+            if (equals >= 0) {
+                CliParser.push(arg, inline_value);
+            } else {
+                CliParser.push(arg, "true");
+            }
+            return true;
+        }
+        if (arg.count) {
+            CliParser.push(arg, "");
+            return true;
+        }
+        if (equals >= 0) {
+            CliParser.push(arg, inline_value);
+            return true;
+        }
+        return this.next_value(command, arg, arg.seen_as, error);
+    }
+
+    unsafe bool short_options(CommandSpec* command, str token, CliError* error) {
+        str cluster = CliText.tail(token, 1u);
+        for (mut size k = 0u; k < cluster.length; k = k + 1u) {
+            str letter = str.view((i8*)cluster.data + k, 1u);
+            ArgSpec* arg = CliParser.short_named(command, letter);
+            if (arg == null) {
+                string_builder named = string_builder();
+                named.append("-");
+                named.append(letter);
+                str option = CliText.keep(&named);
+                if (this.global(command, option, error)) {
+                    return false;
+                }
+                *error = CliError.of(CliErrorKind::UnknownOption, option);
+                error.usage = CliSpecs.usage(command);
+                return false;
+            }
+            string_builder shown = string_builder();
+            shown.append("-");
+            shown.append(letter);
+            CliParser.seen(arg, CliText.keep(&shown));
+            if (arg.flag) {
+                CliParser.push(arg, "true");
+                continue;
+            }
+            if (arg.count) {
+                CliParser.push(arg, "");
+                continue;
+            }
+            mut str attached = CliText.tail(cluster, k + 1u);
+            if (CliText.starts_with(attached, "=")) {
+                attached = CliText.tail(attached, 1u);
+            }
+            if (attached.length > 0u) {
+                CliParser.push(arg, attached);
+                return true;
+            }
+            return this.next_value(command, arg, arg.seen_as, error);
+        }
+        return true;
+    }
+
+    unsafe bool next_value(CommandSpec* command, ArgSpec* arg, str option, CliError* error) {
+        if (this.position >= this.count) {
+            *error = CliError.of(CliErrorKind::MissingValue, option);
+            error.usage = CliSpecs.usage(command);
+            return false;
+        }
+        CliParser.push(arg, this.tokens[this.position]);
+        this.position = this.position + 1;
+        return true;
+    }
+
+    // '-5' is a value, not an option, unless the command has a short option named by a digit.
+    static unsafe bool looks_numeric(CommandSpec* command, str token) {
+        i8 first = token[1u];
+        if (first < 48 || first > 57) {
+            return false;
+        }
+        return CliParser.short_named(command, str.view((i8*)token.data + 1, 1u)) == null;
+    }
+
+    static unsafe ArgSpec* long_named(CommandSpec* command, str name) {
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (CliSpecs.positional(arg)) {
+                continue;
+            }
+            if (arg.long_name == name || CliSpecs.has_alias(arg.aliases, name)) {
+                return arg;
+            }
+        }
+        return (ArgSpec*)0;
+    }
+
+    static unsafe ArgSpec* short_named(CommandSpec* command, str letter) {
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (arg.short_name.length > 0u && arg.short_name == letter && !CliSpecs.positional(arg)) {
+                return arg;
+            }
+        }
+        return (ArgSpec*)0;
+    }
+
+    static unsafe str close_option(CommandSpec* command, str name) {
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (CliSpecs.positional(arg) || arg.hidden) {
+                continue;
+            }
+            mut str found = "";
+            if (CliText.close(name, arg.long_name)) {
+                found = arg.long_name;
+            } else {
+                found = CliSpecs.close_alias(arg.aliases, name);
+            }
+            if (found.length > 0u) {
+                string_builder out = string_builder();
+                out.append("--");
+                out.append(found);
+                return CliText.keep(&out);
+            }
+        }
+        if (CliText.close(name, "help")) {
+            return "--help";
+        }
+        return "";
+    }
+
+    static unsafe void seen(ArgSpec* arg, str name) {
+        if (arg.seen_as.length == 0u) {
+            arg.seen_as = name;
+        }
+        if (arg.deprecated.length > 0u && arg.raw_count == 0) {
+            CliReport.warning(name, arg.deprecated);
+        }
+    }
+
+    static unsafe void push(ArgSpec* arg, str value) {
+        if (arg.raw_count == arg.raw_capacity) {
+            mut i32 grown = arg.raw_capacity * 2;
+            if (grown < 4) {
+                grown = 4;
+            }
+            arg.raw = (str*)__djinn_realloc((void*)arg.raw, (u64)grown * (u64)sizeof(str));
+            arg.raw_capacity = grown;
+        }
+        arg.raw[arg.raw_count] = value;
+        arg.raw_count = arg.raw_count + 1;
+    }
+
+    // Every argument gets its value: the command line, then the environment, the standard input, a prompt, the
+    // default; a required argument with none of them is an error.
+    static unsafe bool resolve(CommandSpec* command, i8* place, CliError* error) {
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            i8* at = place + arg.offset;
+            if (arg.raw_count > 0) {
+                if (!CliParser.write_given(arg, at, error)) {
+                    error.usage = CliSpecs.usage(command);
+                    return false;
+                }
+                continue;
+            }
+            if (arg.env.length > 0u) {
+                optional<string> variable = ProcessEnvironment.value(arg.env);
+                if (variable is Value text) {
+                    CliParser.from_environment(arg, text);
+                    if (!CliParser.write_given(arg, at, error)) {
+                        error.usage = CliSpecs.usage(command);
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            if (arg.value.kind == ValueKinds.INPUT && arg.stdin && !Terminal.is_tty(Terminal.STDIN)) {
+                *(input*)at = input.standard();
+                continue;
+            }
+            if (arg.required && arg.prompt && Terminal.interactive(Terminal.STDOUT)) {
+                str answer = CliPrompt.ask(arg);
+                CliParser.seen(arg, CliSpecs.display_name(arg));
+                if (!CliValues.write(arg, arg.value, at, answer, error)) {
+                    error.usage = CliSpecs.usage(command);
+                    return false;
+                }
+                continue;
+            }
+            if (arg.required) {
+                *error = CliError.of(CliErrorKind::MissingRequired, CliSpecs.display_name(arg));
+                error.usage = CliSpecs.usage(command);
+                return false;
+            }
+        }
+        return CliParser.check_exclusive(command, error);
+    }
+
+    static unsafe bool from_environment(ArgSpec* arg, string text) {
+        str value = CliText.copy(str.view((i8*)text.data, text.length));
+        string_builder named = string_builder();
+        named.append("$");
+        named.append(arg.env);
+        CliParser.seen(arg, CliText.keep(&named));
+        CliParser.push(arg, value);
+        return true;
+    }
+
+    static unsafe bool write_given(ArgSpec* arg, i8* at, CliError* error) {
+        if (arg.count) {
+            string_builder number = string_builder();
+            number.append_i64((i64)arg.raw_count);
+            return CliValues.write(arg, arg.value, at, CliText.keep(&number), error);
+        }
+        if (arg.value.kind == ValueKinds.ARRAY) {
+            return CliValues.write_all(arg, arg.value, at, arg.raw, arg.raw_count, error);
+        }
+        return CliValues.write(arg, arg.value, at, arg.raw[arg.raw_count - 1], error);
+    }
+
+    static unsafe bool check_exclusive(CommandSpec* command, CliError* error) {
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* first = command.args[a];
+            if (first.group.length == 0u || first.raw_count == 0) {
+                continue;
+            }
+            for (mut i32 b = a + 1; b < command.arg_count; b = b + 1) {
+                ArgSpec* second = command.args[b];
+                if (second.raw_count > 0 && second.group == first.group) {
+                    *error = CliError.of(CliErrorKind::Conflict, first.seen_as);
+                    error.text = second.seen_as;
+                    error.usage = CliSpecs.usage(command);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}

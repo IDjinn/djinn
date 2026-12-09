@@ -87,13 +87,16 @@ With `--strict-externs`, an extern is visible only in the file that declares it 
 ```ebnf
 attributes           = { "[" attribute { "," attribute } "]" } ;
 attribute            = IDENTIFIER [ "(" [ attr_arg { "," attr_arg } ] ")" ] ;
-attr_arg             = [ IDENTIFIER "=" ] ( INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | "true" | "false" | qualified_name ) ;
+attr_arg             = [ IDENTIFIER ( "=" | ":" ) ] ( INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | "true" | "false" | qualified_name ) ;
 attribute_decl       = "attribute" IDENTIFIER "(" targets ")" ( ";" | "{" { field } "}" ) ;
 ```
 
 Valid on functions, parameters, fields, structs, enums, unions, interfaces and, for loop hints (`[Unroll]`, `[Unroll(n)]`,
 `[NoUnroll]`, `[Vectorize]`, `[NoVectorize]`), the statement before a loop. `[Reflect]` drives reflection. An unknown
-attribute name is an error.
+attribute name is an error. A named argument is written `name = value` or `name: value`; the fields of an
+`attribute` declaration can have defaults (`i32 index = -1;`), used when a use leaves them out.
+`[ReflectTypeArguments]` on a generic struct reflects the type arguments of each of its instances, and every type they
+reach through fields, variant payloads and type arguments (`std::cli::commands<T>` reads `T` this way).
 
 `[Platform(p, ...)]` keeps a declaration (a top-level declaration or a struct member) only when the target is one of the
 platforms `windows`, `linux`, `macos`, `android`, `ios`, `web`, or a group: `desktop` (windows, linux, macos), `mobile`
@@ -148,6 +151,11 @@ modifiers            = { "public" | "private" | "static" | "unsafe" } ;
 
 impl                 = "impl" ( type | IDENTIFIER [ generic_args ] "for" type ) "{" { member } "}" ;
 ```
+
+A field default (`str output = "build/";`) is a compile-time constant (`E3099` otherwise) of the field's type. A struct
+initializer that leaves the field out gets the default instead of zero, and so does an attribute use. Reflection marks
+such a field with flag `2` and `TypeInfoExt.defaults` points to an instance holding every default. A field of a generic
+struct cannot have one yet (`E3099`).
 
 `impl T { ... }` adds methods to a struct, enum or primitive; `impl Iface for T { ... }` also declares conformance, checked
 at compile time. A big struct is typically split across files with `impl` blocks. Inside instance methods a bare field or

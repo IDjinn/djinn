@@ -1,0 +1,216 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+struct CliTests {
+    [Test]
+    void commands_parse_into_a_union_of_structs() {
+        str source = """
+import std::cli;
+
+enum Level { None, Basic, Full }
+
+[Command(name: "build", shortName: "b")]
+struct Build {
+    [Argument(shortName: "t", env: "DJINN_CLI_TEST_TARGET")] optional<i32> target;
+    [Argument(name: "optimization", shortName: "O")] optional<Level> level;
+    [Argument(index: 0)] str output;
+    str mode = "debug";
+    [Argument(shortName: "v", count: true)] i32 verbose;
+    [Range(min: 1, max: 64)] i32 jobs = 4;
+    bool release;
+}
+
+[Command(name: "clean")]
+struct Clean { optional<i32> target; }
+
+union Commands { Build(Build), Clean(Clean) }
+
+i32 check(arr<str> arguments) {
+    result<commands<Commands>, CliError> parsed = commands<Commands>.parse(arguments);
+    if (parsed is Error error) { return 100 + (i32)error.kind; }
+    if (parsed is Ok parsed_commands) {
+        if (parsed_commands.value is Build b) {
+            mut i32 code = 0;
+            if (b.target is Value t) { code = code + t; }
+            if (b.level is Value l && l == Level::Full) { code = code + 10; }
+            if (b.output == "out") { code = code + 20; }
+            if (b.mode == "debug") { code = code + 1; }
+            code = code + b.verbose * 2 + b.jobs;
+            if (b.release) { code = code + 40; }
+            return code;
+        }
+        return 99;
+    }
+    return 98;
+}
+
+i32 main() {
+    if (check(["build", "out", "-t", "3", "-O", "full", "-vv", "--jobs=8", "--release"]) != 3 + 10 + 20 + 1 + 4 + 8 + 40) { return 1; }
+    if (check(["b", "out"]) != 20 + 1 + 4) { return 2; }
+    if (check(["clean", "--target", "5"]) != 99) { return 3; }
+    if (check(["build"]) != 100 + (i32)CliErrorKind::MissingRequired) { return 4; }
+    if (check(["build", "out", "-O", "ful"]) != 100 + (i32)CliErrorKind::InvalidValue) { return 5; }
+    if (check(["build", "out", "--jobs", "99"]) != 100 + (i32)CliErrorKind::OutOfRange) { return 6; }
+    if (check(["biuld"]) != 100 + (i32)CliErrorKind::UnknownCommand) { return 7; }
+    if (check(["build", "out", "--jbos", "2"]) != 100 + (i32)CliErrorKind::UnknownOption) { return 8; }
+    if (check([]) != 100 + (i32)CliErrorKind::MissingCommand) { return 9; }
+    if (check(["--help"]) != 100 + (i32)CliErrorKind::Help) { return 10; }
+    if (check(["build", "out", "extra"]) != 100 + (i32)CliErrorKind::TooManyArguments) { return 11; }
+    if (check(["build", "out", "-t"]) != 100 + (i32)CliErrorKind::MissingValue) { return 12; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void options_flags_arrays_environment_and_messages() {
+        str source = """
+import std::cli;
+import std::sys;
+import std::text;
+import std::collections;
+
+enum Format { Json, PlainText }
+
+[Program(name: "tool", version: "2.1.0", description: "A test tool")]
+struct Options {
+    [Argument(rest: true, description: "Files to read")] array<str> files;
+    [Argument(shortName: "n")] bool number;
+    [Argument(shortName: "s", aliases: "squeeze")] bool squeezeBlank;
+    [Argument(shortName: "f")] Format format = Format::PlainText;
+    [Exclusive(group: "out"), Argument(shortName: "q")] bool quiet;
+    [Exclusive(group: "out")] bool loud;
+    [Argument(env: "DJINN_CLI_TEST_LEVEL")] u8 level = 3;
+    array<i32> ids;
+    bool color = true;
+}
+
+bool says(arr<str> arguments, str expected) {
+    result<commands<Options>, CliError> parsed = commands<Options>.parse(arguments);
+    if (parsed is Error error) {
+        unsafe {
+            string text = error.message();
+            str view = str.view((i8*)text.data, text.length);
+            if (view != expected) { Console.writeSync("got: {}\n", view); }
+            return view == expected;
+        }
+    }
+    return false;
+}
+
+i32 main() {
+    result<commands<Options>, CliError> parsed = commands<Options>.parse(["a", "-ns", "--ids", "1", "--ids=2", "--no-color", "--", "-x"]);
+    if (parsed is Ok given) {
+        if (given.value.files.length != 2u || given.value.ids.length != 2u) { return 1; }
+        unsafe {
+            if (given.value.files.get(1u) != "-x" || given.value.ids.get(1u) != 2) { return 2; }
+        }
+        if (!given.value.number || !given.value.squeezeBlank || given.value.color) { return 3; }
+        if (given.value.format != Format::PlainText || given.value.level != 3u) { return 4; }
+        if (given.program != "tool") { return 5; }
+    } else {
+        return 6;
+    }
+    if (!says(["-f", "jsn"], "invalid value 'jsn' for '--format': expected one of json, plain-text; did you mean 'json'?")) { return 7; }
+    if (!says(["--squeze"], "unknown option '--squeze'; did you mean '--squeeze'?")) { return 8; }
+    if (!says(["-q", "--loud"], "the argument '-q' cannot be used with '--loud'")) { return 9; }
+    if (!says(["--level", "256"], "the value '256' of '--level' is out of range: expected 0..=255")) { return 10; }
+    if (!says(["--version"], "tool 2.1.0\n")) { return 11; }
+    if (ProcessEnvironment.set("DJINN_CLI_TEST_LEVEL", "9") is Error e) { return 12; }
+    result<commands<Options>, CliError> from_environment = commands<Options>.parse(["--squeeze", "--format", "json"]);
+    if (from_environment is Ok found) {
+        if (found.value.level != 9u || found.value.format != Format::Json || !found.value.squeezeBlank) { return 13; }
+    } else {
+        return 14;
+    }
+    result<commands<Options>, CliError> help = commands<Options>.parse(["--help"]);
+    if (help is Error shown) {
+        if (shown.kind != CliErrorKind::Help || shown.exit_code() != 0) { return 15; }
+        if (!shown.text.contains("Usage: tool [OPTIONS] [FILES]...")) { return 16; }
+        if (!shown.text.contains("-f, --format <FORMAT>  [default: plain-text] [possible values: json, plain-text]")) { return 17; }
+        if (!shown.text.contains("[env: DJINN_CLI_TEST_LEVEL] [default: 3]")) { return 18; }
+        if (!shown.text.contains("-V, --version")) { return 19; }
+        return 0;
+    }
+    return 20;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void typed_main_receives_the_parsed_command_line() {
+        str source = """
+import std::cli;
+
+struct Options {
+    [Argument(index: 0)] i32 first;
+    i32 offset = 2;
+}
+
+i32 main(commands<Options> parsed) {
+    return parsed.value.first + parsed.value.offset;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(2));
+    }
+
+    [Test]
+    void main_with_other_parameters_is_an_error() {
+        str source = """
+i32 main(i32 count) {
+    return 0;
+}
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.MAIN_PARAMETERS).at(1, 1));
+    }
+
+    [Test]
+    void field_defaults_fill_initializers_and_attributes() {
+        str source = """
+struct Point { i32 x = 3; i32 y; f64 scale = 1.5; str name = "p"; }
+[Reflect]
+struct Mirror { i32 a = 5; i32 b; }
+attribute Tag { str name; i32 weight = 7; }
+[Reflect, Tag(name: "t")]
+struct Tagged { i32 n; }
+i32 main() {
+    Point p = { .y = 4 };
+    Point q = { .x = 10, .y = 1 };
+    if (p.name.length != 1u || p.scale != 1.5) { return 1; }
+    unsafe {
+        TypeInfoExt* ext = Reflection.ext(typeof(Mirror));
+        Mirror* defaults = (Mirror*)ext.defaults;
+        if (defaults.a != 5 || (ext.fields[0].flags & 2u) == 0u || (ext.fields[1].flags & 2u) != 0u) { return 2; }
+        Tag* tag = (Tag*)Reflection.ext(typeof(Tagged)).attrs[1].payload;
+        if (tag.weight != 7) { return 3; }
+    }
+    return p.x + p.y + q.x;
+}
+""";
+        Verify.source(source).runs(Expected.exit(17));
+    }
+
+    [Test]
+    void field_default_must_be_constant() {
+        str source = """
+i32 compute() { return 3; }
+struct Point { i32 x = compute(); }
+i32 main() { return 0; }
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.FIELD_DEFAULT_NOT_CONSTANT).at(2, 31));
+    }
+
+    [Test]
+    void generic_field_default_is_rejected() {
+        str source = """
+struct Box<T> { i32 count = 1; T value; }
+i32 main() { return 0; }
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.FIELD_DEFAULT_NOT_CONSTANT).at(1, 29));
+    }
+}

@@ -1,0 +1,209 @@
+import std::types;
+import std::text;
+import std::sys;
+
+namespace std::cli;
+
+// A command line parsed into T: a struct of arguments (one command) or a union whose variants hold commands (a
+// program with subcommands). 'i32 main(std::cli::commands<T> commands)' receives it already parsed; elsewhere use
+// commands<T>.parse(...) or commands<T>.from_process().
+[ReflectTypeArguments]
+struct commands<T> {
+    T value;
+    // the name of the program in the help ('tool')
+    str program;
+
+    // The arguments of this process. Help, version and usage errors are printed and end the process (with 0, 0
+    // and 2), so the result is always the parsed value.
+    public static unsafe commands<T> from_process() {
+        result<commands<T>, CliError> parsed = commands<T>.parse_process();
+        if (parsed is Error error) {
+            Process.exit(Cli.report(error));
+        }
+        return switch parsed {
+            Ok value -> value,
+            Error error -> commands<T>.unreachable(),
+        };
+    }
+
+    static unsafe commands<T> unreachable() {
+        T* empty = (T*)__djinn_alloc_zeroed(sizeof(T));
+        return { .value = empty[0], .program = "" };
+    }
+
+    public static unsafe result<commands<T>, CliError> parse_process() {
+        Arguments all = Arguments.all();
+        mut str program = "program";
+        if (all.get(0) is Value invoked) {
+            program = Cli.program_name(invoked);
+        }
+        i32 count = all.length() - 1;
+        str* tokens = (str*)__djinn_alloc_zeroed((u64)(count + 1) * (u64)sizeof(str));
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            if (all.get(i + 1) is Value token) {
+                tokens[i] = token;
+            }
+        }
+        return commands<T>.parse_tokens(program, tokens, count);
+    }
+
+    // The given arguments, without the program name.
+    public static unsafe result<commands<T>, CliError> parse(arr<str> arguments) {
+        return commands<T>.parse_tokens("program", (str*)arguments.data, (i32)arguments.length);
+    }
+
+    public static unsafe result<commands<T>, CliError> parse_named(str program, arr<str> arguments) {
+        return commands<T>.parse_tokens(program, (str*)arguments.data, (i32)arguments.length);
+    }
+
+    static unsafe result<commands<T>, CliError> parse_tokens(str program, str* given, i32 given_count) {
+        str* tokens = (str*)__djinn_alloc_zeroed((u64)(given_count + 1) * (u64)sizeof(str));
+        mut i32 count = 0;
+        mut i32 color = Cli.COLOR_AUTO;
+        mut bool passthrough = false;
+        for (mut i32 i = 0; i < given_count; i = i + 1) {
+            str token = given[i];
+            if (!passthrough && Cli.color_choice(token) >= 0) {
+                color = Cli.color_choice(token);
+                continue;
+            }
+            if (token == "--") {
+                passthrough = true;
+            }
+            tokens[count] = token;
+            count = count + 1;
+        }
+        CommandSpec* root = CliSpecs.root(typeof(T), program);
+        i8* buffer = (i8*)__djinn_alloc_zeroed((u64)sizeof(T));
+        CliParser parser = { .root = root, .tokens = tokens, .count = count, .position = 0, .color = Cli.colored(color, Terminal.STDOUT) };
+        mut CliError error = CliError.of(CliErrorKind::Io, "");
+        if (!parser.run(buffer, &error)) {
+            error.color = color;
+            return result::Error(error);
+        }
+        T* parsed = (T*)buffer;
+        return result::Ok({ .value = parsed[0], .program = root.name });
+    }
+}
+
+struct Cli {
+    public const i32 COLOR_AUTO = 0;
+    public const i32 COLOR_ALWAYS = 1;
+    public const i32 COLOR_NEVER = 2;
+
+    // Prints what a failed parse produced: help and version on the standard output, an error with the usage line on
+    // the standard error. Returns the exit code for it (0, or 2 for a usage error).
+    public static unsafe i32 report(CliError error) {
+        if (error.is_help()) {
+            Cli.write_text(Terminal.STDOUT, error.text);
+            return 0;
+        }
+        Cli.write_text(Terminal.STDERR, CliHelp.error_text(&error, Cli.colored(error.color, Terminal.STDERR)));
+        return error.exit_code();
+    }
+
+    public static unsafe void write_text(i32 descriptor, str text) {
+        write(descriptor, (void*)text.data, (u64)text.length);
+    }
+
+    public static bool colored(i32 mode, i32 descriptor) {
+        if (mode == Cli.COLOR_ALWAYS) {
+            return true;
+        }
+        if (mode == Cli.COLOR_NEVER) {
+            return false;
+        }
+        return Terminal.color_enabled(descriptor);
+    }
+
+    // '--color=always', '--color=never' or '--color=auto', understood by every program; -1 for anything else.
+    static i32 color_choice(str token) {
+        if (token == "--color=always") {
+            return Cli.COLOR_ALWAYS;
+        }
+        if (token == "--color=never") {
+            return Cli.COLOR_NEVER;
+        }
+        if (token == "--color=auto") {
+            return Cli.COLOR_AUTO;
+        }
+        return -1;
+    }
+
+    // 'C:\tools\tool.exe' -> 'tool', '/usr/bin/tool' -> 'tool'.
+    public static unsafe str program_name(str invoked) {
+        mut size start = 0u;
+        for (mut size i = 0u; i < invoked.length; i = i + 1u) {
+            if (invoked[i] == 47 || invoked[i] == 92) {
+                start = i + 1u;
+            }
+        }
+        mut str name = CliText.tail(invoked, start);
+        if (name.length > 4u && CliText.loosely_equal(CliText.tail(name, name.length - 4u), ".exe")) {
+            name = CliText.head(name, name.length - 4u);
+        }
+        if (name.length == 0u) {
+            return "program";
+        }
+        return name;
+    }
+}
+
+struct CliReport {
+    public static unsafe void warning(str name, str message) {
+        bool color = Terminal.color_enabled(Terminal.STDERR);
+        string_builder out = string_builder();
+        CliHelp.style(&out, color, 33, "warning:");
+        out.append(" '");
+        out.append(name);
+        out.append("' is deprecated: ");
+        out.append(message);
+        out.append("\n");
+        Cli.write_text(Terminal.STDERR, out.as_str());
+    }
+}
+
+// Asks for a missing required argument on a terminal: a list to pick from for an enum, a line otherwise.
+struct CliPrompt {
+    public static unsafe str ask(ArgSpec* arg) {
+        mut str question = arg.description;
+        if (question.length == 0u) {
+            question = arg.long_name;
+        }
+        bool color = Terminal.color_enabled(Terminal.STDOUT);
+        ValueSpec* value = arg.value;
+        if (color && value.kind == ValueKinds.ENUM && value.choices.variantCount <= 32u) {
+            mut SpectreSelect select = SpectreSelect.create();
+            for (mut i32 v = 0; v < (i32)value.choices.variantCount; v = v + 1) {
+                select.addOption(CliText.kebab(CliText.of_c(value.choices.variants[v].name)));
+            }
+            i8* text = (i8*)__djinn_alloc((u64)question.length + 1);
+            memcpy(text, (i8*)question.data, (u64)question.length);
+            text[question.length] = 0;
+            i32 picked = select.prompt(text);
+            select.destroy();
+            if (picked >= 0 && picked < (i32)value.choices.variantCount) {
+                return CliText.of_c(value.choices.variants[picked].name);
+            }
+            return "";
+        }
+        i8* answer = (i8*)__djinn_alloc_zeroed(1024);
+        mut i32 length = 0;
+        if (color) {
+            length = Spectre.promptInto(question, answer);
+        } else {
+            string_builder line = string_builder();
+            line.append(question);
+            line.append(": ");
+            Cli.write_text(Terminal.STDOUT, line.as_str());
+            length = __djinn_read_line(answer, 1023);
+        }
+        while (length > 0 && (answer[length - 1] == 10 || answer[length - 1] == 13)) {
+            length = length - 1;
+        }
+        if (length < 0) {
+            length = 0;
+        }
+        return str.view(answer, (size)length);
+    }
+}

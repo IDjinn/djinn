@@ -21,7 +21,8 @@ with parser changes), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `example
   warnings `E6012` (wraps where `throws(Overflow)` is listed), `E6013` (`--warn-overflow`: can panic) and `E6014`
   (nothing throws a listed `Overflow`; the type checker sets `FunctionInfo.raises_overflow`, so a new way to throw must
   set it) are in `semantic/checker/overflow_warnings.djinn`; their editor quick fixes in `djinn-lsp/src/features/overflow_fix.djinn`.
-- **Declarations**: structs (methods, properties, static methods, brace init), `enum`/`union` as tagged unions with
+- **Declarations**: structs (methods, properties, static methods, brace init, constant field defaults `i32 jobs = 4;`
+  that initializers and attribute uses fill in, `E3099`), `enum`/`union` as tagged unions with
   payloads, interfaces + `impl`, generics with `where` constraints (monomorphized), namespaces/`import`, type aliases,
   `extern "C"` blocks for FFI.
 - **Closures**: `fn(A, B) -> R` types and `(a, b) => expr` lambdas (captures copied or moved, read-only inside; a `fn`
@@ -34,7 +35,7 @@ with parser changes), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `example
 - **Mutability**: immutable by default, `mut` opts in. Pointer ops need `unsafe`.
 - **Platform code**: `[Platform(windows, web, desktop, mobile, native, ...)]` drops a declaration on other targets, and
   `name.<platform>.djinn` files replace `name.djinn` (`driver/project.djinn`, `Target.platform_rank`).
-- **Attributes**: `[Name(args)]`, mapped to LLVM function/parameter attributes (`ForceInline`, `Hot`, `Cold`, `Pure`,
+- **Attributes**: `[Name(args)]` (named arguments `name = x` or `name: x`), mapped to LLVM function/parameter attributes (`ForceInline`, `Hot`, `Cold`, `Pure`,
   `Restrict`, `Align`, `Unroll`, `Vectorize`, `Export`, ...). Unknown name is an error. `attribute X(targets);` declares new ones.
 - **Macros**: token templates expanded and re-parsed (`parser/parser_macros.djinn`), multi-rule, pattern matched
   (`expression`/`identifier`/`literal`/`type`/`block`/`statement`/`tokens` fragments, variadic `expression... xs` with
@@ -225,8 +226,14 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
   layer (see `std/filesystem/README.md`)
 - `sys/` — `console`, `io`, `debug` (assertions), `libc` (FFI: malloc, free, printf, memcpy, ...), `atomic`, `intrinsics`,
   `math`/`math_native` (`Math.sqrt`, ... foldable at compile time), `process`, `system` (panic hooks), `task`, `logger`,
-  `spectre` (terminal UI: tables, trees, spinners), and the typed platform APIs over `runtime/os.c` (`environment`,
+  `spectre` (terminal UI: tables, trees, spinners), `terminal` (`Terminal.is_tty`, `color_enabled` with NO_COLOR /
+  CLICOLOR_FORCE / TERM=dumb), and the typed platform APIs over `runtime/os.c` (`environment`,
   `arguments`, `handle`, `module`, `memory_region`, `thread`, `system_info`, `duration`, `os_error`)
+- `cli/` — typed command lines: `commands<T>` parses into a struct (one command) or a union of commands (groups nest),
+  driven by reflection; attributes `Program`, `Command`, `Argument` (index, env, stdin, count, rest, prompt, aliases,
+  deprecated), `Range`, `Exclusive`; field defaults are option defaults; `--help`/`--version` and errors with "did you
+  mean" suggestions, colored like Spectre when `Terminal.color_enabled`. `i32 main(std::cli::commands<T> c)` is
+  desugared by the parser (`parser_cli_main.djinn`) into a `main` that calls `commands<T>.from_process()`
 - `meta/tokens.djinn` — `Token`, `TokenStream`, `TokenClass` for procedural macros (`proc macro` / `proc attribute`)
 - `net/socket.djinn` — async sockets; `net/http.djinn` — `HttpClient` over `runtime/io_http.c` (the web targets use
   `fetch`: `runtime/js/std/net.djinn`, `runtime/web/djinn.js`); `util/` — `json` (document reader over the runtime parser), `version`
