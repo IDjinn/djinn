@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- `std::cli`: typed command lines. Commands are structs, a program with subcommands is a union of them (unions nest
+  into groups), and `i32 main(std::cli::commands<T> commands)` receives the parsed value (any other parameter list on
+  `main` is `E2015`). Fields are options named in kebab case; `[Argument(...)]` sets the name, short name,
+  description, position (`index`), environment variable (`env`), standard input (`stdin` on an `input` field),
+  counting flags (`count`, `-vvv`), the remaining values (`rest`), aliases, `hidden`, `deprecated` and `prompt`
+  (asks on a terminal). `optional<T>`, `array<T>`, enums, integers with their range, floats, `bool` (`--no-x`), `str`
+  and `string` are read; `[Range(min, max)]` and `[Exclusive(group)]` check values. `--help`, `help <command>` and
+  `--version` are automatic; errors say what was expected and suggest a close name ("did you mean 'build'?") and end
+  with code 2. Output uses Spectre's colors on a terminal and plain text otherwise (`NO_COLOR`, `CLICOLOR_FORCE`,
+  `--color=always|never|auto`). `commands<T>.parse([...])` parses a given list. Example: `examples/cli-tool`.
+- `std::sys::Terminal`: `is_tty`, `color_enabled` and `interactive`.
+- Struct field defaults: `str output = "build/";`. The value is a compile-time constant (`E3099`); an initializer or
+  an attribute use that leaves the field out gets it. Reflection marks the field (flag `2`) and
+  `TypeInfoExt.defaults` points to an instance with every default.
+- Attribute arguments can be named with `:` as well as `=` (`[Command(name: "build")]`).
+- `[ReflectTypeArguments]` on a generic struct reflects the type arguments of its instances and every type they reach.
+- A static member of a namespaced generic type: `std::cli::commands<T>.from_process()`.
+
 ## [0.10.0] - 2026-12-07
 
 ### Added

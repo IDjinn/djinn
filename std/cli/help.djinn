@@ -1,0 +1,296 @@
+import std::types;
+import std::text;
+import std::sys;
+
+namespace std::cli;
+
+// The help and error texts. With 'color' they carry the ANSI styles of Spectre; without it they are plain text (a
+// file, a pipe, NO_COLOR, TERM=dumb).
+[Platform(native)]
+struct CliHelp {
+    public static unsafe void style(string_builder* out, bool color, i32 code, str text) {
+        if (!color) {
+            out.append(text);
+            return;
+        }
+        out.append_byte(27);
+        out.append("[");
+        out.append_i64((i64)code);
+        out.append("m");
+        out.append(text);
+        out.append_byte(27);
+        out.append("[0m");
+    }
+
+    static unsafe void heading(string_builder* out, bool color, str text) {
+        if (color) {
+            out.append_byte(27);
+            out.append("[1;4m");
+            out.append(text);
+            out.append_byte(27);
+            out.append("[0m");
+        } else {
+            out.append(text);
+        }
+    }
+
+    public static unsafe str render(CommandSpec* command, bool color) {
+        string_builder out = string_builder();
+        CommandSpec* root = CliHelp.root_of(command);
+        if (command.description.length > 0u) {
+            out.append(command.description);
+            out.append("\n\n");
+        } else if (command == root && root.version.length > 0u) {
+            CliHelp.style(&out, color, Spectre.BOLD, root.name);
+            out.append(" ");
+            out.append(root.version);
+            out.append("\n\n");
+        }
+        CliHelp.heading(&out, color, "Usage:");
+        out.append(" ");
+        CliHelp.style(&out, color, Spectre.BOLD, CliSpecs.usage(command));
+        out.append("\n");
+        if (command.group) {
+            CliHelp.commands(&out, command, color);
+        } else {
+            CliHelp.arguments(&out, command, color);
+        }
+        CliHelp.options(&out, command, color);
+        return CliText.keep(&out);
+    }
+
+    public static CommandSpec* root_of(CommandSpec* command) {
+        mut CommandSpec* top = command;
+        while (top.parent != null) {
+            top = top.parent;
+        }
+        return top;
+    }
+
+    static unsafe void commands(string_builder* out, CommandSpec* group, bool color) {
+        mut i32 width = 4;
+        for (mut i32 c = 0; c < group.child_count; c = c + 1) {
+            CommandSpec* child = group.children[c];
+            i32 length = (i32)CliHelp.command_label(child).length;
+            if (!child.hidden && length > width) {
+                width = length;
+            }
+        }
+        out.append("\n");
+        CliHelp.heading(out, color, "Commands:");
+        out.append("\n");
+        for (mut i32 c = 0; c < group.child_count; c = c + 1) {
+            CommandSpec* child = group.children[c];
+            if (child.hidden) {
+                continue;
+            }
+            str label = CliHelp.command_label(child);
+            out.append("  ");
+            CliHelp.style(out, color, Spectre.FG_CYAN, label);
+            CliHelp.pad(out, width - (i32)label.length + 2);
+            out.append(child.description);
+            out.append("\n");
+        }
+        out.append("  ");
+        CliHelp.style(out, color, Spectre.FG_CYAN, "help");
+        CliHelp.pad(out, width - 4 + 2);
+        out.append("Print this message or the help of the given command\n");
+    }
+
+    static unsafe str command_label(CommandSpec* command) {
+        string_builder out = string_builder();
+        out.append(command.name);
+        if (command.short_name.length > 0u) {
+            out.append(", ");
+            out.append(command.short_name);
+        }
+        return CliText.keep(&out);
+    }
+
+    static unsafe void arguments(string_builder* out, CommandSpec* command, bool color) {
+        mut bool any = false;
+        mut i32 width = 0;
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (CliSpecs.positional(arg) && !arg.hidden) {
+                any = true;
+                i32 length = (i32)CliHelp.positional_label(arg).length;
+                if (length > width) {
+                    width = length;
+                }
+            }
+        }
+        if (!any) {
+            return;
+        }
+        out.append("\n");
+        CliHelp.heading(out, color, "Arguments:");
+        out.append("\n");
+        for (mut i32 place = 0; place < 64; place = place + 1) {
+            ArgSpec* arg = CliSpecs.positional_at(command, place);
+            if (arg == null) {
+                break;
+            }
+            if (!arg.hidden) {
+                CliHelp.row(out, command, arg, CliHelp.positional_label(arg), width, color);
+            }
+            if (arg.rest || arg.value.kind == ValueKinds.ARRAY) {
+                break;
+            }
+        }
+    }
+
+    static unsafe str positional_label(ArgSpec* arg) {
+        string_builder out = string_builder();
+        CliSpecs.placeholder(&out, arg);
+        return CliText.keep(&out);
+    }
+
+    static unsafe str option_label(ArgSpec* arg) {
+        string_builder out = string_builder();
+        if (arg.short_name.length > 0u) {
+            out.append("-");
+            out.append(arg.short_name);
+            out.append(", ");
+        } else {
+            out.append("    ");
+        }
+        out.append("--");
+        out.append(arg.long_name);
+        if (!arg.flag && !arg.count) {
+            out.append(" <");
+            out.append(arg.value_name);
+            out.append(">");
+            if (arg.value.kind == ValueKinds.ARRAY) {
+                out.append("...");
+            }
+        }
+        return CliText.keep(&out);
+    }
+
+    static unsafe void options(string_builder* out, CommandSpec* command, bool color) {
+        CommandSpec* root = CliHelp.root_of(command);
+        bool version = command == root && root.version.length > 0u;
+        mut i32 width = 10;
+        if (version) {
+            width = 13;
+        }
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (!CliSpecs.positional(arg) && !arg.hidden) {
+                i32 length = (i32)CliHelp.option_label(arg).length;
+                if (length > width) {
+                    width = length;
+                }
+            }
+        }
+        out.append("\n");
+        CliHelp.heading(out, color, "Options:");
+        out.append("\n");
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (CliSpecs.positional(arg) || arg.hidden) {
+                continue;
+            }
+            CliHelp.row(out, command, arg, CliHelp.option_label(arg), width, color);
+        }
+        out.append("  ");
+        CliHelp.style(out, color, Spectre.FG_CYAN, "-h, --help");
+        CliHelp.pad(out, width - 10 + 2);
+        out.append("Print help\n");
+        if (version) {
+            out.append("  ");
+            CliHelp.style(out, color, Spectre.FG_CYAN, "-V, --version");
+            CliHelp.pad(out, width - 13 + 2);
+            out.append("Print version\n");
+        }
+    }
+
+    static unsafe void row(string_builder* out, CommandSpec* command, ArgSpec* arg, str label, i32 width, bool color) {
+        out.append("  ");
+        CliHelp.style(out, color, Spectre.FG_CYAN, label);
+        string_builder details = string_builder();
+        CliHelp.details(&details, command, arg, color);
+        if (!details.is_empty()) {
+            CliHelp.pad(out, width - (i32)label.length + 2);
+            out.append(details.as_str());
+        }
+        out.append("
+");
+    }
+
+    static unsafe void details(string_builder* out, CommandSpec* command, ArgSpec* arg, bool color) {
+        out.append(arg.description);
+        mut bool spaced = arg.description.length > 0u;
+        if (arg.env.length > 0u) {
+            spaced = CliHelp.note(out, spaced, color, "env: ", arg.env);
+        }
+        if (arg.has_default && !arg.flag) {
+            TypeInfoExt* ext = Reflection.ext(command.type);
+            if (ext != null && ext.defaults != null) {
+                str shown = CliValues.show(arg.value, (i8*)ext.defaults + arg.offset);
+                if (shown.length > 0u) {
+                    spaced = CliHelp.note(out, spaced, color, "default: ", shown);
+                }
+            }
+        }
+        mut ValueSpec* value = arg.value;
+        if (value.kind == ValueKinds.OPTIONAL || value.kind == ValueKinds.ARRAY) {
+            value = value.inner;
+        }
+        if (value != null && value.kind == ValueKinds.ENUM) {
+            string_builder choices = string_builder();
+            CliValues.append_choices(&choices, value);
+            spaced = CliHelp.note(out, spaced, color, "possible values: ", choices.as_str());
+        }
+        if (arg.has_range) {
+            string_builder bounds = string_builder();
+            bounds.append_i64(arg.low);
+            bounds.append("..=");
+            bounds.append_i64(arg.high);
+            spaced = CliHelp.note(out, spaced, color, "range: ", bounds.as_str());
+        }
+        if (arg.deprecated.length > 0u) {
+            spaced = CliHelp.note(out, spaced, color, "deprecated: ", arg.deprecated);
+        }
+    }
+
+    static unsafe bool note(string_builder* out, bool spaced, bool color, str label, str value) {
+        if (spaced) {
+            out.append(" ");
+        }
+        string_builder text = string_builder();
+        text.append("[");
+        text.append(label);
+        text.append(value);
+        text.append("]");
+        CliHelp.style(out, color, Spectre.DIM, text.as_str());
+        return true;
+    }
+
+    static unsafe void pad(string_builder* out, i32 count) {
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            out.append(" ");
+        }
+    }
+
+    // 'error: ...' with the usage line and a pointer to --help, as written to the standard error stream.
+    public static unsafe str error_text(CliError* error, bool color) {
+        string_builder out = string_builder();
+        CliHelp.style(&out, color, 31, "error:");
+        out.append(" ");
+        string message = error.message();
+        out.append(str.view((i8*)message.data, message.length));
+        out.append("\n");
+        if (error.usage.length > 0u) {
+            out.append("\n");
+            CliHelp.heading(&out, color, "Usage:");
+            out.append(" ");
+            CliHelp.style(&out, color, Spectre.BOLD, error.usage);
+            out.append("\n\nFor more information, try '");
+            CliHelp.style(&out, color, Spectre.BOLD, "--help");
+            out.append("'.\n");
+        }
+        return CliText.keep(&out);
+    }
+}

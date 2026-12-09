@@ -1,0 +1,518 @@
+import std::types;
+import std::text;
+
+namespace std::cli;
+
+// What kind of value an argument holds, and how its bytes are laid out.
+[Platform(native)]
+struct ValueKinds {
+    public const i32 UNSUPPORTED = 0;
+    public const i32 SIGNED = 1;
+    public const i32 UNSIGNED = 2;
+    public const i32 FLOAT = 3;
+    public const i32 BOOL = 4;
+    public const i32 STR = 5;
+    public const i32 STRING = 6;
+    public const i32 ENUM = 7;
+    public const i32 OPTIONAL = 8;
+    public const i32 ARRAY = 9;
+    public const i32 INPUT = 10;
+
+    // a union keeps its i32 tag first and its payloads from this offset
+    public const i32 PAYLOAD_START = 8;
+}
+
+[Platform(native)]
+struct ValueSpec {
+    i32 kind;
+    i32 size;
+    TypeInfo* type;
+    // the value of an optional, the element of an array
+    ValueSpec* inner;
+    EnumInfo* choices;
+    // optional: the tag of Value and where its payload starts
+    i64 some_tag;
+    i32 payload;
+    // array: the offsets of its fields
+    i32 data_offset;
+    i32 length_offset;
+    i32 capacity_offset;
+    i32 source_offset;
+}
+
+[Platform(native)]
+struct ArgSpec {
+    str field;
+    str long_name;
+    str short_name;
+    str description;
+    str env;
+    str value_name;
+    str aliases;
+    str deprecated;
+    str group;
+    i32 index;
+    i32 offset;
+    ValueSpec* value;
+    bool required;
+    bool flag;
+    bool count;
+    bool rest;
+    bool stdin;
+    bool hidden;
+    bool prompt;
+    bool has_default;
+    bool has_range;
+    i64 low;
+    i64 high;
+    // the values seen on the command line ("true"/"false" for a flag, one "" per occurrence of a counter)
+    str* raw;
+    i32 raw_count;
+    i32 raw_capacity;
+    // how the argument was named the first time it was seen ('-t', '--target', '<OUTPUT>')
+    str seen_as;
+}
+
+[Platform(native)]
+struct CommandSpec {
+    str name;
+    str short_name;
+    str description;
+    str aliases;
+    bool hidden;
+    bool group;
+    TypeInfo* type;
+    // a command: its arguments; a group: its commands
+    ArgSpec** args;
+    i32 arg_count;
+    CommandSpec** children;
+    i32 child_count;
+    // inside a group: the tag of its variant and where the payload starts in the group's value
+    i64 tag;
+    i32 payload;
+    CommandSpec* parent;
+    // the root only
+    str version;
+}
+
+[Platform(native)]
+struct CliTypes {
+    // A reflected type by its id: the scalars are looked up first, then the types registered by reflection.
+    public static unsafe TypeInfo* by_id(i32 id) {
+        TypeInfo* scalar = CliTypes.scalar(id, "");
+        if (scalar != null) {
+            return scalar;
+        }
+        for (mut i32 i = 0; i < Reflection.type_count(); i = i + 1) {
+            TypeInfo* candidate = Reflection.type_at(i);
+            if (candidate.id == id) {
+                return candidate;
+            }
+        }
+        return (TypeInfo*)0;
+    }
+
+    public static unsafe TypeInfo* by_name(str name) {
+        TypeInfo* scalar = CliTypes.scalar(0, name);
+        if (scalar != null) {
+            return scalar;
+        }
+        for (mut i32 i = 0; i < Reflection.type_count(); i = i + 1) {
+            TypeInfo* candidate = Reflection.type_at(i);
+            if (CliText.of_c(candidate.name) == name) {
+                return candidate;
+            }
+        }
+        return (TypeInfo*)0;
+    }
+
+    static unsafe TypeInfo* scalar(i32 id, str name) {
+        for (mut i32 i = 0; i < 13; i = i + 1) {
+            TypeInfo* candidate = CliTypes.scalar_at(i);
+            if ((name.length == 0u && candidate.id == id) || (name.length > 0u && CliText.of_c(candidate.name) == name)) {
+                return candidate;
+            }
+        }
+        return (TypeInfo*)0;
+    }
+
+    static TypeInfo* scalar_at(i32 index) {
+        switch (index) {
+            case 0: return typeof(bool);
+            case 1: return typeof(i8);
+            case 2: return typeof(i16);
+            case 3: return typeof(i32);
+            case 4: return typeof(i64);
+            case 5: return typeof(u8);
+            case 6: return typeof(u16);
+            case 7: return typeof(u32);
+            case 8: return typeof(u64);
+            case 9: return typeof(f32);
+            case 10: return typeof(f64);
+            case 11: return typeof(str);
+            default: return typeof(string);
+        }
+    }
+
+    public static unsafe ValueSpec* value_of(TypeInfo* type) {
+        ValueSpec* spec = (ValueSpec*)__djinn_alloc_zeroed(sizeof(ValueSpec));
+        if (type == null) {
+            return spec;
+        }
+        spec.type = type;
+        spec.size = type.size;
+        str name = CliText.of_c(type.name);
+        if (type.id == typeof(bool).id) {
+            spec.kind = ValueKinds.BOOL;
+        } else if (type.id == typeof(str).id) {
+            spec.kind = ValueKinds.STR;
+        } else if (type.id == typeof(string).id) {
+            spec.kind = ValueKinds.STRING;
+        } else if (name == "std::cli::input") {
+            spec.kind = ValueKinds.INPUT;
+        } else if (type.kind == 0) {
+            spec.kind = ValueKinds.SIGNED;
+        } else if (type.kind == 4) {
+            spec.kind = ValueKinds.UNSIGNED;
+        } else if (type.kind == 1) {
+            spec.kind = ValueKinds.FLOAT;
+        } else if (type.kind == 7) {
+            spec.choices = Reflection.enumeration(type);
+            if (spec.choices != null) {
+                spec.kind = ValueKinds.ENUM;
+            }
+        } else if (type.kind == 8 && CliText.starts_with(name, "std::types::optional<")) {
+            EnumInfo* variants = Reflection.enumeration(type);
+            if (variants != null) {
+                VariantInfo* some = Reflection.variant_named(variants, "Value");
+                if (some != null && some.payloadCount == 1u) {
+                    spec.kind = ValueKinds.OPTIONAL;
+                    spec.some_tag = some.value;
+                    spec.payload = ValueKinds.PAYLOAD_START + (i32)some.payloadOffsets[0];
+                    spec.inner = CliTypes.value_of(CliTypes.by_id(some.payloadTypeIds[0]));
+                }
+            }
+        } else if (type.kind == 3 && CliText.starts_with(name, "std::collections::array<")) {
+            CliTypes.array_layout(spec, type, name);
+        }
+        return spec;
+    }
+
+    static unsafe void array_layout(ValueSpec* spec, TypeInfo* type, str name) {
+        TypeInfoExt* ext = Reflection.ext(type);
+        if (ext == null) {
+            return;
+        }
+        size start = 24u;
+        str element = str.view((i8*)name.data + start, name.length - start - 1u);
+        spec.inner = CliTypes.value_of(CliTypes.by_name(element));
+        FieldInfo* data = Reflection.field(ext, "data");
+        FieldInfo* length = Reflection.field(ext, "length");
+        FieldInfo* capacity = Reflection.field(ext, "capacity");
+        FieldInfo* source = Reflection.field(ext, "source");
+        if (data == null || length == null || capacity == null || source == null) {
+            return;
+        }
+        spec.data_offset = (i32)data.offset;
+        spec.length_offset = (i32)length.offset;
+        spec.capacity_offset = (i32)capacity.offset;
+        spec.source_offset = (i32)source.offset;
+        spec.kind = ValueKinds.ARRAY;
+    }
+
+    public static unsafe AttributeInfo* attribute(AttributeInfo* attrs, u8 count, i8* name) {
+        for (mut i32 i = 0; i < (i32)count; i = i + 1) {
+            if (Reflection.same(attrs[i].name, name)) {
+                return &attrs[i];
+            }
+        }
+        return (AttributeInfo*)0;
+    }
+
+    public static unsafe AttributeInfo* type_attribute(TypeInfo* type, i8* name) {
+        TypeInfoExt* ext = Reflection.ext(type);
+        if (ext == null) {
+            return (AttributeInfo*)0;
+        }
+        return CliTypes.attribute(ext.attrs, ext.attrCount, name);
+    }
+}
+
+[Platform(native)]
+struct CliSpecs {
+    // The command tree of a reflected type: a union of commands becomes a group, a struct a single command.
+    public static unsafe CommandSpec* root(TypeInfo* type, str program) {
+        CommandSpec* root = CliSpecs.node_of(type, program);
+        AttributeInfo* about = CliTypes.type_attribute(type, "Program");
+        if (about != null) {
+            Program* info = (Program*)about.payload;
+            if (info.name.length > 0u) {
+                root.name = info.name;
+            }
+            if (info.description.length > 0u) {
+                root.description = info.description;
+            }
+            root.version = info.version;
+        }
+        if (root.name.length == 0u) {
+            root.name = program;
+        }
+        return root;
+    }
+
+    static unsafe CommandSpec* node_of(TypeInfo* type, str fallback) {
+        CommandSpec* spec = (CommandSpec*)__djinn_alloc_zeroed(sizeof(CommandSpec));
+        spec.type = type;
+        spec.name = fallback;
+        AttributeInfo* named = CliTypes.type_attribute(type, "Command");
+        if (named != null) {
+            Command* info = (Command*)named.payload;
+            if (info.name.length > 0u) {
+                spec.name = info.name;
+            }
+            spec.short_name = info.shortName;
+            spec.description = info.description;
+            spec.aliases = info.aliases;
+            spec.hidden = info.hidden;
+        }
+        if (type.kind == 8) {
+            CliSpecs.fill_group(spec, type);
+        } else {
+            CliSpecs.fill_command(spec, type);
+        }
+        return spec;
+    }
+
+    static unsafe void fill_group(CommandSpec* spec, TypeInfo* type) {
+        spec.group = true;
+        EnumInfo* variants = Reflection.enumeration(type);
+        if (variants == null) {
+            return;
+        }
+        spec.children = (CommandSpec**)__djinn_alloc_zeroed((u64)variants.variantCount * 8 + 8);
+        for (mut i32 v = 0; v < (i32)variants.variantCount; v = v + 1) {
+            VariantInfo* variant = &variants.variants[v];
+            if (variant.payloadCount != 1u) {
+                continue;
+            }
+            TypeInfo* payload = CliTypes.by_id(variant.payloadTypeIds[0]);
+            if (payload == null || (payload.kind != 3 && payload.kind != 8)) {
+                continue;
+            }
+            CommandSpec* child = CliSpecs.node_of(payload, CliText.kebab(CliText.of_c(variant.name)));
+            child.tag = variant.value;
+            child.payload = ValueKinds.PAYLOAD_START + (i32)variant.payloadOffsets[0];
+            child.parent = spec;
+            spec.children[spec.child_count] = child;
+            spec.child_count = spec.child_count + 1;
+        }
+    }
+
+    static unsafe void fill_command(CommandSpec* spec, TypeInfo* type) {
+        TypeInfoExt* ext = Reflection.ext(type);
+        if (ext == null) {
+            return;
+        }
+        spec.args = (ArgSpec**)__djinn_alloc_zeroed((u64)ext.fieldCount * 8 + 8);
+        for (mut i32 f = 0; f < (i32)ext.fieldCount; f = f + 1) {
+            FieldInfo* field = &ext.fields[f];
+            ArgSpec* arg = CliSpecs.argument_of(field);
+            spec.args[spec.arg_count] = arg;
+            spec.arg_count = spec.arg_count + 1;
+        }
+    }
+
+    static unsafe ArgSpec* argument_of(FieldInfo* field) {
+        ArgSpec* arg = (ArgSpec*)__djinn_alloc_zeroed(sizeof(ArgSpec));
+        arg.field = CliText.of_c(field.name);
+        arg.long_name = CliText.kebab(arg.field);
+        arg.offset = (i32)field.offset;
+        arg.index = -1;
+        arg.has_default = (field.flags & 2u) != 0u;
+        arg.value = CliTypes.value_of(CliTypes.by_id(field.typeId));
+        AttributeInfo* about = CliTypes.attribute(field.attrs, field.attrCount, "Argument");
+        if (about != null) {
+            Argument* info = (Argument*)about.payload;
+            if (info.name.length > 0u) {
+                arg.long_name = info.name;
+            }
+            arg.short_name = info.shortName;
+            arg.description = info.description;
+            arg.index = info.index;
+            arg.env = info.env;
+            arg.stdin = info.stdin;
+            arg.count = info.count;
+            arg.rest = info.rest;
+            arg.aliases = info.aliases;
+            arg.hidden = info.hidden;
+            arg.deprecated = info.deprecated;
+            arg.prompt = info.prompt;
+            arg.value_name = info.valueName;
+        }
+        AttributeInfo* range = CliTypes.attribute(field.attrs, field.attrCount, "Range");
+        if (range != null) {
+            Range* bounds = (Range*)range.payload;
+            arg.has_range = true;
+            arg.low = bounds.min;
+            arg.high = bounds.max;
+        }
+        AttributeInfo* exclusive = CliTypes.attribute(field.attrs, field.attrCount, "Exclusive");
+        if (exclusive != null) {
+            Exclusive* grouped = (Exclusive*)exclusive.payload;
+            arg.group = grouped.group;
+        }
+        i32 kind = arg.value.kind;
+        arg.flag = kind == ValueKinds.BOOL;
+        if (arg.value_name.length == 0u) {
+            if (arg.index >= 0) {
+                arg.value_name = CliText.shout(arg.long_name);
+            } else {
+                arg.value_name = CliText.shout(arg.long_name);
+            }
+        }
+        arg.required = !arg.has_default && !arg.flag && !arg.count && !arg.rest && kind != ValueKinds.OPTIONAL && kind != ValueKinds.ARRAY && !(kind == ValueKinds.INPUT && arg.stdin);
+        return arg;
+    }
+
+    public static bool positional(ArgSpec* arg) {
+        return arg.index >= 0 || arg.rest;
+    }
+
+    public static unsafe ArgSpec* positional_at(CommandSpec* command, i32 place) {
+        mut ArgSpec* found = (ArgSpec*)0;
+        mut i32 seen = 0;
+        for (mut i32 index = 0; index < 64; index = index + 1) {
+            for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+                ArgSpec* arg = command.args[a];
+                if (arg.index == index && !arg.rest) {
+                    if (seen == place) {
+                        return arg;
+                    }
+                    seen = seen + 1;
+                }
+            }
+        }
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (arg.rest || (arg.index >= 0 && arg.value.kind == ValueKinds.ARRAY)) {
+                found = arg;
+            }
+        }
+        return found;
+    }
+
+    // The usage line: 'tool build [OPTIONS] <OUTPUT> [FILES]...'.
+    public static unsafe str usage(CommandSpec* command) {
+        string_builder out = string_builder();
+        CliSpecs.path(&out, command);
+        if (command.group) {
+            out.append(" <COMMAND>");
+            return CliText.keep(&out);
+        }
+        mut bool options = false;
+        for (mut i32 a = 0; a < command.arg_count; a = a + 1) {
+            ArgSpec* arg = command.args[a];
+            if (!CliSpecs.positional(arg) && !arg.hidden) {
+                options = true;
+            }
+        }
+        if (options) {
+            out.append(" [OPTIONS]");
+        }
+        for (mut i32 place = 0; place < 64; place = place + 1) {
+            ArgSpec* arg = CliSpecs.positional_at(command, place);
+            if (arg == null) {
+                break;
+            }
+            out.append(" ");
+            CliSpecs.placeholder(&out, arg);
+            if (arg.rest || arg.value.kind == ValueKinds.ARRAY) {
+                break;
+            }
+        }
+        return CliText.keep(&out);
+    }
+
+    public static unsafe void placeholder(string_builder* out, ArgSpec* arg) {
+        if (arg.required) {
+            out.append("<");
+            out.append(arg.value_name);
+            out.append(">");
+        } else {
+            out.append("[");
+            out.append(arg.value_name);
+            out.append("]");
+        }
+        if (arg.rest || arg.value.kind == ValueKinds.ARRAY) {
+            out.append("...");
+        }
+    }
+
+    public static unsafe void path(string_builder* out, CommandSpec* command) {
+        if (command.parent != null) {
+            CliSpecs.path(out, command.parent);
+            out.append(" ");
+        }
+        out.append(command.name);
+    }
+
+    public static unsafe str display_name(ArgSpec* arg) {
+        string_builder out = string_builder();
+        if (CliSpecs.positional(arg)) {
+            out.append("<");
+            out.append(arg.value_name);
+            out.append(">");
+        } else {
+            out.append("--");
+            out.append(arg.long_name);
+        }
+        return CliText.keep(&out);
+    }
+
+    // The alias in the comma separated list that is close to 'typed', empty when none is.
+    public static unsafe str close_alias(str aliases, str typed) {
+        mut size start = 0u;
+        for (mut size i = 0u; i <= aliases.length; i = i + 1u) {
+            if (i == aliases.length || aliases[i] == 44) {
+                mut size from = start;
+                while (from < i && aliases[from] == 32) {
+                    from = from + 1u;
+                }
+                if (i > from) {
+                    str alias = str.view((i8*)aliases.data + from, i - from);
+                    if (CliText.close(typed, alias)) {
+                        return alias;
+                    }
+                }
+                start = i + 1u;
+            }
+        }
+        return "";
+    }
+
+    // Whether 'name' is one of the comma separated aliases.
+    public static bool has_alias(str aliases, str name) {
+        mut size start = 0u;
+        for (mut size i = 0u; i <= aliases.length; i = i + 1u) {
+            if (i == aliases.length || aliases[i] == 44) {
+                mut size from = start;
+                while (from < i && aliases[from] == 32) {
+                    from = from + 1u;
+                }
+                if (i - from == name.length && i > from) {
+                    mut bool same = true;
+                    for (mut size k = 0u; k < name.length; k = k + 1u) {
+                        if (aliases[from + k] != name[k]) {
+                            same = false;
+                        }
+                    }
+                    if (same) {
+                        return true;
+                    }
+                }
+                start = i + 1u;
+            }
+        }
+        return false;
+    }
+}

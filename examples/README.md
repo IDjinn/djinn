@@ -6,6 +6,7 @@ under [`libs/`](../libs), which have to be built first (the READMEs below show h
 | Example | What it shows | Platform |
 |---|---|---|
 | [bank-uow](bank-uow/README.md) | Invariants, contracts, units of work and atomic regions | any |
+| [cli-tool](cli-tool/README.md) | A typed command line with `std::cli`: commands, options, enums, env, stdin | any |
 | [ui-showcase](ui-showcase) | UI components rendered to HTML, with tests | any |
 | [ui-native](ui-native) | Native window with forms, routing and theming | Windows |
 | [showcase](showcase/README.md) | One front end as a native window and as a web page | Windows, web |
