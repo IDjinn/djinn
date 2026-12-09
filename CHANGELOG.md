@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
 ### Added
 
 - `std::cli`: typed command lines. Commands are structs, a program with subcommands is a union of them (unions nest
