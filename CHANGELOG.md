@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Added
+
+- `std::net::HttpServer<H>`: an HTTP/1.1 server over `Socket`. A handler implements `HttpHandler`
+  (`task<HttpServerResponse> handle(HttpServerRequest request)`); each connection runs on its own task. Persistent
+  connections, pipelining, `Content-Length` and chunked request bodies, `Expect: 100-continue`, `Date`, `HEAD`.
+  `HttpServerOptions` defaults to `127.0.0.1` with limits on: header bytes and count (`431`), body size (`413`), request
+  and idle timeouts, requests per connection. Malformed requests get `400`, other transfer codings `501`, other
+  versions `505`. `HttpServerResponse.set_header` refuses CR/LF (header injection) and the headers the server writes.
+- `std::net::HttpStatus` (the RFC 9110 status codes, the value is the code) and `HttpStatuses.reason`/`is_success`/...;
+  `std::net::Url` (`encode_component`, `decode`, `query_value`).
+- `Socket.open()` and `Socket.try_accept()` (no assert), `send_all`, `local_port` (after binding port 0) and `shutdown`.
+- `std::sys::Instant` (monotonic clock, microseconds; `now`, `elapsed`, `since`, `plus`, comparisons) and
+  `Clock.unix_millis`; `Duration` gets `<`, `<=`, `>`, `>=`, `+` and `-`. Runtime: `__djinn_monotonic_us`.
+- `Hash.hmac_sha256`/`hmac_sha256_hex` (RFC 2104, checked against RFC 4231) and `Hash.same_bytes`, a comparison whose
+  time depends only on the lengths.
+- `std::util::JsonWriter` (RFC 8259 escaping, compact or indented, non-finite floats as `null`) and
+  `Json.key_at`/`Json.value_at` to walk the members of an object.
+- `std::format::xml_writer` and `xml_reader` (XML 1.0 pull reader: entities, CDATA, error line and column). Document
+  type declarations are skipped and never read, so no external entity or entity expansion.
+- `djinnc/WEB_API.md`: the design of the planned `std::web` API framework (controllers, typed responses, static
+  reflection, static DI).
+
+### Fixed
+
+- `Socket.connect`, `send`, `recv` and `accept` no longer wait forever when the runtime call fails at once.
+
 ## [0.11.0] - 2026-12-09
 
 ### Added

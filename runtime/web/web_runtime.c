@@ -1154,6 +1154,7 @@ void __djinn_link_debug_support(void) {}
 int64_t __djinn_unix_timestamp_ms(void) { return (int64_t)web_unix_ms(); }
 int64_t __djinn_monotonic_ms(void) { return (int64_t)web_now_ms(); }
 int64_t __djinn_monotonic_precise_ms(void) { return (int64_t)web_now_ms(); }
+int64_t __djinn_monotonic_us(void) { return (int64_t)(web_now_ms() * 1000.0); }
 int64_t __djinn_now_us(void) { return (int64_t)(web_now_ms() * 1000.0); }
 
 // ── Scheduler ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1657,6 +1658,8 @@ FAIL_I64(__djinn_socket_create, void)
 FAIL_I64(__djinn_socket_close, int64_t s)
 FAIL_I64(__djinn_socket_bind, int64_t s, const char* a, int32_t p)
 FAIL_I64(__djinn_socket_listen, int64_t s, int32_t b)
+FAIL_I64(__djinn_socket_local_port, int64_t s)
+FAIL_I64(__djinn_socket_shutdown, int64_t s)
 FAIL_I64(__djinn_async_accept, int64_t s, int64_t* o, void* c)
 FAIL_I64(__djinn_async_connect, int64_t s, const char* a, int32_t p, int64_t* o, void* c)
 FAIL_I64(__djinn_async_send, int64_t s, void* b, int64_t n, int64_t* o, void* c)
