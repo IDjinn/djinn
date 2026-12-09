@@ -22,7 +22,7 @@ implemented): `djinnc/GUARANTEES.md`, `djinnc/WEB_API.md` (the `std::web` API fr
   warnings `E6012` (wraps where `throws(Overflow)` is listed), `E6013` (`--warn-overflow`: can panic) and `E6014`
   (nothing throws a listed `Overflow`; the type checker sets `FunctionInfo.raises_overflow`, so a new way to throw must
   set it) are in `semantic/checker/overflow_warnings.djinn`; their editor quick fixes in `djinn-lsp/src/features/overflow_fix.djinn`.
-- **Declarations**: structs (methods, properties, static methods, brace init, constant field defaults `i32 jobs = 4;`
+- **Declarations**: structs (methods, properties, static methods, brace init, compile-time field defaults `i32 jobs = 4;`, `Duration t = Duration.from_seconds(30);`
   that initializers and attribute uses fill in, `E3099`), `enum`/`union` as tagged unions with
   payloads, interfaces + `impl`, generics with `where` constraints (monomorphized), namespaces/`import`, type aliases,
   `extern "C"` blocks for FFI.
