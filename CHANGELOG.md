@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- `fuzz/`: targets `memory` (heap, arena, pool, `shared`/`owner` and stack arrays), `collections` (every
+  `std::collections` container and `Sorting` against a reference, with a leak check) and `strings` (`str`/`string`,
+  `std::text` searching, splitting, building and interning, `ByteSearch`, number formatting and interpolation).
+
+### Fixed
+
+- `allocator.resize` over an arena copied the old size into the new block when shrinking, writing past its end; it
+  copies only the bytes both sizes cover (found by the `memory` fuzz target).
+
+### Changed
+
+- `fuzz/host`: after steal time (a burstable machine out of CPU credits) the supervisor holds the low CPU budget for 15
+  minutes, doubling up to 4 hours while it repeats, instead of going back to high after a minute.
+
 ## [0.13.0] - 2026-12-09
 
 ### Added
