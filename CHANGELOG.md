@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
 ### Added
 
 - `std::net::HttpServer<H>`: an HTTP/1.1 server over `Socket`. A handler implements `HttpHandler`
