@@ -39,6 +39,9 @@ DEFAULTS = {
     "other_busy": 0.10,
     "steal_busy": 0.10,
     "quiet_seconds": 60,
+    "steal_hold_minutes": 15,
+    "steal_hold_max_minutes": 240,
+    "steal_reset_minutes": 60,
     "tick_seconds": 5,
     "max_parallel": 2,
     "memory_mb": 320,
@@ -161,6 +164,9 @@ class Supervisor:
         self.targets = {}
         self.applied_cpus = {}
         self.memory_hold_until = 0.0
+        self.high_since = None
+        self.steal_hold_until = 0.0
+        self.steal_hold = 0.0
 
     # --- image and containers -------------------------------------------------------------------------------------
 
@@ -249,17 +255,23 @@ class Supervisor:
         config = self.config
         now = time.monotonic()
         if sample is not None:
-            busy = sample["other"] > self.cpus * config["other_busy"] or sample["steal"] > config["steal_busy"]
+            stolen = sample["steal"] > config["steal_busy"]
+            busy = sample["other"] > self.cpus * config["other_busy"] or stolen
             if busy:
                 if self.mode != "low":
-                    log(f"low: other work {sample['other']:.2f} CPU, steal {sample['steal']:.0%}")
+                    reason = f"low: other work {sample['other']:.2f} CPU, steal {sample['steal']:.0%}"
+                    if stolen:
+                        reason += self.hold_for_steal(now)
+                    log(reason)
                 self.mode = "low"
+                self.high_since = None
                 self.quiet_since = None
             elif self.quiet_since is None:
                 self.quiet_since = now
-            elif self.mode == "low" and now - self.quiet_since >= config["quiet_seconds"]:
+            elif self.mode == "low" and now - self.quiet_since >= config["quiet_seconds"] and now >= self.steal_hold_until:
                 log(f"high: other work {sample['other']:.2f} CPU for {config['quiet_seconds']} s")
                 self.mode = "high"
+                self.high_since = now
         budget = self.cpus * (config["cpu_high"] if self.mode == "high" else config["cpu_low"])
         slots = max(1, min(config["max_parallel"], int(budget + 0.999))) if self.mode == "high" else 1
         available = memory_available_mb()
@@ -276,6 +288,19 @@ class Supervisor:
         elif slots > running and available < config["min_available_mb"] + config["memory_mb"]:
             slots = max(1, running)
         return budget, slots
+
+    def hold_for_steal(self, now):
+        """Steal time is the hypervisor taking the CPU back: on a burstable instance the CPU credits ran out, and running
+        high again as soon as it stops only spends what has just been earned. Stay low for a hold that doubles each time
+        (up to steal_hold_max_minutes) and starts over once a high stretch lasted steal_reset_minutes."""
+        config = self.config
+        lasted = now - self.high_since if self.high_since is not None else 0.0
+        if self.steal_hold == 0.0 or lasted >= config["steal_reset_minutes"] * 60:
+            self.steal_hold = config["steal_hold_minutes"] * 60
+        else:
+            self.steal_hold = min(self.steal_hold * 2, config["steal_hold_max_minutes"] * 60)
+        self.steal_hold_until = now + self.steal_hold
+        return f" (CPU credits): low for {self.steal_hold / 60:.0f} min"
 
     def schedule(self, budget, slots):
         rotate = time.monotonic() - self.last_rotation >= self.config["rotate_minutes"] * 60

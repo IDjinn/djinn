@@ -61,7 +61,9 @@ runs as the systemd service `djinn-fuzz` (`sudo bash fuzz/host/install.sh`, conf
   fork mode, so a crash, timeout or out-of-memory input is saved and fuzzing goes on.
 - CPU: up to `cpu_high` (80%) of the machine while other work uses less than `other_busy` (10%) of it, `cpu_low` (10%)
   as soon as it uses more or the hypervisor steals time (a burstable instance out of credits); back to high after
-  `quiet_seconds` of quiet. The budget is split between the running containers with `docker update --cpus`.
+  `quiet_seconds` of quiet. A drop caused by steal time holds low for `steal_hold_minutes` (15), doubled on each new
+  drop up to `steal_hold_max_minutes` (240) and back to 15 once a high stretch lasted `steal_reset_minutes` (60), so
+  the credits build up again instead of being spent as soon as they come back. The budget is split between the running containers with `docker update --cpus`.
 - Memory: a second fuzzer starts only when the machine keeps `min_available_mb` available; below that they are stopped.
 - The targets take turns by weight every `rotate_minutes`; the image is pulled every `update_hours`.
 - A new input in `crashes/` is replayed in a fresh container; one that fails alone is minimized, given a signature
