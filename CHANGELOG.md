@@ -49,6 +49,8 @@
 ### Fixed
 
 - `Socket.connect`, `send`, `recv` and `accept` no longer wait forever when the runtime call fails at once.
+- An unknown escape in a char literal (`'\b'`, `'\f'`) is error E1004, as it already was in strings; it used to be read
+  as the letter after the backslash.
 
 ## [0.11.0] - 2026-12-09
 
