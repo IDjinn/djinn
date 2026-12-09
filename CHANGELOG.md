@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `djinnc new --target=server` (a minimal `std::net::HttpServer`) and `--target=api` (login with HMAC signed tokens, protected routes, JSON bodies and replies, in-memory notes). Both read `--port`, `--address` (and for `api` `--secret`, `--admin-password`, `--token-minutes`, also from `PORT`, `API_SECRET`, `API_ADMIN_PASSWORD`) with `std::cli`.
+
+### Changed
+
+- `djinn-scaffold` (`djinnc new|init|doctor`) reads its command line with `std::cli`: `--help` per command, typo suggestions, and exit code 2 for unknown options.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
