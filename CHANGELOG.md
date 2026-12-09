@@ -28,9 +28,10 @@
 - `clamp(low, high)` on every integer and float type, next to `min` and `max`.
 - `Hash.hmac_sha256`/`hmac_sha256_hex` (RFC 2104, checked against RFC 4231). SHA-256 and HMAC wipe their state, padded
   key and intermediate hashes before releasing them.
-- `std::security::SecureMemory`: `wipe` (zeroing the optimizer may not remove) and `constant_time_equals` (time
-  depends only on the lengths), in the C runtime behind a compiler barrier (`runtime/secure.c`:
-  `SecureZeroMemory`/`explicit_bzero`). Issue #291 tracks a barrier intrinsic to write such code in Djinn.
+- `std::security::SecureMemory`: `wipe` (zeroing the optimizer may not remove) and
+  `constant_time_equals(expected, received)` (time depends only on the received length, even when the lengths differ),
+  in the C runtime behind a compiler barrier and never inlined (`runtime/secure.c`: `SecureZeroMemory`/
+  `explicit_bzero`). Issue #291 tracks a barrier intrinsic to write such code in Djinn.
 - `std::util::JsonWriter` (RFC 8259 escaping, compact or indented, non-finite floats as `null`), `JsonReader` (a pull
   reader: checked strings, numbers and nesting depth, error line and column), `JsonDocument`/`JsonValue` (an owning
   tree with chainable lookups) and `Json.key_at`/`Json.value_at`. Runtime: `__djinn_json_get_n`,

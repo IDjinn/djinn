@@ -1720,20 +1720,28 @@ void djinn_image_free(uint8_t* pixels) { (void)pixels; }
 
 /* std::security::SecureMemory (runtime/secure.c on native targets). WebAssembly has no SecureZeroMemory or
    explicit_bzero: every store and load goes through a volatile pointer, which the optimizer may not drop or merge. */
-void __djinn_secure_zero(void* data, uint64_t length)
+__attribute__((noinline)) void __djinn_secure_zero(void* data, uint64_t length)
 {
     volatile unsigned char* bytes = (volatile unsigned char*)data;
     for (uint64_t i = 0; data != 0 && i < length; i++) bytes[i] = 0;
 }
 
-int32_t __djinn_secure_equal(const void* left, const void* right, uint64_t length)
+/* Same contract as runtime/secure.c: the time depends only on received_length. */
+__attribute__((noinline)) int32_t __djinn_secure_equal(const void* expected, uint64_t expected_length,
+                                                       const void* received, uint64_t received_length)
 {
-    const volatile unsigned char* a = (const volatile unsigned char*)left;
-    const volatile unsigned char* b = (const volatile unsigned char*)right;
+    static const unsigned char empty = 0;
+    const volatile unsigned char* e = (const volatile unsigned char*)(expected_length != 0 ? expected : &empty);
+    const volatile unsigned char* r = (const volatile unsigned char*)received;
     volatile unsigned char difference = 0;
-    for (uint64_t i = 0; i < length; i++) difference |= (unsigned char)(a[i] ^ b[i]);
-    uint32_t d = (uint32_t)difference;
-    return (int32_t)(((d - 1u) >> 8) & 1u);
+    for (uint64_t i = 0; i < received_length; i++)
+    {
+        uint64_t inside = (i - expected_length) >> 63;
+        difference |= (unsigned char)(e[i * inside] ^ r[i]);
+    }
+    uint64_t length_mismatch = expected_length ^ received_length;
+    uint64_t mismatch = ((length_mismatch | (0 - length_mismatch)) >> 63) | (uint64_t)difference;
+    return (int32_t)(((mismatch - 1u) >> 63) & 1u);
 }
 
 #include "web_logger.c"
