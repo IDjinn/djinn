@@ -154,7 +154,8 @@ impl                 = "impl" ( type | IDENTIFIER [ generic_args ] "for" type ) 
 
 A field default (`str output = "build/";`) is a compile-time constant (`E3099` otherwise) of the field's type: any
 expression the evaluator folds, including calls to `constexpr` functions, `constexpr` globals and `const` members, and struct
-values (`Duration timeout = Duration.from_seconds(30);`, `Point origin = { .x = 0, .y = 0 };`). The error names the
+values (`Duration timeout = Duration.from_seconds(30);`, `Point origin = { .x = 0, .y = 0 };`). An optional field takes a
+value, `null` or `optional<T>::Empty()` (`i32? retries = 3;`, `str? name = null;`). The error names the
 subexpression that is not constant. A struct
 initializer that leaves the field out gets the default instead of zero, and so does an attribute use. Reflection marks
 such a field with flag `2` and `TypeInfoExt.defaults` points to an instance holding every default. A field of a generic
@@ -419,6 +420,11 @@ instantiated; `new T(args)` still gives `T*`), and a generic struct infers its t
 `where T : new(i32, str)` says the type argument has a constructor with those parameter types (`new()`: a default one);
 a type argument without it is `E3005` at the use site. A parameter with `new(...)` constraints can only be built, by
 `T(...)` or `new T(...)`, with an argument count one of them lists, also inside the generic body (`E3005`).
+`T { .field = value }` builds a type parameter field by field, and `default(T)` is its zero value (any type, not only
+a struct; a safe `T*` is refused outside `unsafe`).
+
+An operator can be generic: `operator +<T>(Span left, T right) -> Span where T : INumber`. It is instantiated for the
+operand types of each use, after the operators written for exactly those types.
 
 The body of a generic is also checked where it is declared, instantiated or not. A member missing from a type that does
 not depend on the parameters is an error there (`E3017`, `E3027`). On a parameter with `where` bounds, a member that

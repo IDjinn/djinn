@@ -406,16 +406,74 @@ impl TypeChecker {
         this.error_code(target, DiagnosticErrors.OPERATOR_NOT_DEFINED, missing.cstr());
     }
 
-    unsafe FunctionInfo* exact_overload(FunctionInfo* first, u32 left, u32 right) {
+    // The overload written for exactly these operand types; failing that, a generic one ('operator < <T>(Span, T)
+    // where T : INumber') instantiated for them.
+    unsafe FunctionInfo* exact_overload(Node* at, FunctionInfo* first, u32 left, u32 right) {
         mut FunctionInfo* walk = first;
         while (walk != null) {
             IdList* candidate_params = walk.param_types;
-            if (candidate_params.length == 2 && candidate_params.get(0) == left && candidate_params.get(1) == right) {
+            if (!walk.is_template && candidate_params.length == 2 && candidate_params.get(0) == left && candidate_params.get(1) == right) {
                 return walk;
             }
             walk = walk.overload;
         }
+        walk = first;
+        while (walk != null) {
+            if (walk.is_template) {
+                FunctionInfo* instance = this.instantiate_operator(at, walk, left, right);
+                if (instance != null) {
+                    return instance;
+                }
+            }
+            walk = walk.overload;
+        }
         return (FunctionInfo*)0;
+    }
+
+    unsafe FunctionInfo* instantiate_operator(Node* at, FunctionInfo* template, u32 left, u32 right) {
+        Node* declaration = template.node;
+        GenericParams* generics = template.generics;
+        if (declaration == null || generics == null || declaration.count() != 2) {
+            return (FunctionInfo*)0;
+        }
+        IdList* found = IdList.create();
+        IdList* modes = IdList.create();
+        for (mut i32 p = 0; p < generics.count(); p = p + 1) {
+            found.push(0);
+            modes.push(0);
+        }
+        for (mut i32 i = 0; i < 2; i = i + 1) {
+            Node* parameter = declaration.child(i);
+            mut u32 actual = left;
+            if (i == 1) {
+                actual = right;
+            }
+            TypeRef* pattern = parameter.type();
+            mut bool generic_parameter = false;
+            if (pattern.kind == TypeKind.NAMED && pattern.args == null && generics.index_of(pattern.name_atom) >= 0) {
+                generic_parameter = true;
+            }
+            if (!generic_parameter) {
+                SymbolTable* resolver = this.symbols;
+                if (resolver.resolve_type(pattern, template.namespace_id) != actual) {
+                    return (FunctionInfo*)0;
+                }
+            }
+            if (generic_parameter && !this.unify(pattern, actual, generics, found, modes)) {
+                return (FunctionInfo*)0;
+            }
+        }
+        for (mut i32 p = 0; p < found.length; p = p + 1) {
+            if (found.get(p) == 0) {
+                return (FunctionInfo*)0;
+            }
+        }
+        SymbolTable* symbols = this.symbols;
+        SemanticAnalyzer* analyzer = symbols.analyzer;
+        U32Map* saved_bindings = symbols.bindings;
+        FunctionInfo* instance = analyzer.instantiate_function(template, found, modes, at);
+        symbols.bindings = saved_bindings;
+        return instance;
     }
 
     unsafe u32 check_operator(Node* node, TokenKind op, u32 left, u32 right) {
@@ -439,7 +497,7 @@ impl TypeChecker {
             this.error_missing_operator(node, op, owner_type, 2, other);
             return Types.i32_type();
         }
-        FunctionInfo* exact = this.exact_overload(method, left, right);
+        FunctionInfo* exact = this.exact_overload(node, method, left, right);
         if (exact == null) {
             this.error_operand_mismatch(node, op, method, left, right, 2);
             return method.return_type;
@@ -534,7 +592,7 @@ impl TypeChecker {
         SymbolTable* declared = this.symbols;
         StructInfo* declaring = declared.primitive_owner(declared_on);
         if (declaring != null) {
-            FunctionInfo* written = this.exact_overload(this.find_operator(declaring, op), left, right);
+            FunctionInfo* written = this.exact_overload(node, this.find_operator(declaring, op), left, right);
             if (written != null && !written.is_disabled) {
                 node.set_symbol(SymbolKind.OPERATOR, (ptr)written);
                 return written.return_type;
