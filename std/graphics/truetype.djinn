@@ -1,0 +1,437 @@
+import std::types;
+import std::math;
+import std::libc;
+import std::collections;
+
+namespace std::graphics;
+
+// Glyph outlines of a TrueType font (the 'glyf' flavor of .ttf, including composite glyphs and the cmap formats 4
+// and 12). A font with CFF outlines (.otf) is not read: 'parse' says so. The bytes stay owned by the caller and must
+// outlive the font.
+struct TrueTypeFont {
+    public u8* data;
+    public size length;
+    public u32 glyf;
+    public u32 loca;
+    public u32 hmtx;
+    public u32 cmap;
+    public u32 cmap_format;
+    public u32 units_per_em;
+    public u32 long_loca;
+    public u32 glyph_count;
+    public u32 metric_count;
+    public i32 ascent;
+    public i32 descent;
+
+    public static unsafe TrueTypeFont empty() {
+        TrueTypeFont font = { .data = (u8*)0, .length = 0u, .glyf = 0, .loca = 0, .hmtx = 0, .cmap = 0, .cmap_format = 0,
+            .units_per_em = 0, .long_loca = 0, .glyph_count = 0, .metric_count = 0, .ascent = 0, .descent = 0 };
+        return font;
+    }
+
+    static unsafe u32 u16_at(u8* data, size length, u32 at) {
+        if ((size)at + 2u > length) {
+            return 0;
+        }
+        return ((u32)data[at] << 8) | (u32)data[at + 1];
+    }
+
+    static unsafe i32 i16_at(u8* data, size length, u32 at) {
+        u32 v = TrueTypeFont.u16_at(data, length, at);
+        if (v >= 32768) {
+            return (i32)v - 65536;
+        }
+        return (i32)v;
+    }
+
+    static unsafe u32 u32_at(u8* data, size length, u32 at) {
+        if ((size)at + 4u > length) {
+            return 0;
+        }
+        return ((u32)data[at] << 24) | ((u32)data[at + 1] << 16) | ((u32)data[at + 2] << 8) | (u32)data[at + 3];
+    }
+
+    static unsafe u32 table(u8* data, size length, str tag) {
+        u32 count = TrueTypeFont.u16_at(data, length, 4);
+        for (mut u32 i = 0; i < count; i = i + 1) {
+            u32 at = 12 + i * 16;
+            if ((size)at + 16u > length) {
+                return 0;
+            }
+            if (data[at] == (u8)tag.data[0] && data[at + 1] == (u8)tag.data[1] && data[at + 2] == (u8)tag.data[2] && data[at + 3] == (u8)tag.data[3]) {
+                return TrueTypeFont.u32_at(data, length, at + 8);
+            }
+        }
+        return 0;
+    }
+
+    public static unsafe bool parse(u8* data, size length, TrueTypeFont* out) {
+        if (length < 12u) {
+            return false;
+        }
+        u32 version = TrueTypeFont.u32_at(data, length, 0);
+        if (version != 0x00010000 && version != 0x74727565) {
+            return false;
+        }
+        u32 head = TrueTypeFont.table(data, length, "head");
+        u32 hhea = TrueTypeFont.table(data, length, "hhea");
+        u32 maxp = TrueTypeFont.table(data, length, "maxp");
+        out.data = data;
+        out.length = length;
+        out.glyf = TrueTypeFont.table(data, length, "glyf");
+        out.loca = TrueTypeFont.table(data, length, "loca");
+        out.hmtx = TrueTypeFont.table(data, length, "hmtx");
+        out.cmap = TrueTypeFont.table(data, length, "cmap");
+        if (head == 0 || hhea == 0 || maxp == 0 || out.glyf == 0 || out.loca == 0 || out.hmtx == 0 || out.cmap == 0) {
+            return false;
+        }
+        out.units_per_em = TrueTypeFont.u16_at(data, length, head + 18);
+        out.long_loca = (u32)TrueTypeFont.i16_at(data, length, head + 50);
+        out.ascent = TrueTypeFont.i16_at(data, length, hhea + 4);
+        out.descent = TrueTypeFont.i16_at(data, length, hhea + 6);
+        out.metric_count = TrueTypeFont.u16_at(data, length, hhea + 34);
+        out.glyph_count = TrueTypeFont.u16_at(data, length, maxp + 4);
+        if (out.units_per_em == 0 || out.metric_count == 0) {
+            return false;
+        }
+        mut u32 chosen = 0;
+        mut u32 chosen_format = 0;
+        u32 tables = TrueTypeFont.u16_at(data, length, out.cmap + 2);
+        for (mut u32 i = 0; i < tables; i = i + 1) {
+            u32 record = out.cmap + 4 + i * 8;
+            u32 platform = TrueTypeFont.u16_at(data, length, record);
+            u32 encoding = TrueTypeFont.u16_at(data, length, record + 2);
+            u32 offset = out.cmap + TrueTypeFont.u32_at(data, length, record + 4);
+            u32 format = TrueTypeFont.u16_at(data, length, offset);
+            bool unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
+            if (unicode && (format == 12 || (format == 4 && chosen_format != 12))) {
+                chosen = offset;
+                chosen_format = format;
+            }
+        }
+        if (chosen == 0) {
+            return false;
+        }
+        out.cmap = chosen;
+        out.cmap_format = chosen_format;
+        return true;
+    }
+
+    // The glyph of a code point; 0 (the missing-glyph box) when the font has none.
+    public unsafe u32 glyph_index(u32 code) {
+        if (this.cmap_format == 12) {
+            u32 groups = TrueTypeFont.u32_at(this.data, this.length, this.cmap + 12);
+            mut u32 low = 0;
+            mut u32 high = groups;
+            while (low < high) {
+                u32 middle = (low + high) / 2;
+                u32 at = this.cmap + 16 + middle * 12;
+                u32 first = TrueTypeFont.u32_at(this.data, this.length, at);
+                u32 last = TrueTypeFont.u32_at(this.data, this.length, at + 4);
+                if (code < first) {
+                    high = middle;
+                } else if (code > last) {
+                    low = middle + 1;
+                } else {
+                    return TrueTypeFont.u32_at(this.data, this.length, at + 8) + (code - first);
+                }
+            }
+            return 0;
+        }
+        if (code > 65535) {
+            return 0;
+        }
+        u32 segments = TrueTypeFont.u16_at(this.data, this.length, this.cmap + 6) / 2;
+        u32 ends = this.cmap + 14;
+        u32 starts = ends + segments * 2 + 2;
+        u32 deltas = starts + segments * 2;
+        u32 ranges = deltas + segments * 2;
+        for (mut u32 i = 0; i < segments; i = i + 1) {
+            u32 last = TrueTypeFont.u16_at(this.data, this.length, ends + i * 2);
+            if (code > last) {
+                continue;
+            }
+            u32 first = TrueTypeFont.u16_at(this.data, this.length, starts + i * 2);
+            if (code < first) {
+                return 0;
+            }
+            u32 delta = TrueTypeFont.u16_at(this.data, this.length, deltas + i * 2);
+            u32 range = TrueTypeFont.u16_at(this.data, this.length, ranges + i * 2);
+            if (range == 0) {
+                return (code + delta) & 65535;
+            }
+            u32 glyph = TrueTypeFont.u16_at(this.data, this.length, ranges + i * 2 + range + (code - first) * 2);
+            if (glyph == 0) {
+                return 0;
+            }
+            return (glyph + delta) & 65535;
+        }
+        return 0;
+    }
+
+    // The pen movement after the glyph, in font units.
+    public unsafe u32 advance_units(u32 glyph) {
+        mut u32 index = glyph;
+        if (index >= this.metric_count) {
+            index = this.metric_count - 1;
+        }
+        return TrueTypeFont.u16_at(this.data, this.length, this.hmtx + index * 4);
+    }
+
+    unsafe bool glyph_range(u32 glyph, u32* begin, u32* end) {
+        if (glyph >= this.glyph_count) {
+            return false;
+        }
+        if (this.long_loca != 0) {
+            *begin = TrueTypeFont.u32_at(this.data, this.length, this.loca + glyph * 4);
+            *end = TrueTypeFont.u32_at(this.data, this.length, this.loca + glyph * 4 + 4);
+        } else {
+            *begin = TrueTypeFont.u16_at(this.data, this.length, this.loca + glyph * 2) * 2;
+            *end = TrueTypeFont.u16_at(this.data, this.length, this.loca + glyph * 2 + 2) * 2;
+        }
+        return *end > *begin;
+    }
+
+    // Appends the points of a glyph (font units, y up) to 'points': x, y and 1 for on-curve per entry in 'xs',
+    // 'ys', 'on'; the last point of each contour goes to 'ends'. The matrix (a b c d) and offset place a component.
+    unsafe void collect(u32 glyph, u32 depth, f64 a, f64 b, f64 c, f64 d, f64 dx, f64 dy,
+        array<f64>* xs, array<f64>* ys, array<u32>* on, array<u32>* ends) {
+        u32 begin = 0;
+        u32 end = 0;
+        if (depth > 6 || !this.glyph_range(glyph, &begin, &end)) {
+            return;
+        }
+        u8* data = this.data;
+        size length = this.length;
+        mut u32 at = this.glyf + begin;
+        i32 contours = TrueTypeFont.i16_at(data, length, at);
+        at = at + 10;
+        if (contours >= 0) {
+            u32 count = (u32)contours;
+            if (count == 0) {
+                return;
+            }
+            u32 points = TrueTypeFont.u16_at(data, length, at + (count - 1) * 2) + 1;
+            u32 ends_at = at;
+            at = at + count * 2;
+            u32 instructions = TrueTypeFont.u16_at(data, length, at);
+            at = at + 2 + instructions;
+            u8* flags = (u8*)__djinn_alloc_zeroed((size_long)points);
+            mut u32 i = 0;
+            while (i < points) {
+                if ((size)at >= length) {
+                    __djinn_free((void*)flags);
+                    return;
+                }
+                u8 flag = data[at];
+                at = at + 1;
+                flags[i] = flag;
+                i = i + 1;
+                if ((flag & 8) != 0) {
+                    mut u32 repeat = (u32)data[at];
+                    at = at + 1;
+                    while (repeat > 0 && i < points) {
+                        flags[i] = flag;
+                        i = i + 1;
+                        repeat = repeat - 1;
+                    }
+                }
+            }
+            f64* px = (f64*)__djinn_alloc_zeroed((size_long)points * 16);
+            f64* py = px + points;
+            mut i32 value = 0;
+            for (mut u32 k = 0; k < points; k = k + 1) {
+                u8 flag = flags[k];
+                if ((flag & 2) != 0) {
+                    i32 delta = (i32)data[at];
+                    at = at + 1;
+                    if ((flag & 16) != 0) {
+                        value = value + delta;
+                    } else {
+                        value = value - delta;
+                    }
+                } else if ((flag & 16) == 0) {
+                    value = value + TrueTypeFont.i16_at(data, length, at);
+                    at = at + 2;
+                }
+                px[k] = (f64)value;
+            }
+            value = 0;
+            for (mut u32 k = 0; k < points; k = k + 1) {
+                u8 flag = flags[k];
+                if ((flag & 4) != 0) {
+                    i32 delta = (i32)data[at];
+                    at = at + 1;
+                    if ((flag & 32) != 0) {
+                        value = value + delta;
+                    } else {
+                        value = value - delta;
+                    }
+                } else if ((flag & 32) == 0) {
+                    value = value + TrueTypeFont.i16_at(data, length, at);
+                    at = at + 2;
+                }
+                py[k] = (f64)value;
+            }
+            u32 base = (u32)xs.length;
+            for (mut u32 k = 0; k < points; k = k + 1) {
+                xs.push(a * px[k] + c * py[k] + dx);
+                ys.push(b * px[k] + d * py[k] + dy);
+                on.push((u32)(flags[k] & 1));
+            }
+            for (mut u32 k = 0; k < count; k = k + 1) {
+                ends.push(base + TrueTypeFont.u16_at(data, length, ends_at + k * 2));
+            }
+            __djinn_free((void*)flags);
+            __djinn_free((void*)px);
+            return;
+        }
+        mut bool more = true;
+        while (more) {
+            u32 flags = TrueTypeFont.u16_at(data, length, at);
+            u32 component = TrueTypeFont.u16_at(data, length, at + 2);
+            at = at + 4;
+            mut f64 ox = 0.0;
+            mut f64 oy = 0.0;
+            if ((flags & 1) != 0) {
+                ox = (f64)TrueTypeFont.i16_at(data, length, at);
+                oy = (f64)TrueTypeFont.i16_at(data, length, at + 2);
+                at = at + 4;
+            } else {
+                mut i32 bx = (i32)data[at];
+                mut i32 by = (i32)data[at + 1];
+                if (bx > 127) {
+                    bx = bx - 256;
+                }
+                if (by > 127) {
+                    by = by - 256;
+                }
+                ox = (f64)bx;
+                oy = (f64)by;
+                at = at + 2;
+            }
+            if ((flags & 2) == 0) {
+                ox = 0.0;
+                oy = 0.0;
+            }
+            mut f64 ma = 1.0;
+            mut f64 mb = 0.0;
+            mut f64 mc = 0.0;
+            mut f64 md = 1.0;
+            if ((flags & 8) != 0) {
+                ma = (f64)TrueTypeFont.i16_at(data, length, at) / 16384.0;
+                md = ma;
+                at = at + 2;
+            } else if ((flags & 64) != 0) {
+                ma = (f64)TrueTypeFont.i16_at(data, length, at) / 16384.0;
+                md = (f64)TrueTypeFont.i16_at(data, length, at + 2) / 16384.0;
+                at = at + 4;
+            } else if ((flags & 128) != 0) {
+                ma = (f64)TrueTypeFont.i16_at(data, length, at) / 16384.0;
+                mb = (f64)TrueTypeFont.i16_at(data, length, at + 2) / 16384.0;
+                mc = (f64)TrueTypeFont.i16_at(data, length, at + 4) / 16384.0;
+                md = (f64)TrueTypeFont.i16_at(data, length, at + 6) / 16384.0;
+                at = at + 8;
+            }
+            this.collect(component, depth + 1, a * ma + c * mb, b * ma + d * mb, a * mc + c * md, b * mc + d * md,
+                a * ox + c * oy + dx, b * ox + d * oy + dy, xs, ys, on, ends);
+            more = (flags & 32) != 0;
+        }
+    }
+
+    static unsafe void quad(FlatPath* out, f64 x0, f64 y0, f64 x1, f64 y1, f64 x2, f64 y2) {
+        f64 reach = Math.abs(x1 - x0) + Math.abs(y1 - y0) + Math.abs(x2 - x1) + Math.abs(y2 - y1);
+        mut u32 steps = (u32)Math.ceiling(Math.sqrt(reach) * 1.2);
+        if (steps < 2) {
+            steps = 2;
+        }
+        if (steps > 24) {
+            steps = 24;
+        }
+        for (mut u32 i = 1; i <= steps; i = i + 1) {
+            f64 t = (f64)i / (f64)steps;
+            f64 u = 1.0 - t;
+            out.line_to(u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2);
+        }
+    }
+
+    // The outline of a glyph as closed polylines, scaled by 'm' (font units to pixels; the matrix flips y itself).
+    public unsafe void outline(u32 glyph, Affine* m, FlatPath* out) {
+        array<f64> xs = array<f64>();
+        array<f64> ys = array<f64>();
+        array<u32> on = array<u32>();
+        array<u32> ends = array<u32>();
+        this.collect(glyph, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, &xs, &ys, &on, &ends);
+        mut u32 begin = 0;
+        for (mut size c = 0u; c < ends.length; c = c + 1u) {
+            u32 last = ends.get(c);
+            u32 count = last + 1 - begin;
+            if (count >= 2) {
+                this.contour(&xs, &ys, &on, begin, count, m, out);
+            }
+            begin = last + 1;
+        }
+    }
+
+    unsafe void contour(array<f64>* xs, array<f64>* ys, array<u32>* on, u32 begin, u32 count, Affine* m, FlatPath* out) {
+        mut u32 start = 0;
+        mut bool found = false;
+        for (mut u32 i = 0; i < count; i = i + 1) {
+            if (on.get((size)(begin + i)) == 1) {
+                start = i;
+                found = true;
+                break;
+            }
+        }
+        mut f64 sx = 0.0;
+        mut f64 sy = 0.0;
+        if (found) {
+            sx = xs.get((size)(begin + start));
+            sy = ys.get((size)(begin + start));
+        } else {
+            sx = (xs.get((size)begin) + xs.get((size)(begin + count - 1))) / 2.0;
+            sy = (ys.get((size)begin) + ys.get((size)(begin + count - 1))) / 2.0;
+            start = count - 1;
+        }
+        out.move_to(m.map_x(sx, sy), m.map_y(sx, sy));
+        mut f64 cx = sx;
+        mut f64 cy = sy;
+        mut f64 pending_x = 0.0;
+        mut f64 pending_y = 0.0;
+        mut bool pending = false;
+        mut u32 steps = count;
+        if (found) {
+            steps = count - 1;
+        }
+        for (mut u32 k = 1; k <= steps; k = k + 1) {
+            u32 index = begin + (start + k) % count;
+            f64 x = xs.get((size)index);
+            f64 y = ys.get((size)index);
+            if (on.get((size)index) == 1) {
+                if (pending) {
+                    TrueTypeFont.quad(out, m.map_x(cx, cy), m.map_y(cx, cy), m.map_x(pending_x, pending_y), m.map_y(pending_x, pending_y), m.map_x(x, y), m.map_y(x, y));
+                    pending = false;
+                } else {
+                    out.line_to(m.map_x(x, y), m.map_y(x, y));
+                }
+                cx = x;
+                cy = y;
+            } else {
+                if (pending) {
+                    f64 mx = (pending_x + x) / 2.0;
+                    f64 my = (pending_y + y) / 2.0;
+                    TrueTypeFont.quad(out, m.map_x(cx, cy), m.map_y(cx, cy), m.map_x(pending_x, pending_y), m.map_y(pending_x, pending_y), m.map_x(mx, my), m.map_y(mx, my));
+                    cx = mx;
+                    cy = my;
+                }
+                pending_x = x;
+                pending_y = y;
+                pending = true;
+            }
+        }
+        if (pending) {
+            TrueTypeFont.quad(out, m.map_x(cx, cy), m.map_y(cx, cy), m.map_x(pending_x, pending_y), m.map_y(pending_x, pending_y), m.map_x(sx, sy), m.map_y(sx, sy));
+        }
+        out.close();
+    }
+}
