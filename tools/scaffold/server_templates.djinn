@@ -1,0 +1,254 @@
+import std::types;
+namespace scaffold;
+
+// The sources 'djinnc new --target=server' and '--target=api' write. Both read their command line with std::cli.
+struct ServerTemplates {
+    public static str minimal() {
+        return """import std::sys;
+import std::types;
+import std::net;
+import std::cli;
+
+namespace @NAME@;
+
+[Program(name: "@NAME@", version: "0.1.0", description: "A minimal HTTP server")]
+struct Options {
+    [Range(min: 0, max: 65535), Argument(shortName: "p", env: "PORT", description: "Port to listen on")]
+    i32 port = 8080;
+
+    [Argument(description: "Address to bind (127.0.0.1 keeps it local)")]
+    str address = "127.0.0.1";
+}
+
+struct Hello : HttpHandler {
+    async task<HttpServerResponse> handle(HttpServerRequest request) {
+        if (request.path() == "/") {
+            return HttpServerResponse.text(200, "hello from @NAME@\n");
+        }
+        if (request.path() == "/health") {
+            return HttpServerResponse.json(200, "{\"status\":\"ok\"}");
+        }
+        return HttpServerResponse.text(404, "not found\n");
+    }
+}
+
+unsafe async task<i32> serve(Options options) {
+    Hello hello = {};
+    HttpServerOptions server_options = { .address = options.address, .port = options.port };
+    mut HttpServer<Hello> server = HttpServer<Hello>(hello, server_options);
+    if (!server.start()) {
+        Console.writeSync("cannot listen on {}:{}\n", options.address, options.port);
+        return 1;
+    }
+    Console.writeSync("listening on http://{}:{}\n", options.address, server.port());
+    await server.run();
+    return 0;
+}
+
+unsafe i32 main(std::cli::commands<Options> commands) {
+    return serve(commands.value).sync;
+}
+""";
+    }
+
+    public static str api() {
+        return """import std::sys;
+import std::types;
+import std::text;
+import std::net;
+import std::hashing;
+import std::security;
+import std::util;
+import std::cli;
+import std::collections;
+
+namespace @NAME@;
+
+[Program(name: "@NAME@", version: "0.1.0", description: "An HTTP API: login with signed tokens, protected routes, JSON")]
+struct Options {
+    [Range(min: 0, max: 65535), Argument(shortName: "p", env: "PORT", description: "Port to listen on")]
+    i32 port = 8080;
+
+    [Argument(description: "Address to bind (127.0.0.1 keeps it local)")]
+    str address = "127.0.0.1";
+
+    [Argument(env: "API_SECRET", description: "Key that signs the tokens; set your own")]
+    str secret = "change-me";
+
+    [Argument(env: "API_ADMIN_PASSWORD", description: "Password of the 'admin' user; set your own")]
+    str adminPassword = "admin";
+
+    [Range(min: 1, max: 1440), Argument(description: "Minutes a token stays valid")]
+    i32 tokenMinutes = 60;
+}
+
+// Routes: GET /health, POST /login, GET /me, GET /notes, POST /notes (the last three need a token).
+struct Api : HttpHandler {
+    Options options;
+    array<string> notes;
+
+    static HttpServerResponse error(i32 status, str message) {
+        mut JsonWriter json = JsonWriter();
+        json.begin_object();
+        json.key("error");
+        json.write_string(message);
+        json.end_object();
+        return HttpServerResponse.json(status, json.as_str());
+    }
+
+    // "<user>.<expires in unix ms>.<hmac of the first two parts>"
+    unsafe string issue(str user) {
+        i64 expires = Clock.unix_millis() + (i64)this.options.tokenMinutes * (i64)60000;
+        string payload = $"{user}.{expires}";
+        string signature = Hash.hmac_sha256_hex(this.options.secret, payload);
+        return $"{payload}.{signature}";
+    }
+
+    // The user a "Authorization: Bearer <token>" header names, "" when the token is missing, forged or expired.
+    unsafe string authenticate(HttpServerRequest* request) {
+        str header = request.header("Authorization");
+        if (!header.startsWith("Bearer ")) {
+            return "";
+        }
+        str token = header.trimPrefix("Bearer ");
+        mut i32 last = -1;
+        mut i32 first = -1;
+        for (mut i32 i = 0; i < (i32)token.length; i = i + 1) {
+            if (token.data[i] == 46) {
+                if (first < 0) { first = i; }
+                last = i;
+            }
+        }
+        if (first <= 0 || last <= first) {
+            return "";
+        }
+        str payload = str.view(token.data, (size)last);
+        str received = str.view(token.data + last + 1, token.length - (size)last - 1u);
+        string expected = Hash.hmac_sha256_hex(this.options.secret, payload);
+        if (!SecureMemory.constant_time_equals(expected, received)) {
+            return "";
+        }
+        str expiry = str.view(token.data + first + 1, (size)(last - first - 1));
+        optional<i64> until = Numbers.parse_i64(expiry.data, expiry.length);
+        if (until is Value moment) {
+            if (moment < Clock.unix_millis()) {
+                return "";
+            }
+        } else {
+            return "";
+        }
+        return Text.copy_of(token.data, (size)first);
+    }
+
+    unsafe HttpServerResponse login(HttpServerRequest* request) {
+        JsonDocument body = JsonDocument.parse(request.body());
+        if (!body.ok() || !body.root().is_object()) {
+            return Api.error(400, "expected a JSON object with username and password");
+        }
+        JsonValue username = body.root().get("username");
+        JsonValue password = body.root().get("password");
+        if (!username.is_string() || !password.is_string()) {
+            return Api.error(400, "expected a JSON object with username and password");
+        }
+        // Compare both before deciding, so the time does not tell which one was wrong.
+        bool user_ok = SecureMemory.constant_time_equals("admin", username.as_str());
+        bool password_ok = SecureMemory.constant_time_equals(this.options.adminPassword, password.as_str());
+        if (!user_ok || !password_ok) {
+            return Api.error(401, "invalid credentials");
+        }
+        mut JsonWriter json = JsonWriter();
+        json.begin_object();
+        json.key("token");
+        json.write_string(this.issue("admin"));
+        json.key("expiresInMinutes");
+        json.write_i64((i64)this.options.tokenMinutes);
+        json.end_object();
+        return HttpServerResponse.json(200, json.as_str());
+    }
+
+    unsafe HttpServerResponse list_notes() {
+        mut JsonWriter json = JsonWriter();
+        json.begin_array();
+        for (mut size i = 0u; i < this.notes.length(); i = i + 1u) {
+            json.write_string(this.notes.get(i));
+        }
+        json.end_array();
+        return HttpServerResponse.json(200, json.as_str());
+    }
+
+    unsafe HttpServerResponse add_note(HttpServerRequest* request) {
+        JsonDocument body = JsonDocument.parse(request.body());
+        if (!body.ok() || !body.root().get("text").is_string()) {
+            return Api.error(400, "expected a JSON object with text");
+        }
+        str text = body.root().get("text").as_str();
+        if (text.is_empty() || text.length > 500u) {
+            return Api.error(422, "text must have 1 to 500 characters");
+        }
+        this.notes.push(Text.copy_of(text.data, text.length));
+        return HttpServerResponse.json(201, "{\"created\":true}");
+    }
+
+    async task<HttpServerResponse> handle(HttpServerRequest request) {
+        unsafe {
+            str path = request.path();
+            str method = request.method();
+            if (path == "/health") {
+                return HttpServerResponse.json(200, "{\"status\":\"ok\"}");
+            }
+            if (path == "/login") {
+                if (method != "POST") {
+                    return Api.error(405, "use POST");
+                }
+                return this.login(&request);
+            }
+            if (path == "/me" || path == "/notes") {
+                string user = this.authenticate(&request);
+                if (user.length == 0u) {
+                    mut HttpServerResponse denied = Api.error(401, "send 'Authorization: Bearer <token>' from POST /login");
+                    denied.set_header("WWW-Authenticate", "Bearer");
+                    return denied;
+                }
+                if (path == "/me") {
+                    mut JsonWriter json = JsonWriter();
+                    json.begin_object();
+                    json.key("username");
+                    json.write_string(user);
+                    json.end_object();
+                    return HttpServerResponse.json(200, json.as_str());
+                }
+                if (method == "GET") {
+                    return this.list_notes();
+                }
+                if (method == "POST") {
+                    return this.add_note(&request);
+                }
+                return Api.error(405, "use GET or POST");
+            }
+            return Api.error(404, "not found");
+        }
+    }
+}
+
+unsafe async task<i32> serve(Options options) {
+    if (options.secret == "change-me" || options.adminPassword == "admin") {
+        Console.writeSync("warning: the default secret or password is in use; set --secret and --admin-password\n");
+    }
+    Api api = { .options = options, .notes = array<string>() };
+    HttpServerOptions server_options = { .address = options.address, .port = options.port };
+    mut HttpServer<Api> server = HttpServer<Api>(api, server_options);
+    if (!server.start()) {
+        Console.writeSync("cannot listen on {}:{}\n", options.address, options.port);
+        return 1;
+    }
+    Console.writeSync("listening on http://{}:{}\n", options.address, server.port());
+    await server.run();
+    return 0;
+}
+
+unsafe i32 main(std::cli::commands<Options> commands) {
+    return serve(commands.value).sync;
+}
+""";
+    }
+}
