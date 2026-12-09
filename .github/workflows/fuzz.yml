@@ -1,0 +1,67 @@
+name: Fuzz image
+
+# Builds the libFuzzer targets (fuzz/) into ghcr.io/<owner>/djinn-fuzz, which the fuzz machine pulls every few hours
+# (fuzz/host/supervisor.py). A pull request that touches the fuzzers only builds the image and starts every target.
+on:
+  push:
+    branches: [master]
+    paths: ["djinnc/src/**", "std/**", "runtime/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+  pull_request:
+    paths: ["fuzz/**", "djinnc/src/driver/linker.djinn", "djinnc/src/codegen/object_writer.djinn", ".github/workflows/fuzz.yml"]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Seed release
+        id: seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "version=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: fuzz/Dockerfile
+          load: true
+          tags: djinn-fuzz:ci
+          build-args: |
+            SEED_VERSION=${{ steps.seed.outputs.version }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Every target starts
+        run: |
+          for target in $(docker run --rm --entrypoint python3 djinn-fuzz:ci -c 'import json; print(" ".join(t["name"] for t in json.load(open("/fuzz/targets.json"))["targets"]))'); do
+            docker run --rm --network none --entrypoint "/fuzz/bin/$target" djinn-fuzz:ci -runs=0 2>&1 | grep -q "Done 0 runs\|INITED\|Done" \
+              || { echo "FAIL $target"; docker run --rm --network none --entrypoint "/fuzz/bin/$target" djinn-fuzz:ci -runs=0; exit 1; }
+            echo "ok $target"
+          done
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/djinn-fuzz"
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag djinn-fuzz:ci "$image:latest"
+          docker tag djinn-fuzz:ci "$image:${GITHUB_SHA::12}"
+          docker push "$image:latest"
+          docker push "$image:${GITHUB_SHA::12}"

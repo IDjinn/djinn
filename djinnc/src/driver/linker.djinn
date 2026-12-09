@@ -13,10 +13,13 @@ struct Sanitizer {
     const i32 ADDRESS = 1;
     const i32 UNDEFINED = 2;
     const i32 THREAD = 4;
+    // libFuzzer: SanitizerCoverage for the fuzzer's feedback, and its driver without a main (the program calls
+    // LLVMFuzzerRunDriver from its own main)
+    const i32 FUZZER = 8;
 
     // Whether the mask instruments the code djinnc generates (undefined only concerns the C runtime).
     public static bool instruments(i32 mask) {
-        return (mask & (Sanitizer.ADDRESS | Sanitizer.THREAD)) != 0;
+        return (mask & (Sanitizer.ADDRESS | Sanitizer.THREAD | Sanitizer.FUZZER)) != 0;
     }
 }
 
@@ -36,8 +39,10 @@ struct Linker {
                     mask = mask | Sanitizer.UNDEFINED;
                 } else if (Strings.same(name, "thread")) {
                     mask = mask | Sanitizer.THREAD;
+                } else if (Strings.same(name, "fuzzer")) {
+                    mask = mask | Sanitizer.FUZZER;
                 } else if (!Strings.same(name, "off") && !Strings.same(name, "")) {
-                    logger_error(Log.get(), "unknown sanitizer '%s' (expected address, undefined, thread or off)", name);
+                    logger_error(Log.get(), "unknown sanitizer '%s' (expected address, undefined, thread, fuzzer or off)", name);
                     return 0 - 1;
                 }
                 start = i + 1;
@@ -131,7 +136,64 @@ struct Linker {
             }
             list.append("undefined");
         }
+        if ((mask & Sanitizer.FUZZER) != 0) {
+            if (list.length > 0) {
+                list.append(",");
+            }
+            list.append("fuzzer-no-link");
+        }
         return list.cstr();
+    }
+
+    // libFuzzer without its main (libclang_rt.fuzzer_no_main), next to the compiler-rt builtins of the clang that links
+    // (whichever layout that LLVM installs: lib/<triple>/ or lib/linux/ with an arch suffix), and the C++ library it is
+    // written against. The clang driver only links the variant that brings a main.
+    static unsafe bool append_fuzzer_driver(ByteBuffer* command, ptr<i8> clang, ptr<i8> output) {
+        ByteBuffer* query = ByteBuffer.create();
+        query.append("\"");
+        query.append(clang);
+        query.append("\" -print-libgcc-file-name -rtlib=compiler-rt > \"");
+        query.append(output);
+        query.append(".builtins\"");
+        ByteBuffer* file = ByteBuffer.create();
+        file.append(output);
+        file.append(".builtins");
+        if (Process.run(query.cstr()) != 0) {
+            logger_error(Log.get(), "cannot ask '%s' where its compiler-rt is", clang);
+            return false;
+        }
+        ptr<i8> text = Files.read_all(file.cstr());
+        remove(file.cstr());
+        if (text == null || strlen(text) == 0) {
+            logger_error(Log.get(), "cannot read where the compiler-rt of '%s' is", clang);
+            return false;
+        }
+        mut i32 length = strlen(text);
+        while (length > 0 && (text[length - 1] == 10 || text[length - 1] == 13)) {
+            length = length - 1;
+        }
+        ptr<i8> builtins = Strings.duplicate(text, length);
+        mut i32 marker = length - 1;
+        while (marker >= 0 && !Strings.starts_with(builtins, marker, length, "clang_rt.builtins")) {
+            marker = marker - 1;
+        }
+        if (marker < 0) {
+            logger_error(Log.get(), "'%s' names no compiler-rt builtins library ('%s')", clang, builtins);
+            return false;
+        }
+        ByteBuffer* path = ByteBuffer.create();
+        path.append_slice(builtins, marker);
+        path.append("clang_rt.fuzzer_no_main");
+        path.append(builtins + marker + 17);
+        ptr<i8> archive = path.cstr();
+        if (!Library.file_exists(archive)) {
+            logger_error(Log.get(), "libFuzzer is not installed with '%s' (no %s): install the compiler-rt of that LLVM", clang, archive);
+            return false;
+        }
+        command.append(" \"");
+        command.append(archive);
+        command.append("\" -lstdc++");
+        return true;
     }
 
     // off, basic (link protections), standard (plus stack protectors; "on"/"true" are this) or strict; 0 when unknown.
@@ -623,6 +685,10 @@ struct Linker {
             logger_error(Log.get(), "the address sanitizer is available on Windows x64 only");
             return 1;
         }
+        if ((options.sanitize & Sanitizer.FUZZER) != 0 && (!Target.is_linux() || options.output_kind == OutputKind.SHARED_LIBRARY)) {
+            logger_error(Log.get(), "the fuzzer sanitizer builds Linux executables only");
+            return 1;
+        }
         if (Target.is_android()) {
             return Linker.link_android(options, object_path);
         }
@@ -685,6 +751,9 @@ struct Linker {
             if (driver_sanitizers != 0) {
                 command.append(" -fsanitize=");
                 command.append(Linker.sanitize_list(driver_sanitizers));
+            }
+            if ((options.sanitize & Sanitizer.FUZZER) != 0 && !Linker.append_fuzzer_driver(command, clang, options.output)) {
+                return 1;
             }
             if (options.runtime_lib != null) {
                 logger_warn(Log.get(), "--runtime-lib is not instrumented: build it with DJINN_SANITIZE=%s tools/build_runtime.sh to see errors inside the runtime", Linker.sanitize_list(options.sanitize));

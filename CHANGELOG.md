@@ -4,6 +4,14 @@
 
 ### Added
 
+- `--sanitize=fuzzer` (Linux): LLVM's SanitizerCoverage for libFuzzer (inline 8-bit counters, PC table, comparison
+  operands, stack depth) and libFuzzer linked without its `main`, so a Djinn `main` drives it through
+  `LLVMFuzzerRunDriver`. Combines with `address`.
+- `fuzz/`: libFuzzer targets for the djinnc lexer, macros and parser, the std's HTTP server (framing, fragmented reads,
+  chunked bodies, an end-to-end server with image, JSON and form uploads), URL, JSON, XML, TOML, CSV, UTF-8, number and
+  codec functions, and the runtime's image decoders and capability file system; a Docker image
+  (`.github/workflows/fuzz.yml`) and a supervisor (`fuzz/host/`) that runs them around the clock on a shared machine
+  within a CPU budget and files a GitHub issue for each new crash.
 - `std::text::Unicode`: code point classes (emoji, emoji presentation, modifiers, regional indicators, variation
   selectors, combining marks), `decode`, extended grapheme clusters (`cluster_length`, `cluster_count`: flags, skin
   tones, keycaps and ZWJ sequences are one cluster), `emoji_count`, `is_emoji_cluster`, `emoji_name` (the file name
@@ -29,6 +37,9 @@
 - `djinn-scaffold` (`djinnc new|init|doctor`) reads its command line with `std::cli`: `--help` per command, typo suggestions, and exit code 2 for unknown options.
 
 ### Fixed
+
+- `--sanitize=address` and `thread` on Linux: the module constructors LLVM adds (which register the instrumented
+  globals) were emitted in `.ctors`, which lld and glibc do not run; they now go in `.init_array`.
 
 Found by the libFuzzer targets in `fuzz/`:
 
