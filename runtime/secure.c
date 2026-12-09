@@ -17,6 +17,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <strings.h>   // explicit_bzero on the BSDs (glibc has it in string.h too)
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -36,9 +38,11 @@ DJINN_NOINLINE void __djinn_secure_zero(void* data, uint64_t length)
     }
 #if defined(_WIN32)
     SecureZeroMemory(data, (size_t)length);
-#elif defined(__GLIBC__) || defined(__BIONIC__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__NetBSD__)
+#elif defined(__GLIBC__) || defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__NetBSD__)
     explicit_bzero(data, (size_t)length);
 #else
+    // Android (bionic's headers in the NDK do not declare explicit_bzero), musl, macOS: volatile stores, which the
+    // compiler may not drop either, plus the barrier below.
     volatile unsigned char* bytes = (volatile unsigned char*)data;
     for (uint64_t i = 0; i < length; i++)
     {
