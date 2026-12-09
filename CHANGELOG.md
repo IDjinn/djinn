@@ -4,6 +4,14 @@
 
 ### Added
 
+- `--sanitize=fuzzer` (Linux): LLVM's SanitizerCoverage for libFuzzer (inline 8-bit counters, PC table, comparison
+  operands, stack depth) and libFuzzer linked without its `main`, so a Djinn `main` drives it through
+  `LLVMFuzzerRunDriver`. Combines with `address`.
+- `fuzz/`: libFuzzer targets for the djinnc lexer, macros and parser, the std's HTTP server (framing, fragmented reads,
+  chunked bodies, an end-to-end server with image, JSON and form uploads), URL, JSON, XML, TOML, CSV, UTF-8, number and
+  codec functions, and the runtime's image decoders and capability file system; a Docker image
+  (`.github/workflows/fuzz.yml`) and a supervisor (`fuzz/host/`) that runs them around the clock on a shared machine
+  within a CPU budget and files a GitHub issue for each new crash.
 - `std::net::HttpServer<H>`: an HTTP/1.1 server over `Socket`. A handler implements `HttpHandler`
   (`task<HttpServerResponse> handle(HttpServerRequest request)`); each connection runs on its own task. Persistent
   connections, pipelining, `Content-Length` and chunked request bodies, `Expect: 100-continue`, `Date`, `HEAD`.
@@ -49,6 +57,8 @@
 
 ### Fixed
 
+- `--sanitize=address` and `thread` on Linux: the module constructors LLVM adds (which register the instrumented
+  globals) were emitted in `.ctors`, which lld and glibc do not run; they now go in `.init_array`.
 - `Socket.connect`, `send`, `recv` and `accept` no longer wait forever when the runtime call fails at once.
 - An unknown escape in a char literal (`'\b'`, `'\f'`) is error E1004, as it already was in strings; it used to be read
   as the letter after the backslash.

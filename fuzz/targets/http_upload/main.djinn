@@ -1,0 +1,175 @@
+import std::sys;
+import std::types;
+import std::text;
+import std::net;
+import std::util;
+
+namespace fuzz;
+
+// A real HttpServer on 127.0.0.1 with upload endpoints: /image decodes the body with the runtime's picture decoders,
+// /json parses it, /form reads it as a query string, anything else echoes. The input is a client: its first byte picks
+// the sizes of the writes the rest is sent in (so the server reads requests, chunked bodies and pipelined requests in
+// fragments), then the client closes its side and reads the answer. The answer must be HTTP/1.1 responses whose header
+// lines are only the ones the server and the handler write (no response splitting from decoded query values).
+
+extern "C" {
+    ptr<u8> djinn_image_decode(ptr<u8> data, u64 size, i32 max_width, i32 max_height, ptr<i32> width, ptr<i32> height);
+    i32 djinn_image_probe(ptr<u8> data, u64 size, ptr<i32> width, ptr<i32> height, ptr<i32> orientation);
+    void djinn_image_free(ptr<u8> pixels);
+    i32 shutdown(i32 socket, i32 how);
+    void* logger_get(i8* name, i32 output, i32 level);
+    void logger_set_level(void* logger, i32 level);
+}
+
+struct Upload : HttpHandler {
+    i32 calls;
+
+    async task<HttpServerResponse> handle(HttpServerRequest request) {
+        this.calls = this.calls + 1;
+        str path = request.path();
+        str body = request.body();
+        mut string_builder text = string_builder();
+        unsafe {
+            if (path.startsWith("/image")) {
+                mut i32 width = 0;
+                mut i32 height = 0;
+                mut i32 orientation = 0;
+                i32 kind = djinn_image_probe((ptr<u8>)body.data, (u64)body.length, &width, &height, &orientation);
+                ptr<u8> pixels = djinn_image_decode((ptr<u8>)body.data, (u64)body.length, 64, 64, &width, &height);
+                if (pixels != null) {
+                    text.append($"image {kind} {width}x{height}");
+                    djinn_image_free(pixels);
+                } else {
+                    text.append("not an image");
+                }
+            } else if (path.startsWith("/json")) {
+                JsonDocument document = JsonDocument.parse(body);
+                if (document.ok()) {
+                    text.append($"json {document.root().kind()} {document.root().length()}");
+                } else {
+                    text.append("bad json");
+                }
+            } else if (path.startsWith("/form")) {
+                QueryString form = QueryString(body);
+                text.append($"form {form.count()}");
+                string? name = form.get("name");
+            } else {
+                text.append($"{request.method()} {path} {body.length} {request.header_count()}");
+            }
+        }
+        mut HttpServerResponse response = HttpServerResponse.text(200, text.as_str());
+        string? echo = request.query_value("echo");
+        if (echo is Value value) {
+            unsafe { response.set_header("X-Echo", str.view(value.data, value.length)); }
+        }
+        return response;
+    }
+}
+
+unsafe static mut ptr upload_server = null;
+unsafe static mut i32 upload_port = 0;
+
+unsafe async task<i32> start() {
+    HttpServerOptions options = {
+        .port = 0,
+        .max_header_size = ByteSize.from_kib(8),
+        .max_body_size = ByteSize.from_kib(64),
+        .request_timeout = Duration.from_millis(200),
+        .idle_timeout = Duration.from_millis(50),
+        .send_timeout = Duration.from_millis(200)
+    };
+    HttpServer<Upload>* server = (HttpServer<Upload>*)__djinn_alloc_zeroed((size_long)sizeof(HttpServer<Upload>));
+    *server = HttpServer<Upload>(Upload { .calls = 0 }, options);
+    if (!server.start()) { return 0; }
+    logger_set_level(logger_get((i8*)"std.net.http", 1, 0), 5);
+    upload_server = (ptr)server;
+    spawn server.run();
+    return server.port();
+}
+
+unsafe async task<string> exchange(i32 port, str sizes, str wire) {
+    mut Socket client = Socket();
+    if (await client.connect((i8*)"127.0.0.1", port) < (i64)0) { return "connect failed"; }
+    mut size at = 0u;
+    mut size turn = 0u;
+    while (at < wire.length) {
+        mut size count = 1u + (size)((u8)sizes.data[turn % sizes.length]) * 8u;
+        turn = turn + 1u;
+        if (count > wire.length - at) { count = wire.length - at; }
+        if (await client.send_all((void*)(wire.data + at), (i64)count) < (i64)0) { break; }
+        at = at + count;
+    }
+    mut string_builder got = string_builder();
+    if (!client.isConnected()) {
+        // the server answered and closed before taking everything (Socket.recv refuses a socket whose send failed)
+        client.close();
+        return got.into_string();
+    }
+    shutdown((i32)client.fd, 1);
+    i8* buffer = (i8*)__djinn_alloc((size_long)4096);
+    while (got.length() < 1048576u) {
+        i64 n = await client.recv((void*)buffer, 4096);
+        if (n <= (i64)0) { break; }
+        got.append({ .data = buffer, .length = (size)n });
+    }
+    __djinn_free((void*)buffer);
+    client.close();
+    return got.into_string();
+}
+
+bool allowed(str name) {
+    return name.equalsIgnoreCase("content-length") || name.equalsIgnoreCase("connection") || name.equalsIgnoreCase("content-type")
+        || name.equalsIgnoreCase("x-echo") || name.equalsIgnoreCase("date");
+}
+
+// Every response head: a status line, then header lines the server or the handler wrote.
+unsafe void check_answer(str answer) {
+    mut size at = 0u;
+    while (at < answer.length) {
+        str rest = { .data = answer.data + at, .length = answer.length - at };
+        if (!rest.startsWith("HTTP/1.1 ")) { FuzzCheck.fail("the answer holds something other than an HTTP/1.1 response"); }
+        size? end = HttpWire.find_head_end(rest, 0u);
+        mut size head_end = 0u;
+        if (end is Value e) { head_end = e; } else { FuzzCheck.fail("a response head without its end"); }
+        str head = { .data = rest.data, .length = head_end + 2u };
+        mut size line = 0u;
+        mut bool status = true;
+        mut i64 length = 0;
+        while (line < head.length) {
+            mut size stop = line;
+            while (stop + 1u < head.length && !(head.data[stop] == (i8)'\r' && head.data[stop + 1u] == (i8)'\n')) { stop = stop + 1u; }
+            str text = { .data = head.data + line, .length = stop - line };
+            if (!status) {
+                mut size colon = 0u;
+                while (colon < text.length && text.data[colon] != (i8)':') { colon = colon + 1u; }
+                str name = { .data = text.data, .length = colon };
+                if (colon == text.length || !allowed(name)) { FuzzCheck.fail("a response header line the server did not write (response splitting)"); }
+                if (name.equalsIgnoreCase("content-length")) {
+                    str value = HttpWire.trim({ .data = text.data + colon + 1u, .length = text.length - colon - 1u });
+                    length = HttpWire.parse_length(value);
+                }
+            }
+            status = false;
+            line = stop + 2u;
+        }
+        at = at + head_end + 4u + (size)length;
+    }
+}
+
+unsafe i32 one(ptr<u8> data, u64 length) {
+    if (length < 2u) { return 0; }
+    if (upload_port == 0) {
+        upload_port = start().sync;
+        if (upload_port <= 0) { FuzzCheck.fail("the server did not start"); }
+    }
+    str sizes = { .data = (i8*)data, .length = 1u + (size)(data[0] % (u8)4) };
+    if (sizes.length >= (size)length) { return 0; }
+    str wire = { .data = (i8*)data + sizes.length, .length = (size)length - sizes.length };
+    string answer = exchange(upload_port, sizes, wire).sync;
+    check_answer(str.view(answer.data, answer.length));
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}

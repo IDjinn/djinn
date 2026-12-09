@@ -5,6 +5,7 @@ unsafe static mut ptr<i8> target_features = null;
 
 unsafe static mut i32 harden_code = 1;
 unsafe static mut i32 sanitize_code = 0;
+unsafe static mut i32 coverage_configured = 0;
 unsafe static mut i32 fold_inlined_text = 0;
 unsafe static mut i32 import_data = 0;
 unsafe static mut i32 cpu_probed = 0;
@@ -28,20 +29,42 @@ struct ObjectWriter {
     }
 
     // The sanitizer passes run after the optimizer, as clang does; the attribute makes the functions eligible.
+    // Coverage comes first, so the memory sanitizers also check the counters it adds.
     static unsafe ptr<i8> with_sanitizers(ptr module, ptr<i8> pipeline) {
-        if ((sanitize_code & Sanitizer.ADDRESS) == 0 && (sanitize_code & Sanitizer.THREAD) == 0) {
+        if (!Sanitizer.instruments(sanitize_code)) {
             return pipeline;
         }
         ByteBuffer* text = ByteBuffer.create();
         text.append(pipeline);
+        if ((sanitize_code & Sanitizer.FUZZER) != 0) {
+            ObjectWriter.configure_fuzzer_coverage();
+            text.append(",sancov-module");
+        }
         if ((sanitize_code & Sanitizer.ADDRESS) != 0) {
             ObjectWriter.add_function_attribute(module, "sanitize_address");
             text.append(",asan");
-        } else {
+        } else if ((sanitize_code & Sanitizer.THREAD) != 0) {
             ObjectWriter.add_function_attribute(module, "sanitize_thread");
             text.append(",tsan-module,function(tsan)");
         }
         return text.cstr();
+    }
+
+    // The coverage clang's -fsanitize=fuzzer asks for: edges as inline 8-bit counters with their PC table, comparison
+    // operands for the fuzzer's value profile, and the stack depth. The pass reads these options, not pipeline parameters.
+    static unsafe void configure_fuzzer_coverage() {
+        if (coverage_configured != 0) {
+            return;
+        }
+        coverage_configured = 1;
+        ptr<ptr> arguments = CodeGenerator.array_of(6);
+        arguments[0] = (ptr)"djinnc";
+        arguments[1] = (ptr)"-sanitizer-coverage-level=3";
+        arguments[2] = (ptr)"-sanitizer-coverage-inline-8bit-counters";
+        arguments[3] = (ptr)"-sanitizer-coverage-pc-table";
+        arguments[4] = (ptr)"-sanitizer-coverage-trace-compares";
+        arguments[5] = (ptr)"-sanitizer-coverage-stack-depth";
+        LLVMParseCommandLineOptions(6, (ptr<ptr<i8>>)arguments, (ptr<i8>)0);
     }
 
     // 'sspstrong' on every defined function: a canary guards each frame that has an array or a taken address.
@@ -65,6 +88,46 @@ struct ObjectWriter {
                 LLVMAddAttributeAtIndex(function, AttributeIndex.FUNCTION, attribute);
             }
         }
+    }
+
+    // The target machines of the C API leave TargetOptions.UseInitArray off, so LLVM would put llvm.global_ctors (the
+    // module constructors of the sanitizers and of the fuzzer's coverage) in .ctors, which lld and glibc never run. Each
+    // one becomes a pointer in .init_array.<priority>, in the comdat of its function.
+    static unsafe void ctors_to_init_array(ptr module) {
+        ptr ctors = LLVMGetNamedGlobal(module, "llvm.global_ctors");
+        if (ctors == null) {
+            return;
+        }
+        ptr entries = LLVMGetInitializer(ctors);
+        if (entries == null) {
+            return;
+        }
+        ptr pointer_type = LLVMPointerTypeInContext(LLVMGetModuleContext(module), 0);
+        i32 count = LLVMGetNumOperands(entries);
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            ptr entry = LLVMGetOperand(entries, (u32)i);
+            if (LLVMGetNumOperands(entry) < 2) {
+                continue;
+            }
+            u64 priority = LLVMConstIntGetZExtValue(LLVMGetOperand(entry, 0u));
+            ptr function = LLVMGetOperand(entry, 1u);
+            ByteBuffer* section = ByteBuffer.create();
+            section.append(".init_array");
+            if (priority < 65535u) {
+                section.append(".");
+                section.append_unsigned(priority);
+            }
+            ptr slot = LLVMAddGlobal(module, pointer_type, "djinn.init_array");
+            LLVMSetInitializer(slot, function);
+            LLVMSetLinkage(slot, LlvmConst.LINKAGE_INTERNAL);
+            LLVMSetSection(slot, section.cstr());
+            LLVMSetAlignment(slot, 8u);
+            ptr comdat = LLVMGetComdat(function);
+            if (comdat != null) {
+                LLVMSetComdat(slot, comdat);
+            }
+        }
+        LLVMDeleteGlobal(ctors);
     }
 
     // Module flags LLVM turns into code: hardware control-flow markers (endbr64 / BTI+PAC) at standard, Control Flow
@@ -371,6 +434,9 @@ struct ObjectWriter {
         }
         if (import_data != 0) {
             ObjectWriter.import_external_data(module);
+        }
+        if (!jit && (Target.is_linux() || Target.is_android())) {
+            ObjectWriter.ctors_to_init_array(module);
         }
 
         i32 failed = LLVMTargetMachineEmitToFile(machine, module, path, kind, &message);

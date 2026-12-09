@@ -1,0 +1,197 @@
+import std::types;
+import std::text;
+import std::net;
+
+namespace fuzz;
+
+// The bytes a client sends on one connection, framed the way HttpServer.serve frames them: find the end of the head
+// (scanning only from 3 bytes before what arrived last), parse it, take a Content-Length or chunked body (decoding again
+// as more arrives), and go on with the next pipelined request. The connection is replayed twice: with every byte in one
+// read, and in fragments whose sizes come from the first input byte. Both must frame the same requests with the same
+// bodies and end the same way, and every parsed head must hold the parser's invariants.
+
+struct Limits {
+    const size MAX_HEAD = 2048u;
+    const i64 MAX_BODY = 4096;
+}
+
+bool inside(str part, str whole) {
+    return part.length <= whole.length;
+}
+
+unsafe void check_request(str head) {
+    result<HttpServerRequest, HttpRequestError> parsed = HttpServerRequest.parse(head, "", 100);
+    if (parsed is Error problem) {
+        if (problem.offset > head.length || problem.reason.length == 0u) { FuzzCheck.fail("rejection offset past the head or without a reason"); }
+        if (problem.status != 400 && problem.status != 431 && problem.status != 501 && problem.status != 505) { FuzzCheck.fail("rejection with an unexpected status"); }
+        return;
+    }
+    if (parsed is Ok request) {
+        str target = request.target();
+        if (request.method().length == 0u || !inside(target, head)) { FuzzCheck.fail("empty method or target outside the head"); }
+        if (request.path().length > target.length || request.query().length > target.length) { FuzzCheck.fail("path or query longer than the target"); }
+        i32 count = request.header_count();
+        for (mut i32 i = -2; i <= count + 1; i = i + 1) {
+            if (!inside(request.header_name(i), head) || !inside(request.header_value(i), head)) { FuzzCheck.fail("header outside the head"); }
+        }
+        if (request.header_name(count).length != 0u || request.header_name(-1).length != 0u) { FuzzCheck.fail("header name past the header list"); }
+        QueryString pairs = request.query_string();
+        for (mut i32 i = -1; i <= pairs.count(); i = i + 1) {
+            if (pairs.raw_name_at(i).length + pairs.raw_value_at(i).length > request.query().length) { FuzzCheck.fail("query pair longer than the query"); }
+            string? name = pairs.name_at(i);
+            string? value = pairs.value_at(i);
+            if (!pairs.in_range(i) && (!(name is Empty) || !(value is Empty))) { FuzzCheck.fail("query pair outside the range has a value"); }
+        }
+        string? first = request.query_value("a");
+        if (request.is_chunked() && request.content_length() >= (i64)0) { FuzzCheck.fail("both chunked and a Content-Length"); }
+        bool keep = request.keep_alive();
+        str host = request.header("host");
+        if (!inside(host, head) || (keep && request.minor() != 0 && request.minor() != 1)) { FuzzCheck.fail("host outside the head or unknown version"); }
+        str? raw_host = HttpWire.find_header(head, "host");
+        bool close = HttpWire.has_token(request.header("connection"), "close");
+    }
+}
+
+// The wire, handed out in reads of `step` bytes at most (0: everything at once). Read sizes cycle through `sizes`.
+struct Wire {
+    str bytes;
+    size at;
+    str sizes;
+    size turn;
+
+    public bool more() {
+        return this.at < this.bytes.length;
+    }
+
+    public unsafe void read_into(string_builder* pending) {
+        mut size count = this.bytes.length - this.at;
+        if (this.sizes.length > 0u) {
+            size step = 1u + (size)((u8)this.sizes.data[this.turn % this.sizes.length] % (u8)32);
+            this.turn = this.turn + 1u;
+            if (step < count) {
+                count = step;
+            }
+        }
+        pending.append({ .data = this.bytes.data + this.at, .length = count });
+        this.at = this.at + count;
+    }
+}
+
+unsafe str tail(string_builder* pending, size start) {
+    str all = pending.as_str();
+    return { .data = all.data + start, .length = all.length - start };
+}
+
+unsafe string_builder drop_front(string_builder* pending, size count) {
+    mut string_builder rest = string_builder();
+    rest.append(tail(pending, count));
+    return rest;
+}
+
+// What one connection frames, as text: one line per request or rejection, and how the connection ended.
+unsafe string serve(Wire* wire) {
+    mut string_builder log = string_builder();
+    mut string_builder pending = string_builder();
+    for (mut i32 round = 0; round < 64; round = round + 1) {
+        mut size? found = HttpWire.find_head_end(pending.as_str(), 0u);
+        while (found is Empty) {
+            if (pending.length() >= Limits.MAX_HEAD) {
+                log.append("reject 431 (no head end)\n");
+                return log.into_string();
+            }
+            if (!wire.more()) {
+                log.append("end\n");
+                return log.into_string();
+            }
+            mut size resume = pending.length();
+            if (resume > 3u) { resume = resume - 3u; } else { resume = 0u; }
+            wire.read_into(&pending);
+            found = HttpWire.find_head_end(pending.as_str(), resume);
+        }
+        mut size head_end = 0u;
+        if (found is Value end) { head_end = end; }
+        if (head_end + 4u > pending.length()) { FuzzCheck.fail("head end past the data"); }
+        if (head_end + 4u > Limits.MAX_HEAD) {
+            log.append("reject 431\n");
+            return log.into_string();
+        }
+        str head = { .data = pending.as_str().data, .length = head_end + 2u };
+        check_request(head);
+        result<HttpServerRequest, HttpRequestError> parsed = HttpServerRequest.parse(head, "", 100);
+        mut bool chunked = false;
+        mut i64 body_length = 0;
+        if (parsed is Ok request) {
+            chunked = request.is_chunked();
+            body_length = request.content_length();
+            log.append(request.method());
+            log.append(" ");
+            log.append(request.target());
+        } else if (parsed is Error problem) {
+            log.append($"reject {problem.status}\n");
+            return log.into_string();
+        }
+        if (body_length < (i64)0) { body_length = 0; }
+        if (body_length > Limits.MAX_BODY) {
+            log.append(" reject 413\n");
+            return log.into_string();
+        }
+        size body_start = head_end + 4u;
+        mut string_builder body = string_builder();
+        mut size consumed = 0u;
+        if (chunked) {
+            mut i64 used = HttpChunked.decode(tail(&pending, body_start), Limits.MAX_BODY, &body);
+            while (used == (i64)0) {
+                if (!wire.more()) {
+                    log.append(" end in body\n");
+                    return log.into_string();
+                }
+                wire.read_into(&pending);
+                body.clear();
+                used = HttpChunked.decode(tail(&pending, body_start), Limits.MAX_BODY, &body);
+            }
+            if (used < (i64)0) {
+                log.append($" reject chunked {used}\n");
+                return log.into_string();
+            }
+            if (used > (i64)(pending.length() - body_start)) { FuzzCheck.fail("chunked decode consumed past its input"); }
+            if (body.length() > (size)Limits.MAX_BODY) { FuzzCheck.fail("chunked body over the limit"); }
+            consumed = body_start + (size)used;
+        } else {
+            while (pending.length() < body_start + (size)body_length) {
+                if (!wire.more()) {
+                    log.append(" end in body\n");
+                    return log.into_string();
+                }
+                wire.read_into(&pending);
+            }
+            body.append({ .data = pending.as_str().data + body_start, .length = (size)body_length });
+            consumed = body_start + (size)body_length;
+        }
+        log.append($" body {body.length()}: ");
+        log.append(body.as_str());
+        log.append("\n");
+        pending = drop_front(&pending, consumed);
+    }
+    log.append("limit\n");
+    return log.into_string();
+}
+
+unsafe i32 one(ptr<u8> data, u64 length) {
+    if (length < 2u) { return 0; }
+    size cut = 1u + (size)(data[0] % (u8)16);
+    if (cut >= (size)length) { return 0; }
+    str sizes = { .data = (i8*)data, .length = cut };
+    str bytes = { .data = (i8*)data + cut, .length = (size)length - cut };
+    mut Wire whole = { .bytes = bytes, .at = 0u, .sizes = "", .turn = 0u };
+    mut Wire pieces = { .bytes = bytes, .at = 0u, .sizes = sizes, .turn = 0u };
+    string at_once = serve(&whole);
+    string fragmented = serve(&pieces);
+    if (str.view(at_once.data, at_once.length) != str.view(fragmented.data, fragmented.length)) {
+        FuzzCheck.fail("the requests framed from fragmented reads differ from one read");
+    }
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}
