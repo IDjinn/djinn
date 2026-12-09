@@ -1,0 +1,348 @@
+import std::types;
+import std::types::constraints;
+import std::memory;
+import std::libc;
+
+namespace fuzz;
+
+// A block the script holds: where it is, how big, which allocator gave it and the byte pattern written into it.
+struct Held {
+    u64 address;
+    u64 size;
+    u32 tag;
+    i32 kind;
+    u32 serial;
+}
+
+struct Kinds {
+    const i32 NONE = 0;
+    const i32 HEAP = 1;
+    const i32 ARENA = 2;
+    const i32 POOL = 3;
+    const u32 SLOTS = 48;
+    const u32 MARKS = 8;
+}
+
+unsafe static mut i32 payload_disposals = 0;
+
+struct Payload : Disposable {
+    i64 value;
+
+    public void disposable() {
+        payload_disposals = payload_disposals + 1;
+    }
+}
+
+struct Cell {
+    i64 wide;
+    i32 narrow;
+    i8 flag;
+}
+
+[ForceInline] i8 pattern(u32 tag, u64 index) {
+    return (i8)(u8)((tag + (u32)(index & 65535u) * 31u) & 255u);
+}
+
+unsafe void fill(i8* data, u64 size, u32 tag) {
+    for (mut u64 i = 0u; i < size; i = i + 1u) {
+        data[i] = pattern(tag, i);
+    }
+}
+
+unsafe bool holds(i8* data, u64 size, u32 tag) {
+    for (mut u64 i = 0u; i < size; i = i + 1u) {
+        if (data[i] != pattern(tag, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+unsafe bool zeroed(i8* data, u64 size) {
+    for (mut u64 i = 0u; i < size; i = i + 1u) {
+        if (data[i] != (i8)0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The first and last 64 bytes of a block keep their pattern (cheap enough for every step).
+unsafe bool ends_hold(i8* data, u64 size, u32 tag) {
+    if (size <= 128u) {
+        return holds(data, size, tag);
+    }
+    for (mut u64 i = 0u; i < 64u; i = i + 1u) {
+        if (data[i] != pattern(tag, i) || data[size - 64u + i] != pattern(tag, size - 64u + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Every block still held keeps its own pattern: two live blocks that overlap, or a release that hands out memory
+// still in use, breaks one of them. After each step only the ends of the blocks are read; at the end, all of them.
+unsafe void check_all(Held* held, bool whole) {
+    for (mut u32 i = 0u; i < Kinds.SLOTS; i = i + 1u) {
+        if (held[i].kind == Kinds.NONE) {
+            continue;
+        }
+        i8* data = (i8*)held[i].address;
+        if ((whole && !holds(data, held[i].size, held[i].tag)) || (!whole && !ends_hold(data, held[i].size, held[i].tag))) {
+            FuzzCheck.fail("a live block lost its contents (overlap or reuse of memory still held)");
+        }
+    }
+}
+
+// A heap size: mostly small, sometimes up to 64 KiB.
+unsafe u64 heap_size(FuzzInput* input) {
+    u32 shape = input.next_u8();
+    if ((shape & 15u) == 15u) {
+        return (u64)(input.next_u32() % 65536u) + 1u;
+    }
+    return (u64)(input.next_u16() % 1024u) + 1u;
+}
+
+// Stack arrays of a size known only at run time, in a chain of calls: each frame's array must start zeroed and keep
+// its bytes while deeper frames come and go.
+unsafe u64 nested_frames(FuzzInput* input, u32 depth) {
+    u64 count = (u64)input.below(1024u) + 1u;
+    i8* frame = i8[count];
+    if (!zeroed(frame, count)) {
+        FuzzCheck.fail("a stack array did not start zeroed");
+    }
+    fill(frame, count, depth * 7u + 3u);
+    mut u64 below = 0u;
+    if (depth < 40u && (input.next_u8() % 4u) != 0u) {
+        below = nested_frames(input, depth + 1u);
+    }
+    if (!holds(frame, count, depth * 7u + 3u)) {
+        FuzzCheck.fail("a stack array changed under a deeper call");
+    }
+    return below + count;
+}
+
+// Stack arrays inside a loop body: each round gets fresh zeroed memory, and the struct arrays keep every field.
+unsafe void looped_frames(FuzzInput* input) {
+    u32 rounds = input.below(128u) + 1u;
+    u64 count = (u64)input.below(2048u) + 1u;
+    u64 cells = (u64)input.below(256u) + 1u;
+    for (mut u32 round = 0u; round < rounds; round = round + 1u) {
+        i8* scratch = i8[count];
+        if (!zeroed(scratch, count)) {
+            FuzzCheck.fail("a stack array in a loop did not start zeroed");
+        }
+        fill(scratch, count, round);
+        Cell* table = Cell[cells];
+        for (mut u64 i = 0u; i < cells; i = i + 1u) {
+            if (table[i].wide != 0 || table[i].narrow != 0 || table[i].flag != (i8)0) {
+                FuzzCheck.fail("a struct stack array did not start zeroed");
+            }
+            table[i].wide = (i64)i * -3;
+            table[i].narrow = (i32)round;
+            table[i].flag = (i8)(u8)(i & 127u);
+        }
+        for (mut u64 i = 0u; i < cells; i = i + 1u) {
+            if (table[i].wide != (i64)i * -3 || table[i].narrow != (i32)round || table[i].flag != (i8)(u8)(i & 127u)) {
+                FuzzCheck.fail("a struct stack array lost a field");
+            }
+        }
+        if (!holds(scratch, count, round)) {
+            FuzzCheck.fail("a stack array in a loop was overwritten");
+        }
+    }
+}
+
+// shared<T> clones down a chain of calls: the count follows the clones and the payload is disposed exactly once.
+unsafe void share_down(shared<Payload>* root, FuzzInput* input, i32 depth) {
+    shared<Payload> copy = root.clone();
+    if (copy.references() != depth + 2) {
+        FuzzCheck.fail("shared::clone did not count the new reference");
+    }
+    if (depth < 12 && (input.next_u8() & 1u) == 1u) {
+        share_down(&copy, input, depth + 1);
+    }
+    if (copy.references() != depth + 2) {
+        FuzzCheck.fail("a deeper clone was not released");
+    }
+    if (copy.get().value != root.get().value) {
+        FuzzCheck.fail("a clone sees another payload");
+    }
+}
+
+unsafe void sharing(FuzzInput* input) {
+    payload_disposals = 0;
+    i64 value = (i64)input.next_u64();
+    {
+        shared<Payload> root = shared<Payload>({ .value = value });
+        share_down(&root, input, 0);
+        if (root.references() != 1) {
+            FuzzCheck.fail("shared references left after every clone was released");
+        }
+        if (payload_disposals != 0) {
+            FuzzCheck.fail("the shared payload was disposed while a reference was alive");
+        }
+        owner<i64> boxed = owner<i64>(value);
+        if (*boxed.get() != value) {
+            FuzzCheck.fail("owner does not hold its value");
+        }
+    }
+    if (payload_disposals != 1) {
+        FuzzCheck.fail("the shared payload was not disposed exactly once");
+    }
+}
+
+unsafe void release(Held* held, u32 slot, arena* region, pool* cells) {
+    if (held[slot].kind == Kinds.HEAP) {
+        allocator.heap().release((i8*)held[slot].address, held[slot].size);
+    } else if (held[slot].kind == Kinds.POOL) {
+        allocator.from_pool(cells).release((i8*)held[slot].address, held[slot].size);
+    }
+    held[slot].kind = Kinds.NONE;
+}
+
+// The heap, an arena and a pool driven by the script, every block checked against the pattern written into it.
+unsafe i32 one(ptr<u8> data, u64 length) {
+    mut FuzzInput input = FuzzInput.of(data, length);
+    u64 block_size = (u64)input.below(4096u) + 1u;
+    u64 pool_block = (u64)input.below(512u) + 1u;
+    u64 per_chunk = (u64)input.below(32u) + 1u;
+    Held* held = (Held*)__djinn_alloc_zeroed((u64)Kinds.SLOTS * sizeof(Held));
+    arena_mark* marks = (arena_mark*)__djinn_alloc_zeroed((u64)Kinds.MARKS * sizeof(arena_mark));
+    u32* mark_serials = (u32*)__djinn_alloc_zeroed((u64)Kinds.MARKS * 4u);
+    mut u32 mark_count = 0u;
+    mut u32 serial = 1u;
+    mut u64 arena_bytes = 0u;
+    {
+        arena region = arena(block_size);
+        pool cells = pool(pool_block, per_chunk);
+        mut u32 steps = 0u;
+        while (input.more() && steps < 512u) {
+            steps = steps + 1u;
+            u32 op = input.next_u8() % 12u;
+            u32 slot = input.below(Kinds.SLOTS);
+            u32 tag = input.next_u8();
+            if (op == 0u || op == 1u) {
+                release(&held[0], slot, &region, &cells);
+                u64 size = heap_size(&input);
+                mut i8* block = (i8*)0;
+                if (op == 0u) {
+                    block = allocator.heap().alloc(size);
+                } else {
+                    block = (i8*)__djinn_alloc_zeroed(size);
+                    if (!zeroed(block, size)) { FuzzCheck.fail("__djinn_alloc_zeroed gave a block that is not zeroed"); }
+                }
+                fill(block, size, tag);
+                held[slot] = { .address = (u64)block, .size = size, .tag = tag, .kind = Kinds.HEAP, .serial = serial };
+            } else if (op == 2u) {
+                // grow or shrink a held block through its allocator: the bytes both sizes cover survive
+                if (held[slot].kind == Kinds.NONE) { continue; }
+                mut u64 size = heap_size(&input);
+                i8* old = (i8*)held[slot].address;
+                u64 old_size = held[slot].size;
+                mut i8* moved = (i8*)0;
+                if (held[slot].kind == Kinds.HEAP) {
+                    moved = allocator.heap().resize(old, old_size, size);
+                } else if (held[slot].kind == Kinds.ARENA) {
+                    moved = allocator.from_arena(&region).resize(old, old_size, size);
+                    arena_bytes = arena_bytes + size;
+                } else {
+                    size = (u64)input.below((u32)cells.block_size()) + 1u;
+                    moved = allocator.from_pool(&cells).resize(old, old_size, size);
+                    if (moved != old) { FuzzCheck.fail("pool resize moved a block"); }
+                }
+                mut u64 kept = old_size;
+                if (size < kept) { kept = size; }
+                if (!holds(moved, kept, held[slot].tag)) { FuzzCheck.fail("resize lost the bytes both sizes cover"); }
+                fill(moved, size, tag);
+                held[slot].address = (u64)moved;
+                held[slot].size = size;
+                held[slot].tag = tag;
+                held[slot].serial = serial;
+            } else if (op == 3u) {
+                release(&held[0], slot, &region, &cells);
+            } else if (op == 4u) {
+                release(&held[0], slot, &region, &cells);
+                u64 alignment = 1u << (u64)(input.next_u8() % 5u);
+                mut u64 size = (u64)input.next_u16() % 2048u;
+                if ((tag & 31u) == 31u) { size = (u64)(input.next_u32() % 65536u); }
+                i8* block = region.alloc(size, alignment);
+                if ((u64)block % alignment != 0u) { FuzzCheck.fail("arena::alloc broke the alignment"); }
+                arena_bytes = arena_bytes + size;
+                if (region.allocated() != arena_bytes) { FuzzCheck.fail("arena::allocated does not add up"); }
+                fill(block, size, tag);
+                held[slot] = { .address = (u64)block, .size = size, .tag = tag, .kind = Kinds.ARENA, .serial = serial };
+            } else if (op == 5u) {
+                release(&held[0], slot, &region, &cells);
+                u64 size = (u64)input.next_u16() % 1024u + 1u;
+                i8* block = region.alloc_zeroed(size, 16u);
+                if (!zeroed(block, size)) { FuzzCheck.fail("arena::alloc_zeroed gave bytes that are not zero"); }
+                arena_bytes = arena_bytes + size;
+                fill(block, size, tag);
+                held[slot] = { .address = (u64)block, .size = size, .tag = tag, .kind = Kinds.ARENA, .serial = serial };
+            } else if (op == 6u) {
+                if (mark_count < Kinds.MARKS) {
+                    marks[mark_count] = region.mark();
+                    mark_serials[mark_count] = serial;
+                    mark_count = mark_count + 1u;
+                }
+            } else if (op == 7u) {
+                // back to a mark: the arena blocks taken after it are gone, the ones before it keep their bytes
+                if (mark_count == 0u) { continue; }
+                u32 back = input.below(mark_count);
+                region.reset_to(marks[back]);
+                for (mut u32 i = 0u; i < Kinds.SLOTS; i = i + 1u) {
+                    if (held[i].kind == Kinds.ARENA && held[i].serial >= mark_serials[back]) {
+                        held[i].kind = Kinds.NONE;
+                    }
+                }
+                mark_count = back + 1u;
+            } else if (op == 8u) {
+                region.reset();
+                arena_bytes = 0u;
+                mark_count = 0u;
+                for (mut u32 i = 0u; i < Kinds.SLOTS; i = i + 1u) {
+                    if (held[i].kind == Kinds.ARENA) { held[i].kind = Kinds.NONE; }
+                }
+                if (region.allocated() != 0u) { FuzzCheck.fail("arena::reset left bytes counted"); }
+            } else if (op == 9u) {
+                release(&held[0], slot, &region, &cells);
+                u64 before = cells.in_use();
+                i8* block = allocator.from_pool(&cells).alloc(cells.block_size());
+                if (cells.in_use() != before + 1u) { FuzzCheck.fail("pool::in_use did not count an acquire"); }
+                if ((u64)block % 16u != 0u) { FuzzCheck.fail("a pool block is not 16-byte aligned"); }
+                fill(block, cells.block_size(), tag);
+                held[slot] = { .address = (u64)block, .size = cells.block_size(), .tag = tag, .kind = Kinds.POOL, .serial = serial };
+            } else if (op == 10u) {
+                u64 total = nested_frames(&input, 0u);
+                if (total == 0u) { FuzzCheck.fail("no stack array was made"); }
+            } else {
+                if ((tag & 1u) == 0u) {
+                    looped_frames(&input);
+                } else {
+                    sharing(&input);
+                }
+            }
+            serial = serial + 1u;
+            check_all(&held[0], false);
+        }
+        check_all(&held[0], true);
+        mut u64 pooled = 0u;
+        for (mut u32 i = 0u; i < Kinds.SLOTS; i = i + 1u) {
+            if (held[i].kind == Kinds.POOL) { pooled = pooled + 1u; }
+        }
+        if (cells.in_use() != pooled) { FuzzCheck.fail("pool::in_use does not match the blocks held"); }
+        for (mut u32 i = 0u; i < Kinds.SLOTS; i = i + 1u) {
+            release(&held[0], i, &region, &cells);
+        }
+        if (cells.in_use() != 0u) { FuzzCheck.fail("pool blocks still in use after every release"); }
+    }
+    __djinn_free((void*)mark_serials);
+    __djinn_free((void*)marks);
+    __djinn_free((void*)held);
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}

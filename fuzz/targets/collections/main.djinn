@@ -1,0 +1,584 @@
+import std::types;
+import std::types::constraints;
+import std::collections;
+import std::memory;
+import std::libc;
+
+namespace fuzz;
+
+extern "C" {
+    void __djinn_alloc_stats(ptr<u64> out);
+}
+
+// A plain reference for the containers: a heap buffer of i64 and a count, with the obvious O(n) operations.
+struct Model {
+    i64* items;
+    u32 count;
+    u32 limit;
+
+    public static unsafe Model create(u32 limit) {
+        Model model = { .items = (i64*)__djinn_alloc_zeroed((u64)limit * 8u + 8u), .count = 0u, .limit = limit };
+        return model;
+    }
+
+    public bool full() {
+        return this.count >= this.limit;
+    }
+
+    public unsafe void insert(u32 index, i64 value) {
+        mut u32 i = this.count;
+        while (i > index) {
+            this.items[i] = this.items[i - 1u];
+            i = i - 1u;
+        }
+        this.items[index] = value;
+        this.count = this.count + 1u;
+    }
+
+    public unsafe i64 remove(u32 index) {
+        i64 removed = this.items[index];
+        for (mut u32 i = index; i + 1u < this.count; i = i + 1u) {
+            this.items[i] = this.items[i + 1u];
+        }
+        this.count = this.count - 1u;
+        return removed;
+    }
+
+    public unsafe i32 find(i64 value) {
+        for (mut u32 i = 0u; i < this.count; i = i + 1u) {
+            if (this.items[i] == value) {
+                return (i32)i;
+            }
+        }
+        return -1;
+    }
+
+    public unsafe u32 smallest() {
+        mut u32 best = 0u;
+        for (mut u32 i = 1u; i < this.count; i = i + 1u) {
+            if (this.items[i] < this.items[best]) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    public unsafe void reverse(u32 start, u32 length) {
+        if (length < 2u) {
+            return;
+        }
+        mut u32 low = start;
+        mut u32 high = start + length - 1u;
+        while (low < high) {
+            i64 swap = this.items[low];
+            this.items[low] = this.items[high];
+            this.items[high] = swap;
+            low = low + 1u;
+            high = high - 1u;
+        }
+    }
+
+    public unsafe void sort() {
+        for (mut u32 i = 1u; i < this.count; i = i + 1u) {
+            i64 value = this.items[i];
+            mut u32 j = i;
+            while (j > 0u && this.items[j - 1u] > value) {
+                this.items[j] = this.items[j - 1u];
+                j = j - 1u;
+            }
+            this.items[j] = value;
+        }
+    }
+
+    public unsafe void release() {
+        __djinn_free((void*)this.items);
+    }
+}
+
+// Mostly a few small values (so duplicates, collisions and tombstones are common), sometimes any i64.
+unsafe i64 value_of(FuzzInput* input) {
+    u32 shape = input.next_u8();
+    if (shape >= 224u) {
+        return (i64)input.next_u64();
+    }
+    return (i64)(shape % 48u) - 24;
+}
+
+unsafe void same_array(array<i64>* items, Model* model, i8* what) {
+    if ((u32)items.length() != model.count) {
+        FuzzCheck.fail(what);
+    }
+    for (mut u32 i = 0u; i < model.count; i = i + 1u) {
+        if (items.get((size)i) != model.items[i]) {
+            FuzzCheck.fail(what);
+        }
+    }
+}
+
+unsafe void array_script(FuzzInput* input, array<i64>* items, u32 limit) {
+    mut Model model = Model.create(limit);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 400u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 15u;
+        i64 value = value_of(input);
+        if (op <= 2u && !model.full()) {
+            if (op == 0u) {
+                items.push(value);
+                model.insert(model.count, value);
+            } else {
+                u32 at = input.below(model.count + 1u);
+                items.insert((size)at, value);
+                model.insert(at, value);
+            }
+        } else if (op == 3u && model.count > 0u) {
+            if (items.pop() != model.remove(model.count - 1u)) { FuzzCheck.fail("array::pop gave the wrong value"); }
+        } else if (op == 4u && model.count > 0u) {
+            u32 at = input.below(model.count);
+            if (items.remove_at((size)at) != model.remove(at)) { FuzzCheck.fail("array::remove_at gave the wrong value"); }
+        } else if (op == 5u && model.count > 0u) {
+            u32 at = input.below(model.count);
+            i64 removed = model.items[at];
+            model.items[at] = model.items[model.count - 1u];
+            model.count = model.count - 1u;
+            if (items.swap_remove((size)at) != removed) { FuzzCheck.fail("array::swap_remove gave the wrong value"); }
+        } else if (op == 6u && model.count > 0u) {
+            u32 at = input.below(model.count);
+            items.set((size)at, value);
+            model.items[at] = value;
+        } else if (op == 7u) {
+            if (items.index_of(value) != model.find(value)) { FuzzCheck.fail("array::index_of disagrees with a linear search"); }
+            if (items.contains(value) != (model.find(value) >= 0)) { FuzzCheck.fail("array::contains disagrees with a linear search"); }
+        } else if (op == 8u) {
+            items.reverse();
+            model.reverse(0u, model.count);
+        } else if (op == 9u) {
+            items.clear();
+            model.count = 0u;
+        } else if (op == 10u) {
+            items.reserve((size)input.below(limit + 1u));
+        } else if (op == 11u) {
+            Sorting.sort(items.as_slice());
+            model.sort();
+            if (!Sorting.is_sorted(items.as_slice())) { FuzzCheck.fail("Sorting.sort left the array unsorted"); }
+            same_array(items, &model, "Sorting.sort lost or changed values");
+            i32 found = Sorting.binary_search(items.as_slice(), value);
+            if ((found >= 0) != (model.find(value) >= 0)) { FuzzCheck.fail("Sorting.binary_search missed a value or found a missing one"); }
+            if (found >= 0 && model.items[(u32)found] != value) { FuzzCheck.fail("Sorting.binary_search gave the index of another value"); }
+        } else if (op == 12u && model.count > 0u) {
+            if (items.first() != model.items[0] || items.last() != model.items[model.count - 1u]) { FuzzCheck.fail("array::first/last are wrong"); }
+        } else if (op == 13u) {
+            array<i64> copy = array<i64>();
+            for (mut u32 i = 0u; i < model.count; i = i + 1u) { copy.push(model.items[i]); }
+            if (!(copy == *items)) { FuzzCheck.fail("two arrays with the same values are not =="); }
+            if (copy.hash() != items.hash()) { FuzzCheck.fail("two equal arrays hash differently"); }
+        } else if (op == 14u && model.count > 0u) {
+            u32 start = input.below(model.count + 1u);
+            u32 length = input.below(model.count - start + 1u);
+            slice<i64> view = items.as_slice().sub((size)start, (size)length);
+            if ((u32)view.length() != length) { FuzzCheck.fail("slice::sub has the wrong length"); }
+            view.reverse();
+            model.reverse(start, length);
+        }
+        same_array(items, &model, "array differs from the reference");
+    }
+    model.release();
+}
+
+unsafe void arrays(FuzzInput* input) {
+    u32 source = input.next_u8() % 3u;
+    if (source == 0u) {
+        array<i64> items = array<i64>();
+        array_script(input, &items, 2048u);
+    } else if (source == 1u) {
+        arena region = arena((u64)input.below(1024u) + 8u);
+        array<i64> items = array<i64>(allocator.from_arena(&region));
+        array_script(input, &items, 2048u);
+    } else {
+        // a pool block holds the whole array: 512 values of 8 bytes
+        pool blocks = pool(4096u, 2u);
+        array<i64> items = array<i64>(allocator.from_pool(&blocks));
+        array_script(input, &items, 512u);
+    }
+}
+
+unsafe void map_script(FuzzInput* input, map<i64, i64>* table) {
+    mut Model keys = Model.create(1024u);
+    mut Model values = Model.create(1024u);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 600u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 8u;
+        i64 key = value_of(input);
+        i32 at = keys.find(key);
+        if (op <= 2u) {
+            i64 value = value_of(input);
+            if (at >= 0) {
+                values.items[(u32)at] = value;
+            } else if (!keys.full()) {
+                keys.insert(keys.count, key);
+                values.insert(values.count, value);
+            } else {
+                continue;
+            }
+            table.set(key, value);
+        } else if (op == 3u) {
+            if (table.has(key) != (at >= 0)) { FuzzCheck.fail("map::has disagrees with the reference"); }
+            if (at >= 0 && table.get(key) != values.items[(u32)at]) { FuzzCheck.fail("map::get gave the wrong value"); }
+        } else if (op == 4u || op == 5u) {
+            if (table.remove(key) != (at >= 0)) { FuzzCheck.fail("map::remove disagrees with the reference"); }
+            if (at >= 0) {
+                keys.remove((u32)at);
+                values.remove((u32)at);
+            }
+        } else if (op == 6u) {
+            array<i64> listed = table.keys();
+            array<i64> stored = table.values();
+            if ((u32)listed.length() != keys.count || (u32)stored.length() != keys.count) { FuzzCheck.fail("map::keys/values have the wrong length"); }
+            for (mut u32 i = 0u; i < keys.count; i = i + 1u) {
+                i32 found_at = keys.find(listed.get((size)i));
+                if (found_at < 0 || values.items[(u32)found_at] != stored.get((size)i)) { FuzzCheck.fail("map::keys/values do not pair up"); }
+            }
+            map<i64, i64> backwards = map<i64, i64>();
+            mut u32 i = keys.count;
+            while (i > 0u) {
+                i = i - 1u;
+                backwards.set(keys.items[i], values.items[i]);
+            }
+            if (backwards.hash() != table.hash()) { FuzzCheck.fail("map::hash depends on the insertion order"); }
+        } else if ((input.next_u8() & 7u) == 0u) {
+            table.clear();
+            keys.count = 0u;
+            values.count = 0u;
+        }
+        if ((u32)table.length() != keys.count) { FuzzCheck.fail("map::length disagrees with the reference"); }
+    }
+    for (mut u32 i = 0u; i < keys.count; i = i + 1u) {
+        if (!table.has(keys.items[i]) || table.get(keys.items[i]) != values.items[i]) { FuzzCheck.fail("map lost a key"); }
+    }
+    keys.release();
+    values.release();
+}
+
+unsafe void maps(FuzzInput* input) {
+    if ((input.next_u8() & 1u) == 0u) {
+        map<i64, i64> table = map<i64, i64>();
+        map_script(input, &table);
+    } else {
+        arena region = arena((u64)input.below(4096u) + 16u);
+        map<i64, i64> table = map<i64, i64>(allocator.from_arena(&region));
+        map_script(input, &table);
+    }
+}
+
+// map<str, i64> with keys cut from the input: the same bytes at another address are the same key.
+unsafe void text_maps(FuzzInput* input) {
+    map<str, i64> table = map<str, i64>();
+    str* keys = (str*)__djinn_alloc_zeroed(256u * sizeof(str));
+    i64* values = (i64*)__djinn_alloc_zeroed(256u * 8u);
+    mut u32 count = 0u;
+    mut u32 steps = 0u;
+    while (input.more() && steps < 400u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 4u;
+        str key = input.next_text(12u);
+        mut i32 at = -1;
+        for (mut u32 i = 0u; i < count; i = i + 1u) {
+            if (keys[i] == key) { at = (i32)i; }
+        }
+        if (op <= 1u) {
+            i64 value = (i64)steps;
+            if (at >= 0) {
+                values[(u32)at] = value;
+            } else if (count < 256u) {
+                keys[count] = key;
+                values[count] = value;
+                count = count + 1u;
+            } else {
+                continue;
+            }
+            table.set(key, value);
+        } else if (op == 2u) {
+            if (table.has(key) != (at >= 0)) { FuzzCheck.fail("map<str> has disagrees with the reference"); }
+            if (at >= 0 && table.get(key) != values[(u32)at]) { FuzzCheck.fail("map<str> get gave the wrong value"); }
+        } else {
+            if (table.remove(key) != (at >= 0)) { FuzzCheck.fail("map<str> remove disagrees with the reference"); }
+            if (at >= 0) {
+                count = count - 1u;
+                keys[(u32)at] = keys[count];
+                values[(u32)at] = values[count];
+            }
+        }
+        if ((u32)table.length() != count) { FuzzCheck.fail("map<str> length disagrees with the reference"); }
+    }
+    __djinn_free((void*)values);
+    __djinn_free((void*)keys);
+}
+
+unsafe void sets(FuzzInput* input) {
+    set<i64> values = set<i64>();
+    mut Model model = Model.create(1024u);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 600u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 5u;
+        i64 value = value_of(input);
+        i32 at = model.find(value);
+        if (op <= 1u) {
+            if (at < 0 && model.full()) { continue; }
+            if (values.add(value) != (at < 0)) { FuzzCheck.fail("set::add disagrees with the reference"); }
+            if (at < 0) { model.insert(model.count, value); }
+        } else if (op == 2u) {
+            if (values.has(value) != (at >= 0)) { FuzzCheck.fail("set::has disagrees with the reference"); }
+        } else if (op == 3u) {
+            if (values.remove(value) != (at >= 0)) { FuzzCheck.fail("set::remove disagrees with the reference"); }
+            if (at >= 0) { model.remove((u32)at); }
+        } else {
+            array<i64> listed = values.to_array();
+            if ((u32)listed.length() != model.count) { FuzzCheck.fail("set::to_array has the wrong length"); }
+        }
+        if ((u32)values.length() != model.count) { FuzzCheck.fail("set::length disagrees with the reference"); }
+    }
+    model.release();
+}
+
+unsafe void queues(FuzzInput* input) {
+    queue<i64> line = queue<i64>();
+    mut Model model = Model.create(4096u);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 800u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 7u;
+        i64 value = value_of(input);
+        if (op == 0u && !model.full()) {
+            line.push_back(value);
+            model.insert(model.count, value);
+        } else if (op == 1u && !model.full()) {
+            line.push_front(value);
+            model.insert(0u, value);
+        } else if (op == 2u && model.count > 0u) {
+            if (line.pop_front() != model.remove(0u)) { FuzzCheck.fail("queue::pop_front gave the wrong value"); }
+        } else if (op == 3u && model.count > 0u) {
+            if (line.pop_back() != model.remove(model.count - 1u)) { FuzzCheck.fail("queue::pop_back gave the wrong value"); }
+        } else if (op == 4u && model.count > 0u) {
+            u32 at = input.below(model.count);
+            if (line.get((size)at) != model.items[at]) { FuzzCheck.fail("queue::get gave the wrong value"); }
+            if (line.front() != model.items[0] || line.back() != model.items[model.count - 1u]) { FuzzCheck.fail("queue::front/back are wrong"); }
+        } else if (op == 5u && (input.next_u8() & 15u) == 0u) {
+            line.clear();
+            model.count = 0u;
+        }
+        if ((u32)line.length() != model.count) { FuzzCheck.fail("queue::length disagrees with the reference"); }
+    }
+    for (mut u32 i = 0u; i < model.count; i = i + 1u) {
+        if (line.get((size)i) != model.items[i]) { FuzzCheck.fail("queue order differs from the reference"); }
+    }
+    model.release();
+}
+
+unsafe void rings(FuzzInput* input) {
+    u32 capacity = input.below(64u) + 1u;
+    ring_buffer<i64> ring = ring_buffer<i64>((size)capacity);
+    mut Model model = Model.create(capacity);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 800u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 5u;
+        i64 value = value_of(input);
+        if (op <= 1u) {
+            bool full = model.count == capacity;
+            if (full) { model.remove(0u); }
+            model.insert(model.count, value);
+            if (ring.push(value) != full) { FuzzCheck.fail("ring_buffer::push did not report the overwrite"); }
+        } else if (op == 2u && model.count > 0u) {
+            if (ring.pop() != model.remove(0u)) { FuzzCheck.fail("ring_buffer::pop gave the wrong value"); }
+        } else if (op == 3u && model.count > 0u) {
+            u32 at = input.below(model.count);
+            if (ring.get((size)at) != model.items[at]) { FuzzCheck.fail("ring_buffer::get gave the wrong value"); }
+            if (ring.oldest() != model.items[0] || ring.newest() != model.items[model.count - 1u]) { FuzzCheck.fail("ring_buffer::oldest/newest are wrong"); }
+        } else if (op == 4u && (input.next_u8() & 15u) == 0u) {
+            ring.clear();
+            model.count = 0u;
+        }
+        if ((u32)ring.length() != model.count || ring.is_full() != (model.count == capacity)) { FuzzCheck.fail("ring_buffer::length disagrees with the reference"); }
+    }
+    model.release();
+}
+
+unsafe void lists(FuzzInput* input) {
+    linked_list<i64> chain = linked_list<i64>();
+    mut Model model = Model.create(1024u);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 600u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 8u;
+        i64 value = value_of(input);
+        if (op == 0u && !model.full()) {
+            chain.push_back(value);
+            model.insert(model.count, value);
+        } else if (op == 1u && !model.full()) {
+            chain.push_front(value);
+            model.insert(0u, value);
+        } else if (op == 2u && model.count > 0u) {
+            if (chain.pop_front() != model.remove(0u)) { FuzzCheck.fail("linked_list::pop_front gave the wrong value"); }
+        } else if (op == 3u && model.count > 0u) {
+            if (chain.pop_back() != model.remove(model.count - 1u)) { FuzzCheck.fail("linked_list::pop_back gave the wrong value"); }
+        } else if (op == 4u) {
+            i32 at = model.find(value);
+            if (chain.remove(value) != (at >= 0)) { FuzzCheck.fail("linked_list::remove disagrees with the reference"); }
+            if (at >= 0) { model.remove((u32)at); }
+        } else if (op == 5u) {
+            if (chain.contains(value) != (model.find(value) >= 0)) { FuzzCheck.fail("linked_list::contains disagrees with the reference"); }
+            if (model.count > 0u) {
+                u32 at = input.below(model.count);
+                if (chain.get((size)at) != model.items[at]) { FuzzCheck.fail("linked_list::get gave the wrong value"); }
+                if (chain.front() != model.items[0] || chain.back() != model.items[model.count - 1u]) { FuzzCheck.fail("linked_list::front/back are wrong"); }
+            }
+        } else if (op == 6u) {
+            array<i64> flat = chain.to_array();
+            same_array(&flat, &model, "linked_list::to_array differs from the reference");
+        } else if ((input.next_u8() & 15u) == 0u) {
+            chain.clear();
+            model.count = 0u;
+        }
+        if ((u32)chain.length() != model.count) { FuzzCheck.fail("linked_list::length disagrees with the reference"); }
+    }
+    model.release();
+}
+
+// stack, bag and priority_queue: the thin containers over array<T>.
+unsafe void piles(FuzzInput* input) {
+    stack<i64> plates = stack<i64>();
+    bag<i64> loose = bag<i64>();
+    priority_queue<i64> ranked = priority_queue<i64>();
+    mut Model on_stack = Model.create(1024u);
+    mut Model in_bag = Model.create(1024u);
+    mut Model queued = Model.create(1024u);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 600u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 9u;
+        i64 value = value_of(input);
+        if (op == 0u && !on_stack.full()) {
+            plates.push(value);
+            on_stack.insert(on_stack.count, value);
+        } else if (op == 1u && on_stack.count > 0u) {
+            if (plates.peek() != on_stack.items[on_stack.count - 1u]) { FuzzCheck.fail("stack::peek is wrong"); }
+            if (plates.pop() != on_stack.remove(on_stack.count - 1u)) { FuzzCheck.fail("stack::pop gave the wrong value"); }
+        } else if (op == 2u && !in_bag.full()) {
+            loose.add(value);
+            in_bag.insert(in_bag.count, value);
+        } else if (op == 3u) {
+            i32 at = in_bag.find(value);
+            if (loose.contains(value) != (at >= 0)) { FuzzCheck.fail("bag::contains disagrees with the reference"); }
+            if (loose.remove(value) != (at >= 0)) { FuzzCheck.fail("bag::remove disagrees with the reference"); }
+            if (at >= 0) {
+                in_bag.items[(u32)at] = in_bag.items[in_bag.count - 1u];
+                in_bag.count = in_bag.count - 1u;
+            }
+        } else if (op == 4u && in_bag.count > 0u) {
+            u32 at = input.below(in_bag.count);
+            if (loose.get((size)at) != in_bag.items[at]) { FuzzCheck.fail("bag::get gave the wrong value"); }
+            i64 taken = in_bag.items[at];
+            in_bag.items[at] = in_bag.items[in_bag.count - 1u];
+            in_bag.count = in_bag.count - 1u;
+            if (loose.take_at((size)at) != taken) { FuzzCheck.fail("bag::take_at gave the wrong value"); }
+        } else if (op == 5u && !queued.full()) {
+            ranked.push(value);
+            queued.insert(queued.count, value);
+        } else if (op == 6u && queued.count > 0u) {
+            u32 least = queued.smallest();
+            i64 expected = queued.items[least];
+            if (ranked.peek() != expected) { FuzzCheck.fail("priority_queue::peek is not the smallest value"); }
+            if (ranked.pop() != expected) { FuzzCheck.fail("priority_queue::pop is not the smallest value"); }
+            queued.remove(least);
+        } else if (op == 7u && (input.next_u8() & 15u) == 0u) {
+            plates.clear();
+            loose.clear();
+            ranked.clear();
+            on_stack.count = 0u;
+            in_bag.count = 0u;
+            queued.count = 0u;
+        }
+        if ((u32)plates.length() != on_stack.count || (u32)loose.length() != in_bag.count || (u32)ranked.length() != queued.count) {
+            FuzzCheck.fail("stack/bag/priority_queue length disagrees with the reference");
+        }
+    }
+    on_stack.release();
+    in_bag.release();
+    queued.release();
+}
+
+unsafe void bits(FuzzInput* input) {
+    u32 width = input.below(2048u) + 1u;
+    bitset flags = bitset((size)width);
+    bool* model = (bool*)__djinn_alloc_zeroed((u64)width);
+    mut u32 steps = 0u;
+    while (input.more() && steps < 800u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 5u;
+        u32 at = input.below(width);
+        if (op == 0u) {
+            flags.set((size)at);
+            model[at] = true;
+        } else if (op == 1u) {
+            flags.clear((size)at);
+            model[at] = false;
+        } else if (op == 2u) {
+            flags.flip((size)at);
+            model[at] = !model[at];
+        } else if (op == 3u) {
+            if (flags.test((size)at) != model[at]) { FuzzCheck.fail("bitset::test disagrees with the reference"); }
+        } else if ((input.next_u8() & 15u) == 0u) {
+            flags.clear_all();
+            for (mut u32 i = 0u; i < width; i = i + 1u) { model[i] = false; }
+        }
+    }
+    mut u32 count = 0u;
+    for (mut u32 i = 0u; i < width; i = i + 1u) {
+        if (model[i]) { count = count + 1u; }
+        if (flags.test((size)i) != model[i]) { FuzzCheck.fail("bitset bit differs from the reference"); }
+    }
+    if ((u32)flags.count() != count) { FuzzCheck.fail("bitset::count disagrees with the reference"); }
+    __djinn_free((void*)model);
+}
+
+unsafe u64 live_blocks() {
+    u64* stats = u64[5];
+    __djinn_alloc_stats((ptr<u64>)stats);
+    return stats[0] - stats[1];
+}
+
+// One container per input (the first byte picks it); every heap block it took is given back when it goes out of scope.
+unsafe i32 one(ptr<u8> data, u64 length) {
+    mut FuzzInput input = FuzzInput.of(data, length);
+    u32 which = input.next_u8() % 9u;
+    u64 before = live_blocks();
+    if (which == 0u) {
+        arrays(&input);
+    } else if (which == 1u) {
+        maps(&input);
+    } else if (which == 2u) {
+        text_maps(&input);
+    } else if (which == 3u) {
+        sets(&input);
+    } else if (which == 4u) {
+        queues(&input);
+    } else if (which == 5u) {
+        rings(&input);
+    } else if (which == 6u) {
+        lists(&input);
+    } else if (which == 7u) {
+        piles(&input);
+    } else {
+        bits(&input);
+    }
+    if (live_blocks() != before) {
+        FuzzCheck.fail("a container kept heap blocks after it went out of scope (a leak)");
+    }
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}

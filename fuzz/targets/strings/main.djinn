@@ -1,0 +1,432 @@
+import std::types;
+import std::types::constraints;
+import std::text;
+import std::collections;
+import std::libc;
+
+namespace fuzz;
+
+str view(string* text) {
+    unsafe { return str.view(text.data, text.length); }
+}
+
+unsafe bool same_bytes(i8* left, i8* right, u64 length) {
+    for (mut u64 i = 0u; i < length; i = i + 1u) {
+        if (left[i] != right[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+unsafe bool matches_at(str text, u32 at, str needle) {
+    if ((u64)at + (u64)needle.length > (u64)text.length) {
+        return false;
+    }
+    return same_bytes(text.data + at, needle.data, (u64)needle.length);
+}
+
+unsafe i32 naive_first(str text, str needle) {
+    if (needle.length > text.length) {
+        return -1;
+    }
+    for (mut u32 i = 0u; i + needle.length <= text.length; i = i + 1u) {
+        if (matches_at(text, i, needle)) {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+unsafe i32 naive_last(str text, str needle) {
+    if (needle.length > text.length) {
+        return -1;
+    }
+    mut i32 found = -1;
+    for (mut u32 i = 0u; i + needle.length <= text.length; i = i + 1u) {
+        if (matches_at(text, i, needle)) {
+            found = (i32)i;
+        }
+    }
+    return found;
+}
+
+// Non-overlapping matches from the left, the way count, split and replace walk the text.
+unsafe i32 naive_count(str text, str needle) {
+    if (needle.length == 0u) {
+        return 0;
+    }
+    mut i32 found = 0;
+    mut u32 i = 0u;
+    while (i + needle.length <= text.length) {
+        if (matches_at(text, i, needle)) {
+            found = found + 1;
+            i = i + needle.length;
+        } else {
+            i = i + 1u;
+        }
+    }
+    return found;
+}
+
+[ForceInline] bool space(i8 c) {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+// A Unicode scalar value from the input: never a surrogate, never past U+10FFFF.
+unsafe char scalar_of(FuzzInput* input) {
+    u32 shape = input.next_u8();
+    mut u32 code = 0u;
+    if (shape < 128u) {
+        code = shape;
+    } else if (shape < 192u) {
+        code = input.next_u16() % 2048u;
+    } else {
+        code = input.next_u32() % 1114112u;
+    }
+    if (code >= 55296u && code < 57344u) {
+        code = code - 2048u;
+    }
+    return (char)code;
+}
+
+// Searches, prefixes and suffixes against the naive versions.
+unsafe void searching(str text, str needle) {
+    if (text.indexOf(needle) != naive_first(text, needle)) { FuzzCheck.fail("indexOf disagrees with a naive search"); }
+    if (text.lastIndexOf(needle) != naive_last(text, needle)) { FuzzCheck.fail("lastIndexOf disagrees with a naive search"); }
+    if (text.contains(needle) != (naive_first(text, needle) >= 0)) { FuzzCheck.fail("contains disagrees with a naive search"); }
+    if (text.count(needle) != naive_count(text, needle)) { FuzzCheck.fail("count disagrees with a naive count"); }
+    if (text.startsWith(needle) != matches_at(text, 0u, needle)) { FuzzCheck.fail("startsWith is wrong"); }
+    bool ends = needle.length <= text.length && matches_at(text, text.length - needle.length, needle);
+    if (text.endsWith(needle) != ends) { FuzzCheck.fail("endsWith is wrong"); }
+    if (needle.length > 0u) {
+        i8 first = needle.data[0];
+        mut i32 at = -1;
+        for (mut u32 i = 0u; i < text.length; i = i + 1u) {
+            if (text.data[i] == first) { at = (i32)i; break; }
+        }
+        if (text.indexOfChar(first) != at || text.containsChar(first) != (at >= 0)) { FuzzCheck.fail("indexOfChar is wrong"); }
+    }
+    for (mut u32 at = 0u; at <= text.length && at < 64u; at = at + 1u) {
+        if (text.startsWithAt((size)at, needle) != matches_at(text, at, needle)) { FuzzCheck.fail("startsWithAt is wrong"); }
+    }
+}
+
+// split/join, count and replace agree with each other and with a naive replace.
+unsafe void splitting(str text, str separator, str replacement) {
+    array<str> parts = text.split(separator);
+    if (separator.length > 0u && (i32)parts.length() != naive_count(text, separator) + 1) { FuzzCheck.fail("split made the wrong number of parts"); }
+    string joined = Text.join(&parts, separator);
+    if (view(&joined) != text) { FuzzCheck.fail("join(split(text, s), s) is not the text"); }
+
+    string replaced = text.replace(separator, replacement);
+    string_builder expected = string_builder();
+    if (separator.length == 0u) {
+        expected.append(text);
+    } else {
+        mut u32 i = 0u;
+        while (i < text.length) {
+            if (matches_at(text, i, separator)) {
+                expected.append(replacement);
+                i = i + separator.length;
+            } else {
+                expected.append_byte(text.data[i]);
+                i = i + 1u;
+            }
+        }
+    }
+    if (view(&replaced) != expected.as_str()) { FuzzCheck.fail("replace differs from a naive replace"); }
+
+    array<str> words = text.splitWhitespace();
+    mut u64 kept = 0u;
+    for (mut u32 i = 0u; i < (u32)words.length(); i = i + 1u) {
+        str word = words.get((size)i);
+        if (word.length == 0u) { FuzzCheck.fail("splitWhitespace gave an empty word"); }
+        for (mut u32 j = 0u; j < word.length; j = j + 1u) {
+            if (space(word.data[j])) { FuzzCheck.fail("splitWhitespace kept a space in a word"); }
+        }
+        kept = kept + (u64)word.length;
+    }
+    mut u64 solid = 0u;
+    mut u64 newlines = 0u;
+    for (mut u32 i = 0u; i < text.length; i = i + 1u) {
+        if (!space(text.data[i])) { solid = solid + 1u; }
+        if (text.data[i] == 10) { newlines = newlines + 1u; }
+    }
+    if (kept != solid) { FuzzCheck.fail("splitWhitespace lost or added bytes"); }
+
+    array<str> lines = text.lines();
+    mut u64 expected_lines = newlines;
+    if (text.length > 0u && text.data[text.length - 1u] != 10) { expected_lines = expected_lines + 1u; }
+    if ((u64)lines.length() != expected_lines) { FuzzCheck.fail("lines made the wrong number of lines"); }
+    for (mut u32 i = 0u; i < (u32)lines.length(); i = i + 1u) {
+        if (lines.get((size)i).containsChar(10)) { FuzzCheck.fail("a line holds a newline"); }
+    }
+}
+
+// trim, case, slices, substrings, concatenation, padding and repeat.
+unsafe void shaping(FuzzInput* input, str text, str other) {
+    str trimmed = text.trim();
+    if (trimmed.length > 0u && (space(trimmed.data[0]) || space(trimmed.data[trimmed.length - 1u]))) { FuzzCheck.fail("trim left a space at an end"); }
+    if (trimmed.trim() != trimmed) { FuzzCheck.fail("trim is not idempotent"); }
+    str left = text.trimStart();
+    str right = text.trimEnd();
+    if (!text.endsWith(left) || !text.startsWith(right)) { FuzzCheck.fail("trimStart/trimEnd cut the wrong end"); }
+    mut u32 prefix = 0u;
+    if (text.startsWith(other)) { prefix = other.length; }
+    mut u32 suffix = 0u;
+    if (text.endsWith(other)) { suffix = other.length; }
+    if (text.trimPrefix(other).length + prefix != text.length) { FuzzCheck.fail("trimPrefix is wrong"); }
+    if (text.trimSuffix(other).length + suffix != text.length) { FuzzCheck.fail("trimSuffix is wrong"); }
+    if (text.isBlank() != (trimmed.length == 0u)) { FuzzCheck.fail("isBlank disagrees with trim"); }
+
+    string upper = text.toUpper();
+    string lower = text.toLower();
+    string lower_again = view(&upper).toLower();
+    if (upper.length != text.length || lower.length != text.length) { FuzzCheck.fail("case mapping changed the length"); }
+    if (view(&lower_again) != view(&lower)) { FuzzCheck.fail("toLower(toUpper(x)) is not toLower(x)"); }
+    if (!text.equalsIgnoreCase(view(&upper)) || !view(&lower).equalsIgnoreCase(text)) { FuzzCheck.fail("equalsIgnoreCase misses a case-mapped copy"); }
+
+    u32 start = input.below(text.length + 1u);
+    u32 length = input.below(text.length - start + 1u);
+    str piece = text.slice((size)start, (size)length);
+    string copied = text.substring((size)start, (size)length);
+    if (piece != view(&copied) || !same_bytes(piece.data, text.data + start, (u64)length)) { FuzzCheck.fail("slice/substring took the wrong bytes"); }
+    if (copied.data[length] != (i8)0) { FuzzCheck.fail("substring is not NUL-terminated"); }
+
+    string a = Text.copy_of(text.data, text.length);
+    string b = Text.copy_of(other.data, other.length);
+    string joined = a + b;
+    if (joined.length != text.length + other.length || !view(&joined).startsWith(text) || !view(&joined).endsWith(other)) { FuzzCheck.fail("string + string is wrong"); }
+    if (!(view(&a) == text) || view(&a).hash() != text.hash()) { FuzzCheck.fail("a copy of a text is not equal to it or hashes differently"); }
+    if ((text == other) != (text.length == other.length && same_bytes(text.data, other.data, (u64)text.length))) { FuzzCheck.fail("str == is wrong"); }
+    if ((a == b) != (text == other)) { FuzzCheck.fail("string == disagrees with str =="); }
+    if (text == other && text.hash() != other.hash()) { FuzzCheck.fail("equal texts hash differently"); }
+    i8* terminated = text.toCString();
+    if (terminated[text.length] != (i8)0 || !same_bytes(terminated, text.data, (u64)text.length)) { FuzzCheck.fail("toCString is wrong"); }
+    __djinn_free((void*)terminated);
+
+    u32 width = input.below(300u);
+    char fill = scalar_of(input);
+    string padded_left = text.padLeft((size)width, fill);
+    string padded_right = text.padRight((size)width, fill);
+    if (!view(&padded_left).endsWith(text) || !view(&padded_right).startsWith(text)) { FuzzCheck.fail("padLeft/padRight moved the text"); }
+    if (Utf8.is_valid_text(text)) {
+        mut u32 wanted = (u32)text.utf8Length();
+        if (wanted < width) { wanted = width; }
+        if ((u32)view(&padded_left).utf8Length() != wanted || (u32)view(&padded_right).utf8Length() != wanted) { FuzzCheck.fail("padding gave the wrong width"); }
+    }
+
+    u32 times = input.below(33u);
+    string repeated = text.repeat((size)times);
+    if ((u64)repeated.length != (u64)text.length * (u64)times) { FuzzCheck.fail("repeat gave the wrong length"); }
+    for (mut u32 i = 0u; i < times; i = i + 1u) {
+        if (!same_bytes(repeated.data + i * text.length, text.data, (u64)text.length)) { FuzzCheck.fail("repeat copied the wrong bytes"); }
+    }
+}
+
+// A builder fed by the script, checked against the same bytes appended by hand.
+unsafe void building(FuzzInput* input) {
+    string_builder builder = string_builder();
+    i8* model = (i8*)__djinn_alloc(70000u);
+    mut u64 used = 0u;
+    mut u32 steps = 0u;
+    while (input.more() && steps < 300u && used < 65000u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 9u;
+        if (op == 0u) {
+            str piece = input.next_text(200u);
+            builder.append(piece);
+            memcpy((void*)(model + used), (void*)piece.data, (u64)piece.length);
+            used = used + (u64)piece.length;
+        } else if (op == 1u) {
+            i8 byte = (i8)(u8)input.next_u8();
+            builder.append_byte(byte);
+            model[used] = byte;
+            used = used + 1u;
+        } else if (op == 2u) {
+            char value = scalar_of(input);
+            builder.append_char(value);
+            used = used + (u64)encodeChar(model + used, value);
+        } else if (op == 3u) {
+            i64 value = (i64)input.next_u64();
+            builder.append_i64(value);
+            size written = Numbers.format_i64(model + used, value);
+            optional<i64> back = Numbers.parse_i64(model + used, written);
+            if (!(back is Value number && number == value)) { FuzzCheck.fail("an i64 does not parse back from its text"); }
+            used = used + (u64)written;
+        } else if (op == 4u) {
+            u64 value = input.next_u64();
+            builder.append_u64(value);
+            used = used + (u64)Numbers.format_u64(model + used, value);
+        } else if (op == 5u) {
+            u64 value = input.next_u64();
+            builder.append_hex(value);
+            size written = Numbers.format_radix(model + used, value, 16u, false);
+            optional<u64> back = Numbers.parse_u64(model + used, written, 16u);
+            if (!(back is Value number && number == value)) { FuzzCheck.fail("hex text does not parse back"); }
+            used = used + (u64)written;
+        } else if (op == 6u) {
+            bool value = (input.next_u8() & 1u) == 1u;
+            builder.append_bool(value);
+            if (value) {
+                memcpy((void*)(model + used), (void*)"true", 4u);
+                used = used + 4u;
+            } else {
+                memcpy((void*)(model + used), (void*)"false", 5u);
+                used = used + 5u;
+            }
+        } else if (op == 7u) {
+            builder.reserve((size)input.below(4096u));
+        } else {
+            string snapshot = builder.to_string();
+            if (snapshot.length != builder.length() || !same_bytes(snapshot.data, model, used)) { FuzzCheck.fail("string_builder::to_string differs from the appended bytes"); }
+            if (snapshot.length > 0u && snapshot.data[snapshot.length] != (i8)0) { FuzzCheck.fail("string_builder::to_string is not NUL-terminated"); }
+        }
+        if ((u64)builder.length() != used) { FuzzCheck.fail("string_builder length differs from the appended bytes"); }
+    }
+    str built = builder.as_str();
+    if ((u64)built.length != used || !same_bytes(built.data, model, used)) { FuzzCheck.fail("string_builder holds other bytes than were appended"); }
+    string owned = builder.into_string();
+    if ((u64)owned.length != used || !same_bytes(owned.data, model, used)) { FuzzCheck.fail("string_builder::into_string lost bytes"); }
+    if (builder.length() != 0u) { FuzzCheck.fail("string_builder::into_string left bytes in the builder"); }
+    builder.append("again");
+    __djinn_free((void*)model);
+}
+
+// The vector byte searches (SSE2/AVX2 blocks plus a byte tail) against a byte loop, from every kind of offset.
+unsafe void byte_searches(FuzzInput* input) {
+    u32 a = input.next_u8();
+    u32 b = input.next_u8();
+    u32 c = input.next_u8();
+    u32 below = input.next_u8() % 33u;
+    bool non_ascii = (input.next_u8() & 1u) == 1u;
+    str hay = input.rest();
+    u64 length = (u64)hay.length;
+    for (mut u32 round = 0u; round < 16u; round = round + 1u) {
+        u64 from = ((u64)round * 2654435761u) % (length + 1u);
+        mut u64 first = length;
+        mut u64 any = length;
+        mut u64 ascii_end = length;
+        for (mut u64 i = from; i < length; i = i + 1u) {
+            u32 byte = (u32)(u8)hay.data[i];
+            if (first == length && byte == a) { first = i; }
+            if (any == length && (byte == a || byte == b || byte == c || byte < below || (non_ascii && byte >= 128u))) { any = i; }
+            if (ascii_end == length && byte >= 128u) { ascii_end = i; }
+        }
+        if ((u64)ByteSearch.find_byte(hay.data, (size)from, (size)length, (u8)a) != first) { FuzzCheck.fail("ByteSearch.find_byte disagrees with a byte loop"); }
+        if ((u64)ByteSearch.find_any(hay.data, (size)from, (size)length, (u8)a, (u8)b, (u8)c, (u8)c, (u8)c, (u8)below, non_ascii) != any) { FuzzCheck.fail("ByteSearch.find_any disagrees with a byte loop"); }
+        if ((u64)ByteSearch.skip_ascii(hay.data, (size)from, (size)length) != ascii_end) { FuzzCheck.fail("ByteSearch.skip_ascii disagrees with a byte loop"); }
+    }
+}
+
+// The interner hands out one symbol per distinct text, and forgets them all on clear.
+unsafe void interning(FuzzInput* input) {
+    interner names = interner((u64)input.below(512u) + 64u);
+    str* seen = (str*)__djinn_alloc_zeroed(512u * sizeof(str));
+    u64* symbols = (u64*)__djinn_alloc_zeroed(512u * 8u);
+    mut u32 distinct = 0u;
+    mut u32 steps = 0u;
+    while (input.more() && steps < 400u) {
+        steps = steps + 1u;
+        u32 op = input.next_u8() % 8u;
+        str text = input.next_text(40u);
+        mut i32 at = -1;
+        for (mut u32 i = 0u; i < distinct; i = i + 1u) {
+            if (seen[i] == text) { at = (i32)i; }
+        }
+        if (op < 6u) {
+            if (at < 0 && distinct >= 512u) { continue; }
+            symbol name = names.intern(text);
+            if (name.text() != text) { FuzzCheck.fail("an interned symbol holds other text"); }
+            if (name.ptr()[name.length()] != (i8)0) { FuzzCheck.fail("an interned symbol is not NUL-terminated"); }
+            if (at >= 0) {
+                if ((u64)name.ptr() != symbols[(u32)at]) { FuzzCheck.fail("the same text was interned twice"); }
+            } else {
+                seen[distinct] = text;
+                symbols[distinct] = (u64)name.ptr();
+                distinct = distinct + 1u;
+            }
+        } else if (op == 6u) {
+            if (names.contains(text) != (at >= 0)) { FuzzCheck.fail("interner::contains disagrees with the texts interned"); }
+        } else if ((input.next_u8() & 7u) == 0u) {
+            names.clear();
+            distinct = 0u;
+            if (names.contains(text)) { FuzzCheck.fail("interner::clear kept a text"); }
+        }
+        if (names.length() != distinct) { FuzzCheck.fail("interner::length disagrees with the distinct texts"); }
+    }
+    __djinn_free((void*)symbols);
+    __djinn_free((void*)seen);
+}
+
+// Numbers in every radix, and interpolation with widths, zero padding and precision over values from the input.
+unsafe void formatting(FuzzInput* input) {
+    u64 bits = input.next_u64();
+    i64 signed = (i64)bits;
+    u64 radix = (u64)input.below(15u) + 2u;
+    i8* digits = i8[72];
+    size count = Numbers.format_radix(digits, bits, radix, (input.next_u8() & 1u) == 1u);
+    optional<u64> back = Numbers.parse_u64(digits, count, radix);
+    if (!(back is Value number && number == bits)) { FuzzCheck.fail("format_radix does not parse back"); }
+
+    string plain = $"{signed}";
+    string wide = $"{signed:12}";
+    string left = $"{signed:-12}";
+    string zeros = $"{signed:012}";
+    mut u32 at_least = plain.length;
+    if (at_least < 12u) { at_least = 12u; }
+    if (wide.length != at_least || left.length != at_least || zeros.length != at_least) { FuzzCheck.fail("interpolation width is wrong for an i64"); }
+    if (!view(&wide).endsWith(view(&plain)) || !view(&left).startsWith(view(&plain))) { FuzzCheck.fail("interpolation alignment moved an i64"); }
+    optional<i64> parsed = view(&zeros).parseI64();
+    if (!(parsed is Value number && number == signed)) { FuzzCheck.fail("a zero-padded i64 does not parse back"); }
+
+    f64 real = *(f64*)&bits;
+    string fixed = $"{real:.3}";
+    string boxed = $"[{real:14.2}] [{real:-14.1}] [{real:014.2}]";
+    f32 single = (f32)real;
+    string narrow = $"{single:.2} {single:010}";
+    if (fixed.length == 0u || boxed.length < 2u || narrow.length == 0u) { FuzzCheck.fail("float interpolation gave nothing"); }
+
+    str text = input.next_text(40u);
+    string cut = $"[{text:.3}]";
+    string pad = $"[{text:8}] [{text:-8}] [{text:6.2}]";
+    mut u32 kept = text.length;
+    if (kept > 3u) { kept = 3u; }
+    if (cut.length != kept + 2u || !same_bytes(cut.data + 1, text.data, (u64)kept)) { FuzzCheck.fail("interpolation precision cut a str wrong"); }
+    char letter = scalar_of(input);
+    bool flag = (bits & 1u) == 1u;
+    string mixed = $"{letter}{letter:4}{flag:7}{flag}";
+    if (mixed.length < 11u) { FuzzCheck.fail("char/bool interpolation is too short"); }
+}
+
+// One area per input (the first byte picks it); the text areas take their texts from the rest of the input.
+unsafe i32 one(ptr<u8> data, u64 length) {
+    mut FuzzInput input = FuzzInput.of(data, length);
+    u32 which = input.next_u8() % 7u;
+    if (which == 0u) {
+        str needle = input.next_text(8u);
+        searching(input.rest(), needle);
+    } else if (which == 1u) {
+        str separator = input.next_text(4u);
+        str replacement = input.next_text(8u);
+        splitting(input.rest(), separator, replacement);
+    } else if (which == 2u) {
+        str other = input.next_text(16u);
+        str text = input.next_text(255u);
+        shaping(&input, text, other);
+    } else if (which == 3u) {
+        building(&input);
+    } else if (which == 4u) {
+        byte_searches(&input);
+    } else if (which == 5u) {
+        interning(&input);
+    } else {
+        formatting(&input);
+    }
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}
