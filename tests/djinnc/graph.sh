@@ -36,6 +36,7 @@ check_invalid missing_producer "has no \[Test\] that returns it"
 check_invalid ambiguous_producer "has 2 producers"
 check_invalid unknown_from "has no \[Test\] named 'nobody'"
 check_invalid async_parameter "async \[Test\] cannot take or give values"
+check_invalid data_wrong_type "is not a text (.text) for type"
 
 # One binary, many scenarios.
 "$compiler" test tests/graph -o "$out/graph_tests$exe" "${flags[@]}" > "$out/graph_ok.log"
@@ -151,14 +152,14 @@ grep -q "^PASS Hello.exits_with_seven" "$out/compilation.log" || fail "compilati
 export FEATURES_TEARDOWN="$out/features_teardown.log" FEATURES_LOCK="$out/features.lock"
 rm -f "$FEATURES_TEARDOWN" "$FEATURES_LOCK"
 "$compiler" test tests/features -o "$out/features_tests$exe" "${flags[@]}" -- --junit "$out/features.xml" > "$out/features.log" 2>&1 || { grep -v -E "$progress_lines" "$out/features.log" | head -30; fail "features: the run must pass"; }
-expect_line "$out/features.log" "^11 passed, 0 failed, 3 skipped, 14 total" "features: the summary must count 3 skipped"
+expect_line "$out/features.log" "^16 passed, 0 failed, 3 skipped, 19 total" "features: the summary must count 3 skipped"
 expect_line "$out/features.log" "^SKIP Skipping.later: not written yet" "features: [Skip] must carry its reason"
 expect_line "$out/features.log" "^SKIP Skipping.needs_base: skipped with Skipping.base_value" "features: a dependent of a skipped test must be skipped"
 expect_line "$out/features.log" "^PASS Parameterized.sum(10,20,30)" "features: every [Case] must run as its own test"
 expect_line "$out/features.log" "^PASS Parameterized.sum(-5,5,0)" "features: a negative [Case] value must work"
 expect_line "$out/features.log" "^PASS Parameterized.flag(0)" "features: a bool [Case] must work"
 [ -f "$FEATURES_TEARDOWN" ] || fail "features: [Teardown] must run after the component"
-grep -q '<testsuite name="tests" tests="14" failures="0" skipped="3">' "$out/features.xml" || { cat "$out/features.xml"; fail "features: junit header"; }
+grep -q '<testsuite name="tests" tests="19" failures="0" skipped="3">' "$out/features.xml" || { cat "$out/features.xml"; fail "features: junit header"; }
 grep -q '<skipped message="not written yet"/>' "$out/features.xml" || fail "features: junit must mark skipped tests"
 features_exe="$out/features_tests$exe"
 "$features_exe" --jobs 1 --seed 5 > "$out/features_seed_a.log"

@@ -152,7 +152,11 @@ modifiers            = { "public" | "private" | "static" | "unsafe" } ;
 impl                 = "impl" ( type | IDENTIFIER [ generic_args ] "for" type ) "{" { member } "}" ;
 ```
 
-A field default (`str output = "build/";`) is a compile-time constant (`E3099` otherwise) of the field's type. A struct
+A field default (`str output = "build/";`) is a compile-time constant (`E3099` otherwise) of the field's type: any
+expression the evaluator folds, including calls to `constexpr` functions, `constexpr` globals and `const` members, and struct
+values (`Duration timeout = Duration.from_seconds(30);`, `Point origin = { .x = 0, .y = 0 };`). An optional field takes a
+value, `null` or `optional<T>::Empty()` (`i32? retries = 3;`, `str? name = null;`). The error names the
+subexpression that is not constant. A struct
 initializer that leaves the field out gets the default instead of zero, and so does an attribute use. Reflection marks
 such a field with flag `2` and `TypeInfoExt.defaults` points to an instance holding every default. A field of a generic
 struct cannot have one yet (`E3099`).
@@ -399,7 +403,8 @@ generic_args         = "<" generic_arg { "," generic_arg } ">" ;
 generic_arg          = type | constant_arg ;
 constant_arg         = INTEGER_LITERAL | "-" INTEGER_LITERAL | CHAR_LITERAL | "true" | "false" | "(" expression ")" ;
 where_clause         = "where" constraint { ";" "where" constraint } ;
-constraint           = IDENTIFIER ":" type { "," type } ;
+constraint           = IDENTIFIER ":" bound { "," bound } ;
+bound                = type | "new" "(" [ type { "," type } ] ")" ;
 ```
 
 Generic structs, unions, interfaces, functions and methods are monomorphized on demand; type arguments are inferred from
@@ -408,6 +413,18 @@ the arguments or the expected type when omitted: from `T`, `T*`, `Box<T>`, `T?` 
 one explicit argument per parameter (`E3004`). `impl Box<T> { ... }` names its own parameters: distinct names, not types
 (`E3006`; there is no impl for one set of arguments). A `where` bound names an interface (`E3007`). A member cannot be
 `void` (`E3048`) or hold its own type by value (`E4003`), in a generic instance too.
+
+A type parameter is built by value with `T(args)` (the constructor of the type argument, found when the generic is
+instantiated; `new T(args)` still gives `T*`), and a generic struct infers its type arguments from its constructor:
+`Box(h)` is `Box<Hello>` (`E3030` when the arguments do not fix every parameter; `Box<Hello>(h)` stays valid).
+`where T : new(i32, str)` says the type argument has a constructor with those parameter types (`new()`: a default one);
+a type argument without it is `E3005` at the use site. A parameter with `new(...)` constraints can only be built, by
+`T(...)` or `new T(...)`, with an argument count one of them lists, also inside the generic body (`E3005`).
+`T { .field = value }` builds a type parameter field by field, and `default(T)` is its zero value (any type, not only
+a struct; a safe `T*` is refused outside `unsafe`).
+
+An operator can be generic: `operator +<T>(Span left, T right) -> Span where T : INumber`. It is instantiated for the
+operand types of each use, after the operators written for exactly those types.
 
 The body of a generic is also checked where it is declared, instantiated or not. A member missing from a type that does
 not depend on the parameters is an error there (`E3017`, `E3027`). On a parameter with `where` bounds, a member that
@@ -570,9 +587,13 @@ brace_initializer    = [ type ] "{" [ init_element { "," init_element } ] "}" ;
 init_element         = [ "." IDENTIFIER "=" ] expression ;
 new_expression       = "new" type [ "(" [ arg_list ] ")" | brace_initializer ] ;
 type_expression      = IDENTIFIER [ generic_args ] "::" IDENTIFIER [ "(" [ arg_list ] ")" ] ;
-intrinsic_call       = ( "sizeof" | "alignof" | "typeof" | "likely" | "unlikely" | "expect" | "prefetch" | "bounds_check" ) "(" arg_list ")"
+intrinsic_call       = ( "sizeof" | "alignof" | "typeof" | "likely" | "unlikely" | "expect" | "prefetch" | "bounds_check" | "compiler_barrier" | "value_barrier" ) "(" arg_list ")"
                      | "type_trait" "(" type "," IDENTIFIER ")" | "same_type" "(" type "," type ")" ;
 arg_list             = argument { "," argument } ;
+(* compiler_barrier(pointer): unsafe only; no instruction, but the optimizer must assume memory changed (an empty inline
+   asm with a memory clobber), so wiping a secret before a free is not removed. value_barrier(x): x (an integer of 8 to 64
+   bits or a pointer) as a value the optimizer cannot see through, for branch-free selects. Both are no-ops on the web
+   target. *)
 lambda               = "(" [ lambda_param { "," lambda_param } ] ")" "=>" ( expression | block ) ;
 lambda_param         = [ "mut" ] [ type ] IDENTIFIER ;
 argument             = [ IDENTIFIER ":" ] expression ;

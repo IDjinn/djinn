@@ -37,5 +37,13 @@ try:
     check("an unknown number is refused", "no #9" in run("explain", source, "9"))
 finally:
     os.remove(source)
+attribute_source = os.path.join(here, "fixture", "src", "attribute_range_probe.djinn")
+with open(attribute_source, "w", newline="") as handle:
+    handle.write('[Controller("/login")]\nstruct Login { i32 x; }\ni32 main() { return 0; }\n')
+try:
+    marked = run("explain", attribute_source, "1")
+    check("an unknown attribute is marked whole, not by its first letter", "^~~~~~~~~~" in marked, marked)
+finally:
+    os.remove(attribute_source)
 print("%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)
