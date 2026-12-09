@@ -159,7 +159,7 @@ expect_line "$out/features.log" "^PASS Parameterized.sum(10,20,30)" "features: e
 expect_line "$out/features.log" "^PASS Parameterized.sum(-5,5,0)" "features: a negative [Case] value must work"
 expect_line "$out/features.log" "^PASS Parameterized.flag(0)" "features: a bool [Case] must work"
 [ -f "$FEATURES_TEARDOWN" ] || fail "features: [Teardown] must run after the component"
-grep -q '<testsuite name="tests" tests="14" failures="0" skipped="3">' "$out/features.xml" || { cat "$out/features.xml"; fail "features: junit header"; }
+grep -q '<testsuite name="tests" tests="19" failures="0" skipped="3">' "$out/features.xml" || { cat "$out/features.xml"; fail "features: junit header"; }
 grep -q '<skipped message="not written yet"/>' "$out/features.xml" || fail "features: junit must mark skipped tests"
 features_exe="$out/features_tests$exe"
 "$features_exe" --jobs 1 --seed 5 > "$out/features_seed_a.log"
