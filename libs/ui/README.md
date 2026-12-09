@@ -705,6 +705,26 @@ Pictures are sampled bilinearly (also when `object-fit` scales them), text as th
 Limits: no mipmaps (a picture drawn far smaller than its bitmap aliases), no animated WebP or GIF, no CMYK JPEG, no color
 profiles.
 
+## Icons, emoji and fonts (`src/icons`, `src/text/font_faces.djinn`)
+
+Vector icons come from the `icons_*` libraries (Lucide, Tabler, Material Symbols, Phosphor, Bootstrap Icons, Heroicons,
+Twemoji; licenses and links in `THIRD_PARTY.md`). A program registers the sets it wants and uses them like pictures:
+
+```djinn
+import icons;
+Icons.register("lucide", IconPack.of(Lucide.icons()));
+Icons.register("emoji", IconPack.of(Twemoji.emoji()));
+// <img src="icon:lucide/house" width="24" height="24">   tinted with the element's color
+// Icon { .set = "lucide", .name = "house", .size = 24 }.render()
+// EmojiText { .text = "Hello 👨‍👩‍👧 🇧🇷", .size = 18 }.render()   emoji clusters as pictures
+```
+
+Icons are drawn with `std::graphics` (path flattening and an anti-aliased scanline rasterizer) at the size of the
+element and cached in the image atlas under a key of source, size and color. Sets that carry their own colors (emoji)
+ignore the tint. Fonts: `FontFaces.add(bytes, length, weight)` for each TrueType face (`.ttf` with glyf outlines),
+then `FontFaces.install()`; the closest weight that has a character wins and later faces are the fallback. This is for
+the native renderers; the web targets use the browser's fonts and emoji.
+
 ## Zoom
 
 `<img zoomable src={uri} on_swipeleft={...} on_swiperight={...}>` is a photo viewer's picture: drawn as

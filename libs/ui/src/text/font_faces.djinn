@@ -1,0 +1,187 @@
+import std::types;
+import std::libc;
+import std::math;
+import std::graphics;
+import std::collections;
+
+namespace ui;
+
+struct mut FontFace {
+    TrueTypeFont font;
+    u32 weight;
+    u8* data;
+}
+
+struct mut FontFaceTable {
+    FontFace* faces;
+    u32 count;
+    u8* scratch;
+    size scratch_size;
+}
+
+unsafe static mut ptr font_face_table = null;
+
+// Fonts a program ships (TrueType, the glyf flavor of .ttf) and the provider that draws text with them, so the text
+// looks the same on every platform. Faces are tried in the order they were added; for a weight the closest face that
+// has the character wins, and a character no face has falls through to the next one (add a symbol or CJK font last).
+//
+//   FontFaces.add(regular_bytes, regular_length, 400);
+//   FontFaces.add(bold_bytes, bold_length, 700);
+//   FontFaces.install();
+// The bytes must stay alive for the whole program. A font with CFF outlines (.otf) is refused.
+struct FontFaces {
+    const u32 CAPACITY = 16;
+
+    static unsafe FontFaceTable* table() {
+        if (font_face_table == null) {
+            font_face_table = (ptr)__djinn_alloc_zeroed((size_long)sizeof(FontFaceTable));
+            FontFaceTable* created = (FontFaceTable*)font_face_table;
+            created.faces = (FontFace*)__djinn_alloc_zeroed((size_long)(FontFaces.CAPACITY * sizeof(FontFace)));
+        }
+        return (FontFaceTable*)font_face_table;
+    }
+
+    public static unsafe bool add(u8* data, size length, u32 weight) {
+        FontFaceTable* t = FontFaces.table();
+        if (t.count >= FontFaces.CAPACITY) {
+            return false;
+        }
+        FontFace* face = &t.faces[t.count];
+        if (!TrueTypeFont.parse(data, length, &face.font)) {
+            return false;
+        }
+        face.weight = Fonts.weight_of(weight);
+        face.data = data;
+        t.count = t.count + 1;
+        return true;
+    }
+
+    public static unsafe u32 count() {
+        return FontFaces.table().count;
+    }
+
+    // The face for 'code' at 'weight': the closest weight among the faces that have the character, else the first face.
+    static unsafe FontFace* pick(u32 code, u32 weight, u32* glyph) {
+        FontFaceTable* t = FontFaces.table();
+        mut FontFace* best = (FontFace*)0;
+        mut u32 best_glyph = 0;
+        mut u32 best_distance = 100000;
+        for (mut u32 i = 0; i < t.count; i = i + 1) {
+            FontFace* face = &t.faces[i];
+            u32 found = face.font.glyph_index(code);
+            if (found == 0) {
+                continue;
+            }
+            mut u32 distance = face.weight - weight;
+            if (weight > face.weight) {
+                distance = weight - face.weight;
+            }
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = face;
+                best_glyph = found;
+            }
+        }
+        if (best == (FontFace*)0 && t.count > 0) {
+            best = &t.faces[0];
+        }
+        *glyph = best_glyph;
+        return best;
+    }
+
+    public static unsafe f32 advance(u32 code, f32 size, u32 weight) {
+        mut u32 glyph = 0;
+        FontFace* face = FontFaces.pick(code, weight, &glyph);
+        if (face == (FontFace*)0) {
+            return size * (f32)0.5;
+        }
+        return (f32)face.font.advance_units(glyph) * size / (f32)face.font.units_per_em;
+    }
+
+    public static unsafe void metrics(f32 size, u32 weight, f32* ascent, f32* descent) {
+        FontFaceTable* t = FontFaces.table();
+        if (t.count == 0) {
+            *ascent = size * (f32)0.8;
+            *descent = size * (f32)0.2;
+            return;
+        }
+        mut FontFace* face = &t.faces[0];
+        for (mut u32 i = 0; i < t.count; i = i + 1) {
+            if (t.faces[i].weight == weight) {
+                face = &t.faces[i];
+                break;
+            }
+        }
+        f32 scale = size / (f32)face.font.units_per_em;
+        *ascent = (f32)face.font.ascent * scale;
+        *descent = (f32)(0 - face.font.descent) * scale;
+    }
+
+    public static unsafe bool rasterize(u32 code, f32 size, u32 weight, u32 phase, GlyphBitmap* out) {
+        mut u32 glyph = 0;
+        FontFace* face = FontFaces.pick(code, weight, &glyph);
+        if (face == (FontFace*)0) {
+            return false;
+        }
+        f64 scale = (f64)size / (f64)face.font.units_per_em;
+        Affine m = { .a = scale, .b = 0.0, .c = 0.0, .d = 0.0 - scale, .e = (f64)phase / 4.0, .f = 0.0 };
+        FlatPath path = FlatPath();
+        face.font.outline(glyph, &m, &path);
+        size count = path.points.length / 2u;
+        if (count == 0u) {
+            return false;
+        }
+        mut f64 left = 1.0e9;
+        mut f64 top = 1.0e9;
+        mut f64 right = 0.0 - 1.0e9;
+        mut f64 bottom = 0.0 - 1.0e9;
+        for (mut size i = 0u; i < count; i = i + 1u) {
+            f64 x = path.points.get(i * 2u);
+            f64 y = path.points.get(i * 2u + 1u);
+            left = Scalar.min(left, x);
+            right = Scalar.max(right, x);
+            top = Scalar.min(top, y);
+            bottom = Scalar.max(bottom, y);
+        }
+        i32 x0 = (i32)Math.floor(left);
+        i32 y0 = (i32)Math.floor(top);
+        i32 width = (i32)Math.ceiling(right) - x0;
+        i32 height = (i32)Math.ceiling(bottom) - y0;
+        if (width <= 0 || height <= 0 || width > 1024 || height > 1024) {
+            return false;
+        }
+        for (mut size i = 0u; i < count; i = i + 1u) {
+            path.points.set(i * 2u, path.points.get(i * 2u) - (f64)x0);
+            path.points.set(i * 2u + 1u, path.points.get(i * 2u + 1u) - (f64)y0);
+        }
+        Bitmap bitmap = Bitmap((u32)width, (u32)height);
+        VectorRaster.fill(&bitmap, &path, false, 0xFFFFFFFF);
+        FontFaceTable* t = FontFaces.table();
+        size needed = (size)(width * height);
+        if (t.scratch_size < needed) {
+            __djinn_free((void*)t.scratch);
+            t.scratch = (u8*)__djinn_alloc_zeroed((size_long)needed);
+            t.scratch_size = needed;
+        }
+        for (mut i32 i = 0; i < width * height; i = i + 1) {
+            t.scratch[i] = bitmap.pixels[i * 4 + 3];
+        }
+        out.width = width;
+        out.height = height;
+        out.bearing_x = x0;
+        out.bearing_y = 0 - y0;
+        out.pixels = t.scratch;
+        return true;
+    }
+
+    // Draws all text with the added faces from now on.
+    public static unsafe void install() {
+        FontProvider provider = {
+            .advance = (u32 code, f32 size, u32 weight) => FontFaces.advance(code, size, weight),
+            .rasterize = (u32 code, f32 size, u32 weight, u32 phase, GlyphBitmap* out) => FontFaces.rasterize(code, size, weight, phase, out),
+            .metrics = (f32 size, u32 weight, f32* ascent, f32* descent) => FontFaces.metrics(size, weight, ascent, descent)
+        };
+        Fonts.set_provider(provider);
+        Dom.touch();
+    }
+}
