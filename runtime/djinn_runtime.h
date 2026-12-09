@@ -84,6 +84,7 @@ do {                                                              \
 int64_t __djinn_unix_timestamp_ms(void);
 int64_t __djinn_monotonic_ms(void);
 int64_t __djinn_monotonic_precise_ms(void);
+int64_t __djinn_monotonic_us(void);
 
 void* __djinn_realloc(void* pointer, size_t new_size);
 
@@ -415,6 +416,8 @@ int64_t __djinn_socket_create(void);
 int64_t __djinn_socket_close(int64_t socket_fd);
 int64_t __djinn_socket_bind(int64_t socket_fd, const char* address, int port);
 int64_t __djinn_socket_listen(int64_t socket_fd, int backlog);
+int64_t __djinn_socket_local_port(int64_t socket_fd);
+int64_t __djinn_socket_shutdown(int64_t socket_fd);
 
 int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* coro);
 int64_t __djinn_async_connect(int64_t socket_fd, const char* address, int port, int64_t* out_result,

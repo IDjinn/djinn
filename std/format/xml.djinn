@@ -1,0 +1,964 @@
+import std::types;
+import std::text;
+import std::collections;
+
+namespace std::format;
+
+// What xml_reader.next found.
+enum XmlEvent {
+    StartElement,
+    EndElement,
+    Text,
+    End,
+    Error
+}
+
+// Writes XML 1.0 text. Element and attribute names are checked; text and attribute values are escaped, and bytes that
+// XML cannot carry (control characters, invalid UTF-8, U+FFFE, U+FFFF) are written as U+FFFD.
+//
+//   xml_writer out = xml_writer();
+//   out.start_element("user"); out.attribute("id", "7"); out.text("Ana & Bia"); out.end_element();
+//   // <user id="7">Ana &amp; Bia</user>
+struct xml_writer {
+    string_builder output;
+    array<size> name_starts;
+    array<size> name_lengths;
+    bool tag_open;
+
+    xml_writer() {
+        this.output = string_builder();
+        this.name_starts = array<size>();
+        this.name_lengths = array<size>();
+        this.tag_open = false;
+    }
+
+    // <?xml version="1.0" encoding="UTF-8"?>; only before anything else.
+    public bool declaration() {
+        if (this.output.length() != 0u) {
+            return false;
+        }
+        unsafe { this.output.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"); }
+        return true;
+    }
+
+    public bool start_element(str name) {
+        if (!Xml.is_name(name)) {
+            return false;
+        }
+        unsafe {
+            this.close_tag();
+            this.output.append_byte(60);
+            this.name_starts.push(this.output.length());
+            this.name_lengths.push(name.length);
+            this.output.append(name);
+        }
+        this.tag_open = true;
+        return true;
+    }
+
+    // Only between start_element and the first content of that element.
+    public bool attribute(str name, str value) {
+        if (!this.tag_open || !Xml.is_name(name)) {
+            return false;
+        }
+        unsafe {
+            this.output.append_byte(32);
+            this.output.append(name);
+            this.output.append("=\"");
+            this.escape(value, true);
+            this.output.append_byte(34);
+        }
+        return true;
+    }
+
+    public void text(str value) {
+        unsafe {
+            this.close_tag();
+            this.escape(value, false);
+        }
+    }
+
+    // A "]]>" inside the value is split over two sections ("]]" ends one, ">" starts the next), so any text can be
+    // written: nothing else ends a CDATA section, and "<![CDATA[" or "<!--" inside it are plain text. Characters XML
+    // cannot carry at all, even in CDATA (control characters, U+FFFE, U+FFFF), are written as U+FFFD, as in text().
+    // False, writing nothing, when the value is not valid UTF-8.
+    public bool cdata(str value) {
+        if (!Utf8.is_valid_text(value)) {
+            return false;
+        }
+        unsafe {
+            this.close_tag();
+            this.output.append("<![CDATA[");
+            i8* data = (i8*)value.data;
+            mut size i = 0u;
+            while (i < value.length) {
+                size next = ByteSearch.find_any(data, i, value.length, (u8)']', (u8)']', (u8)']', (u8)']', (u8)']', (u8)' ', true);
+                if (next > i) {
+                    this.output.append({ .data = data + i, .length = next - i });
+                }
+                if (next >= value.length) {
+                    break;
+                }
+                char current = (char)(u8)data[next];
+                if ((u8)data[next] >= (u8)128) {
+                    i = this.copy_sequence(value, next);
+                } else if (current == ']') {
+                    if (value.length - next >= 3u && (char)(u8)data[next + 1u] == ']' && (char)(u8)data[next + 2u] == '>') {
+                        this.output.append("]]]]><![CDATA[");
+                        i = next + 2u;
+                    } else {
+                        this.output.append_char(']');
+                        i = next + 1u;
+                    }
+                } else {
+                    this.control(current);
+                    i = next + 1u;
+                }
+            }
+            this.output.append("]]>");
+        }
+        return true;
+    }
+
+    // XML does not allow "--" inside a comment or a '-' at its end.
+    public bool comment(str value) {
+        unsafe {
+            i8* data = (i8*)value.data;
+            mut size dash = ByteSearch.find_byte(data, 0u, value.length, (u8)'-');
+            while (dash < value.length) {
+                if (dash + 1u == value.length || (char)(u8)data[dash + 1u] == '-') {
+                    return false;
+                }
+                dash = ByteSearch.find_byte(data, dash + 2u, value.length, (u8)'-');
+            }
+            this.close_tag();
+            this.output.append("<!--");
+            this.escape_comment(value);
+            this.output.append("-->");
+        }
+        return true;
+    }
+
+    // Closes the innermost open element: <a/> when it has no content.
+    public bool end_element() {
+        if (this.name_starts.length() == 0u) {
+            return false;
+        }
+        unsafe {
+            size start = this.name_starts.pop();
+            size length = this.name_lengths.pop();
+            if (this.tag_open) {
+                this.output.append("/>");
+                this.tag_open = false;
+                return true;
+            }
+            this.output.reserve(length + 3u);
+            str whole = this.output.as_str();
+            str name = { .data = &whole.data[start], .length = length };
+            this.output.append("</");
+            this.output.append(name);
+            this.output.append_byte(62);
+        }
+        return true;
+    }
+
+    // How many elements are open.
+    public size depth() {
+        return this.name_starts.length();
+    }
+
+    // At least one element was written and all are closed.
+    public bool is_complete() {
+        return this.name_starts.length() == 0u && this.output.length() != 0u;
+    }
+
+    public str as_str() {
+        return this.output.as_str();
+    }
+
+    public string to_string() {
+        unsafe { return this.output.to_string(); }
+    }
+
+    unsafe void close_tag() {
+        if (this.tag_open) {
+            this.output.append_byte(62);
+            this.tag_open = false;
+        }
+    }
+
+    // The runs between the bytes that need work are found with ByteSearch (SIMD where the target has it) and copied
+    // whole; the bytes it stops at are escaped one by one.
+    unsafe void escape(str value, bool in_attribute) {
+        i8* data = (i8*)value.data;
+        mut u8 quote = (u8)'&';
+        mut u8 apostrophe = (u8)'&';
+        if (in_attribute) {
+            quote = (u8)'"';
+            apostrophe = (u8)'\'';
+        }
+        mut size i = 0u;
+        while (i < value.length) {
+            size next = ByteSearch.find_any(data, i, value.length, (u8)'&', (u8)'<', (u8)'>', quote, apostrophe, (u8)' ', true);
+            if (next > i) {
+                this.output.append({ .data = data + i, .length = next - i });
+            }
+            if (next >= value.length) {
+                break;
+            }
+            if ((u8)data[next] >= (u8)128) {
+                i = this.copy_sequence(value, next);
+                continue;
+            }
+            char current = (char)(u8)data[next];
+            if (current == '&') {
+                this.output.append("&amp;");
+            } else if (current == '<') {
+                this.output.append("&lt;");
+            } else if (current == '>') {
+                this.output.append("&gt;");
+            } else if (current == '"') {
+                this.output.append("&quot;");
+            } else if (current == '\'') {
+                this.output.append("&apos;");
+            } else if (current == '\r') {
+                this.output.append("&#xD;");
+            } else if (in_attribute && current == '\n') {
+                this.output.append("&#xA;");
+            } else if (in_attribute && current == '\t') {
+                this.output.append("&#x9;");
+            } else {
+                this.control(current);
+            }
+            i = next + 1u;
+        }
+    }
+
+    unsafe void escape_comment(str value) {
+        i8* data = (i8*)value.data;
+        mut size i = 0u;
+        while (i < value.length) {
+            size next = ByteSearch.find_any(data, i, value.length, (u8)0, (u8)0, (u8)0, (u8)0, (u8)0, (u8)' ', true);
+            if (next > i) {
+                this.output.append({ .data = data + i, .length = next - i });
+            }
+            if (next >= value.length) {
+                break;
+            }
+            if ((u8)data[next] >= (u8)128) {
+                i = this.copy_sequence(value, next);
+            } else {
+                this.control((char)(u8)data[next]);
+                i = next + 1u;
+            }
+        }
+    }
+
+    // A byte below 32: tab, line feed and carriage return as they are, any other as U+FFFD (XML cannot carry it).
+    unsafe void control(char value) {
+        if (value == '\t' || value == '\n' || value == '\r') {
+            this.output.append_char(value);
+        } else {
+            this.output.append(Utf8.REPLACEMENT);
+        }
+    }
+
+    // A multi-byte sequence at i, or U+FFFD for a malformed one or a non-character; returns the next index.
+    unsafe size copy_sequence(str value, size i) {
+        size width = Utf8.sequence_length(value.data, value.length, i);
+        if (width == 0u) {
+            this.output.append(Utf8.REPLACEMENT);
+            return i + 1u;
+        }
+        u32 code = (u32)Utf8.decode_at(value, i);
+        if (code == 65534u || code == 65535u) {
+            this.output.append(Utf8.REPLACEMENT);
+        } else {
+            str sequence = { .data = &value.data[i], .length = width };
+            this.output.append(sequence);
+        }
+        return i + width;
+    }
+}
+
+// A pull reader over XML 1.0 text: call next() until it returns End or Error.
+//
+// Security: document type declarations are skipped, never read. No DTD is loaded, no external entity is resolved and
+// no entity is expanded except the five predefined ones and character references, so a document cannot read files,
+// reach the network or expand into a huge text ("billion laughs"). An unknown entity is an error.
+//
+// Text and CDATA sections next to each other are one Text event; a comment or processing instruction ends it. Whitespace-
+// only text is skipped unless set_skip_whitespace(false). The texts returned by name, text and attribute_* are valid
+// until the next call to next.
+//
+//   xml_reader reader = xml_reader("<a id=\"1\">hi</a>");
+//   for (mut XmlEvent event = reader.next(); event != XmlEvent::End; event = reader.next()) {
+//       switch (event) {
+//           case Error: ...
+//           case StartElement: ...
+//           default: break;
+//       }
+//   }
+struct xml_reader {
+    str text;
+    size position;
+    bool skip_whitespace;
+    str element;
+    string_builder buffer;
+    array<str> attribute_names;
+    array<size> attribute_starts;
+    array<size> attribute_lengths;
+    array<str> open;
+    bool pending_end;
+    bool seen_root;
+    bool failed;
+    str message;
+    size error_position;
+
+    xml_reader(str text) {
+        this.text = text;
+        this.position = 0u;
+        this.skip_whitespace = true;
+        unsafe { this.element = { .data = text.data, .length = 0u }; }
+        this.buffer = string_builder();
+        this.attribute_names = array<str>();
+        this.attribute_starts = array<size>();
+        this.attribute_lengths = array<size>();
+        this.open = array<str>();
+        this.pending_end = false;
+        this.seen_root = false;
+        this.failed = false;
+        this.message = "";
+        this.error_position = 0u;
+        unsafe {
+            size invalid = Utf8.first_invalid(text.data, text.length);
+            if (invalid < text.length) {
+                this.failed = true;
+                this.message = "the text is not valid UTF-8";
+                this.error_position = invalid;
+            }
+        }
+    }
+
+    public void set_skip_whitespace(bool skip) {
+        this.skip_whitespace = skip;
+    }
+
+    public XmlEvent next() {
+        if (this.failed) {
+            return XmlEvent::Error;
+        }
+        this.attribute_names.clear();
+        this.attribute_starts.clear();
+        this.attribute_lengths.clear();
+        if (this.pending_end) {
+            this.pending_end = false;
+            unsafe { this.element = this.open.pop(); }
+            return XmlEvent::EndElement;
+        }
+        unsafe { return this.read(); }
+    }
+
+    // The element of a StartElement or EndElement.
+    public str name() {
+        return this.element;
+    }
+
+    // The decoded text of a Text event.
+    public str text() {
+        return this.buffer.as_str();
+    }
+
+    // How many elements are open; a StartElement counts itself, an EndElement no longer counts.
+    public size depth() {
+        return this.open.length();
+    }
+
+    public size attribute_count() {
+        return this.attribute_names.length();
+    }
+
+    public str attribute_name_at(size index) {
+        unsafe { return this.attribute_names.get(index); }
+    }
+
+    // The decoded value.
+    public str attribute_value_at(size index) {
+        unsafe {
+            str whole = this.buffer.as_str();
+            str value = { .data = &whole.data[this.attribute_starts.get(index)], .length = this.attribute_lengths.get(index) };
+            return value;
+        }
+    }
+
+    public optional<str> attribute(str name) {
+        for (mut size i = 0u; i < this.attribute_names.length(); i = i + 1u) {
+            unsafe {
+                if (this.attribute_names.get(i) == name) {
+                    return optional::Value(this.attribute_value_at(i));
+                }
+            }
+        }
+        return optional::Empty;
+    }
+
+    // Why the last Error happened.
+    public str error() {
+        return this.message;
+    }
+
+    // Where it happened: line from 1, column in bytes from 1.
+    public i32 error_line() {
+        mut i32 line = 1;
+        unsafe {
+            for (mut size i = 0u; i < this.error_position && i < this.text.length; i = i + 1u) {
+                if (this.text.data[i] == (i8)'\n') {
+                    line = line + 1;
+                }
+            }
+        }
+        return line;
+    }
+
+    public i32 error_column() {
+        mut i32 column = 1;
+        unsafe {
+            for (mut size i = 0u; i < this.error_position && i < this.text.length; i = i + 1u) {
+                if (this.text.data[i] == (i8)'\n') {
+                    column = 1;
+                } else {
+                    column = column + 1;
+                }
+            }
+        }
+        return column;
+    }
+
+    unsafe XmlEvent fail(str message) {
+        this.failed = true;
+        this.message = message;
+        this.error_position = this.position;
+        return XmlEvent::Error;
+    }
+
+    unsafe bool at(str prefix) {
+        if (this.position + prefix.length > this.text.length) {
+            return false;
+        }
+        for (mut size i = 0u; i < prefix.length; i = i + 1u) {
+            if (this.text.data[this.position + i] != prefix.data[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Moves past the next 'end'; false when the text ends first. Its first byte is found with ByteSearch.
+    unsafe bool skip_past(str end) {
+        i8* data = (i8*)this.text.data;
+        while (this.position < this.text.length) {
+            this.position = ByteSearch.find_byte(data, this.position, this.text.length, (u8)end.data[0]);
+            if (this.position >= this.text.length) {
+                return false;
+            }
+            if (this.at(end)) {
+                this.position = this.position + end.length;
+                return true;
+            }
+            this.position = this.position + 1u;
+        }
+        return false;
+    }
+
+    unsafe XmlEvent read() {
+        while (true) {
+            if (this.position >= this.text.length) {
+                if (this.open.length() != 0u) {
+                    return this.fail("an element is not closed");
+                }
+                if (!this.seen_root) {
+                    return this.fail("the document has no root element");
+                }
+                return XmlEvent::End;
+            }
+            if (this.text.data[this.position] != (i8)'<' || this.at("<![CDATA[")) {
+                bool kept = true;
+                XmlEvent found = this.read_text(&kept);
+                if (found == XmlEvent::Error || kept) {
+                    return found;
+                }
+                continue;
+            }
+            if (this.at("<!--")) {
+                size start = this.position;
+                this.position = this.position + 4u;
+                if (!this.skip_past("-->")) {
+                    this.position = start;
+                    return this.fail("a comment is not closed");
+                }
+                continue;
+            }
+            if (this.at("<?")) {
+                size start = this.position;
+                if (!this.skip_past("?>")) {
+                    this.position = start;
+                    return this.fail("a processing instruction is not closed");
+                }
+                continue;
+            }
+            if (this.at("<!DOCTYPE")) {
+                if (this.seen_root) {
+                    return this.fail("a document type declaration after the root element");
+                }
+                if (!this.skip_doctype()) {
+                    return this.fail("a document type declaration is malformed or not closed");
+                }
+                continue;
+            }
+            if (this.at("<!")) {
+                return this.fail("markup that is not supported");
+            }
+            if (this.at("</")) {
+                return this.read_end_tag();
+            }
+            return this.read_start_tag();
+        }
+        return XmlEvent::End;
+    }
+
+    // Skips <!DOCTYPE name ...> with its internal subset in [ ], whose declarations are ignored. The position has to
+    // be at "<!DOCTYPE" followed by whitespace; quoted literals and comments in the subset may hold '[', ']' or '>'.
+    // False, with the position unchanged, when it is not there, a ']' has no '[', or the text ends first.
+    unsafe bool skip_doctype() {
+        if (!this.at("<!DOCTYPE")) {
+            return false;
+        }
+        size start = this.position;
+        this.position = this.position + 9u;
+        if (!this.at_space()) {
+            this.position = start;
+            return false;
+        }
+        i8* data = (i8*)this.text.data;
+        mut bool subset = false;
+        while (this.position < this.text.length) {
+            // Outside the subset: quotes, its '[' and the closing '>'. Inside: quotes, comments and its ']'.
+            mut size next = 0u;
+            if (subset) {
+                next = ByteSearch.find_any(data, this.position, this.text.length, (u8)'"', (u8)'\'', (u8)'<', (u8)']', (u8)']', (u8)0, false);
+            } else {
+                next = ByteSearch.find_any(data, this.position, this.text.length, (u8)'"', (u8)'\'', (u8)'[', (u8)']', (u8)'>', (u8)0, false);
+            }
+            if (next >= this.text.length) {
+                break;
+            }
+            char current = (char)(u8)data[next];
+            this.position = next + 1u;
+            if (current == '"' || current == '\'') {
+                size close = ByteSearch.find_byte(data, this.position, this.text.length, (u8)data[next]);
+                if (close >= this.text.length) {
+                    break;
+                }
+                this.position = close + 1u;
+            } else if (current == '<') {
+                this.position = next;
+                if (this.at("<!--")) {
+                    this.position = this.position + 4u;
+                    if (!this.skip_past("-->")) {
+                        break;
+                    }
+                } else {
+                    this.position = next + 1u;
+                }
+            } else if (current == '[') {
+                subset = true;
+            } else if (current == ']') {
+                if (!subset) {
+                    break;
+                }
+                subset = false;
+            } else {
+                return true;
+            }
+        }
+        this.position = start;
+        return false;
+    }
+
+    // Text up to the next markup. Runs of plain bytes are found with ByteSearch (SIMD where the target has it) and
+    // appended whole; '&', ']', CDATA sections and bytes below 32 are handled one by one.
+    unsafe XmlEvent read_text(bool* kept) {
+        this.buffer.clear();
+        i8* data = (i8*)this.text.data;
+        mut bool content = false;
+        while (this.position < this.text.length) {
+            size next = ByteSearch.find_any(data, this.position, this.text.length, (u8)'<', (u8)'&', (u8)']', (u8)'<', (u8)'<', (u8)' ', false);
+            if (next > this.position) {
+                str run = { .data = data + this.position, .length = next - this.position };
+                // A run holds no tab or line end (they are below 32), so anything but ' ' is content.
+                if (!content) {
+                    content = Xml.has_non_space(run);
+                }
+                this.buffer.append(run);
+                this.position = next;
+            }
+            if (next >= this.text.length) {
+                break;
+            }
+            char current = (char)(u8)data[next];
+            if (current == '<') {
+                if (!this.at("<![CDATA[")) {
+                    break;
+                }
+                this.position = this.position + 9u;
+                size start = this.position;
+                if (!this.skip_past("]]>")) {
+                    this.position = start - 9u;
+                    return this.fail("a CDATA section is not closed");
+                }
+                str section = { .data = data + start, .length = this.position - 3u - start };
+                if (!this.append_normalized(section)) {
+                    this.position = start;
+                    return this.fail("a character that XML does not allow");
+                }
+                content = true;
+            } else if (current == '&') {
+                if (!this.read_reference()) {
+                    return XmlEvent::Error;
+                }
+                content = true;
+            } else if (current == ']') {
+                if (this.at("]]>")) {
+                    return this.fail("']]>' is not allowed in text");
+                }
+                this.buffer.append_char(']');
+                this.position = next + 1u;
+                content = true;
+            } else if (current == '\r') {
+                this.buffer.append_char('\n');
+                this.position = next + 1u;
+                if (this.position < this.text.length && (char)(u8)data[this.position] == '\n') {
+                    this.position = this.position + 1u;
+                }
+            } else if (current == '\t' || current == '\n') {
+                this.buffer.append_char(current);
+                this.position = next + 1u;
+            } else {
+                return this.fail("a character that XML does not allow");
+            }
+        }
+        if (this.open.length() == 0u) {
+            if (content) {
+                return this.fail("text outside the root element");
+            }
+            *kept = false;
+            return XmlEvent::Text;
+        }
+        if (!content && this.skip_whitespace) {
+            *kept = false;
+            return XmlEvent::Text;
+        }
+        *kept = true;
+        return XmlEvent::Text;
+    }
+
+    // CDATA content with line ends normalized to "\n"; false at a character XML does not allow (CDATA does not make
+    // control characters legal).
+    unsafe bool append_normalized(str section) {
+        i8* data = (i8*)section.data;
+        mut size i = 0u;
+        while (i < section.length) {
+            size next = ByteSearch.find_any(data, i, section.length, (u8)0, (u8)0, (u8)0, (u8)0, (u8)0, (u8)' ', false);
+            if (next > i) {
+                this.buffer.append({ .data = data + i, .length = next - i });
+            }
+            if (next >= section.length) {
+                break;
+            }
+            char current = (char)(u8)data[next];
+            i = next + 1u;
+            if (current == '\r') {
+                this.buffer.append_char('\n');
+                if (i < section.length && (char)(u8)data[i] == '\n') {
+                    i = i + 1u;
+                }
+            } else if (current == '\t' || current == '\n') {
+                this.buffer.append_char(current);
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // An entity or character reference at '&', appended decoded to the buffer.
+    unsafe bool read_reference() {
+        size start = this.position;
+        mut size end = start + 1u;
+        while (end < this.text.length && end - start < 12u && this.text.data[end] != (i8)';') {
+            end = end + 1u;
+        }
+        if (end >= this.text.length || this.text.data[end] != (i8)';') {
+            this.fail("a reference without ';'");
+            return false;
+        }
+        str name = { .data = &this.text.data[start + 1u], .length = end - start - 1u };
+        if (name.length > 1u && name.data[0] == (i8)'#') {
+            optional<u32> code = Xml.character_reference(name);
+            if (code is Value value) {
+                this.buffer.append_char((char)value);
+            } else {
+                this.fail("a character reference to a character XML does not allow");
+                return false;
+            }
+        } else if (name == "lt") {
+            this.buffer.append_byte(60);
+        } else if (name == "gt") {
+            this.buffer.append_byte(62);
+        } else if (name == "amp") {
+            this.buffer.append_byte(38);
+        } else if (name == "quot") {
+            this.buffer.append_byte(34);
+        } else if (name == "apos") {
+            this.buffer.append_byte(39);
+        } else {
+            this.fail("an unknown entity (document type declarations are not read)");
+            return false;
+        }
+        this.position = end + 1u;
+        return true;
+    }
+
+    unsafe bool at_space() {
+        if (this.position >= this.text.length) {
+            return false;
+        }
+        i8 current = this.text.data[this.position];
+        return current == (i8)' ' || current == (i8)'\t' || current == (i8)'\n' || current == (i8)'\r';
+    }
+
+    unsafe bool skip_spaces() {
+        mut bool skipped = false;
+        while (this.at_space()) {
+            this.position = this.position + 1u;
+            skipped = true;
+        }
+        return skipped;
+    }
+
+    unsafe str read_name() {
+        size start = this.position;
+        while (this.position < this.text.length) {
+            i8 current = this.text.data[this.position];
+            if (current == (i8)' ' || current == (i8)'\t' || current == (i8)'\n' || current == (i8)'\r' || current == (i8)'/' || current == (i8)'>' || current == (i8)'='
+                || current == (i8)'<' || current == (i8)'"' || current == (i8)'\'' || current == (i8)'&') {
+                break;
+            }
+            this.position = this.position + 1u;
+        }
+        str name = { .data = &this.text.data[start], .length = this.position - start };
+        if (!Xml.is_name(name)) {
+            str empty = { .data = &this.text.data[start], .length = 0u };
+            return empty;
+        }
+        return name;
+    }
+
+    unsafe XmlEvent read_start_tag() {
+        if (this.seen_root && this.open.length() == 0u) {
+            return this.fail("a second root element");
+        }
+        this.position = this.position + 1u;
+        str name = this.read_name();
+        if (name.length == 0u) {
+            return this.fail("expected an element name");
+        }
+        this.buffer.clear();
+        while (true) {
+            bool spaced = this.skip_spaces();
+            if (this.position >= this.text.length) {
+                return this.fail("a start tag is not closed");
+            }
+            if (this.text.data[this.position] == (i8)'>') {
+                this.position = this.position + 1u;
+                break;
+            }
+            if (this.at("/>")) {
+                this.position = this.position + 2u;
+                this.pending_end = true;
+                break;
+            }
+            if (!spaced) {
+                return this.fail("expected whitespace before an attribute");
+            }
+            str attribute = this.read_name();
+            if (attribute.length == 0u) {
+                return this.fail("expected an attribute name");
+            }
+            for (mut size i = 0u; i < this.attribute_names.length(); i = i + 1u) {
+                if (this.attribute_names.get(i) == attribute) {
+                    return this.fail("an attribute given twice");
+                }
+            }
+            this.skip_spaces();
+            if (this.position >= this.text.length || this.text.data[this.position] != (i8)'=') {
+                return this.fail("expected '=' after an attribute name");
+            }
+            this.position = this.position + 1u;
+            this.skip_spaces();
+            if (this.position >= this.text.length || (this.text.data[this.position] != (i8)'"' && this.text.data[this.position] != (i8)'\'')) {
+                return this.fail("expected a quoted attribute value");
+            }
+            i8* data = (i8*)this.text.data;
+            u8 quote = (u8)data[this.position];
+            this.position = this.position + 1u;
+            size value_start = this.buffer.length();
+            mut bool closed = false;
+            while (this.position < this.text.length && !closed) {
+                // Plain runs are found with ByteSearch and appended whole; tab, CR and LF become a space each (CR LF one).
+                size next = ByteSearch.find_any(data, this.position, this.text.length, quote, (u8)'<', (u8)'&', quote, quote, (u8)' ', false);
+                if (next > this.position) {
+                    this.buffer.append({ .data = data + this.position, .length = next - this.position });
+                    this.position = next;
+                }
+                if (next >= this.text.length) {
+                    break;
+                }
+                char current = (char)(u8)data[next];
+                if ((u8)data[next] == quote) {
+                    closed = true;
+                    this.position = next + 1u;
+                } else if (current == '<') {
+                    return this.fail("'<' is not allowed in an attribute value");
+                } else if (current == '&') {
+                    if (!this.read_reference()) {
+                        return XmlEvent::Error;
+                    }
+                } else if (current == '\r') {
+                    this.buffer.append_char(' ');
+                    this.position = next + 1u;
+                    if (this.position < this.text.length && (char)(u8)data[this.position] == '\n') {
+                        this.position = this.position + 1u;
+                    }
+                } else if (current == '\t' || current == '\n') {
+                    this.buffer.append_char(' ');
+                    this.position = next + 1u;
+                } else {
+                    return this.fail("a character that XML does not allow");
+                }
+            }
+            if (!closed) {
+                return this.fail("an attribute value is not closed");
+            }
+            this.attribute_names.push(attribute);
+            this.attribute_starts.push(value_start);
+            this.attribute_lengths.push(this.buffer.length() - value_start);
+        }
+        this.seen_root = true;
+        this.open.push(name);
+        this.element = name;
+        return XmlEvent::StartElement;
+    }
+
+    unsafe XmlEvent read_end_tag() {
+        size tag = this.position;
+        this.position = this.position + 2u;
+        str name = this.read_name();
+        if (name.length == 0u) {
+            return this.fail("expected an element name");
+        }
+        this.skip_spaces();
+        if (this.position >= this.text.length || this.text.data[this.position] != (i8)'>') {
+            return this.fail("an end tag is not closed");
+        }
+        if (this.open.length() == 0u) {
+            this.position = tag;
+            return this.fail("an end tag without a start tag");
+        }
+        if (this.open.last() != name) {
+            this.position = tag;
+            return this.fail("the end tag does not match the start tag");
+        }
+        this.position = this.position + 1u;
+        this.open.pop();
+        this.element = name;
+        return XmlEvent::EndElement;
+    }
+}
+
+struct Xml {
+    // A name XML accepts, checked loosely: not empty, no whitespace or markup characters, and not starting with a
+    // digit, '-' or '.'.
+    public static bool is_name(str name) {
+        if (name.length == 0u) {
+            return false;
+        }
+        unsafe {
+            i8 first = name.data[0];
+            if ((first >= (i8)'0' && first <= (i8)'9') || first == (i8)'-' || first == (i8)'.') {
+                return false;
+            }
+            for (mut size i = 0u; i < name.length; i = i + 1u) {
+                i8 current = name.data[i];
+                if (current >= 0 && current <= (i8)' ') {
+                    return false;
+                }
+                if (current == (i8)'<' || current == (i8)'>' || current == (i8)'&' || current == (i8)'"' || current == (i8)'\'' || current == (i8)'='
+                    || current == (i8)'/' || current == (i8)'!' || current == (i8)'?') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // The character of "#65" or "#x41" (the text between '&' and ';'), when XML allows it.
+    public static optional<u32> character_reference(str name) {
+        unsafe {
+            mut size i = 1u;
+            mut u32 radix = 10u;
+            if (name.length > 1u && name.data[1] == (i8)'x') {
+                radix = 16u;
+                i = 2u;
+            }
+            if (i >= name.length || name.length - i > 8u) {
+                return optional::Empty;
+            }
+            mut u32 code = 0u;
+            while (i < name.length) {
+                i32 digit = Chars.digit_value((char)(i32)name.data[i]);
+                if (digit < 0 || (u32)digit >= radix) {
+                    return optional::Empty;
+                }
+                code = code * radix + (u32)digit;
+                if (code > 1114111u) {
+                    return optional::Empty;
+                }
+                i = i + 1u;
+            }
+            if (!Xml.is_char(code)) {
+                return optional::Empty;
+            }
+            return optional::Value(code);
+        }
+    }
+
+    // Whether a run has a byte other than ' ' (the caller knows it holds no tab or line end). Whitespace-only runs
+    // are short indentation, and a run with content usually stops at its first byte.
+    public static bool has_non_space(str run) {
+        unsafe {
+            for (mut size i = 0u; i < run.length; i = i + 1u) {
+                if ((char)(u8)run.data[i] != ' ') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+    public static bool is_char(u32 code) {
+        return code == 9u || code == 10u || code == 13u || (code >= 32u && code <= 55295u)
+            || (code >= 57344u && code <= 65533u) || (code >= 65536u && code <= 1114111u);
+    }
+}

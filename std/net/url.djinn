@@ -1,0 +1,270 @@
+import std::types;
+import std::text;
+import std::collections;
+
+namespace std::net;
+
+// Percent-encoding with the rules of JavaScript's encodeURI, encodeURIComponent, decodeURI and decodeURIComponent:
+// functions of a text, with no state of their own. Query strings are QueryString.
+//
+//   string part = Url.encode_uri_component("Ana Lu & co");      // Ana%20Lu%20%26%20co
+//   string link = Url.encode_uri("https://x.dev/a b?q=1&r=é");  // https://x.dev/a%20b?q=1&r=%C3%A9
+//   string? text = Url.decode_uri_component("Ana%20Lu");        // Value("Ana Lu")
+//
+// Bytes are encoded as they are, so text that is not valid UTF-8 still round-trips (where JavaScript throws URIError
+// on a lone surrogate). Hex digits are upper-case, as RFC 3986 recommends.
+struct Url {
+    // A component (a path segment, a query name or value): every byte becomes %XX except A-Z a-z 0-9 - _ . ! ~ * ' ( ).
+    public static string encode_uri_component(str text) {
+        return Url.encode(text, false);
+    }
+
+    // A whole URI: like encode_uri_component, but the characters that give a URI its structure stay as they are
+    // too: ; , / ? : @ & = + $ #.
+    public static string encode_uri(str text) {
+        return Url.encode(text, true);
+    }
+
+    // Decodes every %XX sequence. Empty when a '%' is not followed by two hex digits or the result is not valid UTF-8.
+    public static string? decode_uri_component(str text) {
+        return Url.decode(text, false, false);
+    }
+
+    // Like decode_uri_component, but a %XX that stands for one of ; , / ? : @ & = + $ # is kept as it is written, so
+    // decoding does not change the structure of the URI.
+    public static string? decode_uri(str text) {
+        return Url.decode(text, false, true);
+    }
+
+    // A component of a query string or form body (application/x-www-form-urlencoded): decode_uri_component, with
+    // '+' read as a space.
+    public static string? decode_form_component(str text) {
+        return Url.decode(text, true, false);
+    }
+
+    static string encode(str text, bool whole_uri) {
+        unsafe {
+            mut string_builder out = string_builder();
+            out.reserve(text.length);
+            for (mut size i = 0u; i < text.length; i = i + 1u) {
+                i8 c = text.data[i];
+                if (Url.is_component_safe(c) || (whole_uri && Url.is_uri_reserved(c))) {
+                    out.append_byte(c);
+                } else {
+                    u8 b = (u8)c;
+                    out.append_char('%');
+                    out.append_byte(Url.hex_digit(b >> (u8)4));
+                    out.append_byte(Url.hex_digit(b & (u8)15));
+                }
+            }
+            return out.into_string();
+        }
+    }
+
+    // The runs between '%' (and '+' for forms) are found with ByteSearch (SIMD where the target has it) and copied
+    // whole. Every index is checked against the length before it is read.
+    static string? decode(str text, bool plus_is_space, bool keep_reserved) {
+        unsafe {
+            i8* data = (i8*)text.data;
+            mut u8 plus = (u8)'%';
+            if (plus_is_space) {
+                plus = (u8)'+';
+            }
+            mut string_builder out = string_builder();
+            out.reserve(text.length);
+            mut size i = 0u;
+            while (i < text.length) {
+                size next = ByteSearch.find_any(data, i, text.length, (u8)'%', plus, plus, plus, plus, (u8)0, false);
+                if (next > i) {
+                    out.append({ .data = data + i, .length = next - i });
+                }
+                if (next >= text.length) {
+                    break;
+                }
+                if ((char)(u8)data[next] == '+') {
+                    out.append_char(' ');
+                    i = next + 1u;
+                    continue;
+                }
+                if (text.length - next < 3u) {
+                    return optional::Empty;
+                }
+                i32 high = Chars.digit_value((char)(u8)data[next + 1u]);
+                i32 low = Chars.digit_value((char)(u8)data[next + 2u]);
+                if (high < 0 || low < 0) {
+                    return optional::Empty;
+                }
+                i8 decoded = (i8)(u8)(high * 16 + low);
+                if (keep_reserved && Url.is_uri_reserved(decoded)) {
+                    out.append({ .data = data + next, .length = 3u });
+                } else {
+                    out.append_byte(decoded);
+                }
+                i = next + 3u;
+            }
+            if (!Utf8.is_valid_text(out.as_str())) {
+                return optional::Empty;
+            }
+            string result = out.into_string();
+            return optional::Value(result);
+        }
+    }
+
+    // What encodeURIComponent leaves as it is: RFC 3986 "unreserved" (A-Z a-z 0-9 - . _ ~) and ! * ' ( ).
+    [ForceInline] public static bool is_component_safe(i8 c) {
+        char ch = (char)(u8)c;
+        if (Chars.is_alnum(ch)) {
+            return true;
+        }
+        switch (ch) {
+            case '-': case '.': case '_': case '~': case '!': case '*': case '\'': case '(': case ')':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // The characters that give a URI its structure, which encodeURI keeps and decodeURI does not decode.
+    [ForceInline] public static bool is_uri_reserved(i8 c) {
+        switch ((char)(u8)c) {
+            case ';': case ',': case '/': case '?': case ':': case '@': case '&': case '=': case '+': case '$': case '#':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // The upper-case hex digit of 0..15.
+    [ForceInline] static i8 hex_digit(u8 value) {
+        if (value < (u8)10) {
+            return (i8)((u8)'0' + value);
+        }
+        return (i8)((u8)'A' - (u8)10 + value);
+    }
+}
+
+// The name=value pairs of a query string or form body (application/x-www-form-urlencoded), split once when it is
+// made; names and values are decoded when they are asked for. It views 'text', which has to outlive it.
+//
+//   QueryString query = QueryString("name=Ana%20Lu&page=2&tag=a&tag=b");
+//   string? name = query.get("name");    // Value("Ana Lu")
+//   bool paged = query.has("page");      // true
+//   i32 pairs = query.count();           // 4; name_at(i) and value_at(i) walk them in order
+//
+// Every pair is three offsets into 'text' (start, '=' or end, end), each within its length; an index outside
+// 0..count()-1 reads nothing: raw_name_at/raw_value_at give "" and name_at/value_at give Empty.
+struct QueryString {
+    str text;
+    array<size> marks;
+
+    QueryString(str text) {
+        this.text = text;
+        this.marks = array<size>();
+        unsafe {
+            i8* data = (i8*)text.data;
+            mut size start = 0u;
+            while (start < text.length) {
+                size end = ByteSearch.find_byte(data, start, text.length, (u8)'&');
+                if (end > start) {
+                    size equals = ByteSearch.find_byte(data, start, end, (u8)'=');
+                    this.marks.push(start);
+                    this.marks.push(equals);
+                    this.marks.push(end);
+                }
+                start = end + 1u;
+            }
+        }
+    }
+
+    public i32 count() {
+        return (i32)(this.marks.length() / 3u);
+    }
+
+    public bool in_range(i32 index) {
+        return index >= 0 && index < this.count();
+    }
+
+    // The name of a pair as written (still encoded).
+    public str raw_name_at(i32 index) {
+        if (!this.in_range(index)) {
+            return "";
+        }
+        size at = (size)index * 3u;
+        return this.slice(this.marks.get(at), this.marks.get(at + 1u));
+    }
+
+    // The value of a pair as written (still encoded); "" for a name without '='.
+    public str raw_value_at(i32 index) {
+        if (!this.in_range(index)) {
+            return "";
+        }
+        size at = (size)index * 3u;
+        size equals = this.marks.get(at + 1u);
+        size end = this.marks.get(at + 2u);
+        if (equals >= end) {
+            return "";
+        }
+        return this.slice(equals + 1u, end);
+    }
+
+    public string? name_at(i32 index) {
+        if (!this.in_range(index)) {
+            return optional::Empty;
+        }
+        return Url.decode_form_component(this.raw_name_at(index));
+    }
+
+    public string? value_at(i32 index) {
+        if (!this.in_range(index)) {
+            return optional::Empty;
+        }
+        return Url.decode_form_component(this.raw_value_at(index));
+    }
+
+    // The index of the first pair with this (decoded) name, or -1.
+    public i32 index_of(str name) {
+        for (mut i32 i = 0; i < this.count(); i = i + 1) {
+            str raw = this.raw_name_at(i);
+            unsafe {
+                if (ByteSearch.find_any((i8*)raw.data, 0u, raw.length, (u8)'%', (u8)'+', (u8)'+', (u8)'+', (u8)'+', (u8)0, false) == raw.length) {
+                    if (raw == name) {
+                        return i;
+                    }
+                } else {
+                    string? decoded = Url.decode_form_component(raw);
+                    if (decoded is Value candidate && str.view(candidate.data, candidate.length) == name) {
+                        return i;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    public bool has(str name) {
+        return this.index_of(name) >= 0;
+    }
+
+    // The decoded value of the first pair with this name. Empty when there is none or it cannot be decoded.
+    public string? get(str name) {
+        i32 index = this.index_of(name);
+        if (index < 0) {
+            return optional::Empty;
+        }
+        return this.value_at(index);
+    }
+
+    // text[from..to), clamped to the text so a view never reaches past it.
+    str slice(size from, size to) {
+        mut size end = to;
+        if (end > this.text.length) {
+            end = this.text.length;
+        }
+        if (from >= end) {
+            return "";
+        }
+        unsafe {
+            return { .data = this.text.data + from, .length = end - from };
+        }
+    }
+}

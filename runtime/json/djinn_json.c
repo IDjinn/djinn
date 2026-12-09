@@ -35,6 +35,27 @@ void* __djinn_json_at(void* value, int32_t index)
     return yyjson_arr_get((yyjson_val*)value, (size_t)index);
 }
 
+/* The key of member 'index' of an object (a JSON value of kind string), or NULL when there is none. */
+static yyjson_val* djinn_json_member(yyjson_val* object, int32_t index)
+{
+    if (!yyjson_is_obj(object) || index < 0 || (size_t)index >= yyjson_obj_size(object)) return NULL;
+    yyjson_val* key = unsafe_yyjson_get_first(object);
+    for (int32_t i = 0; i < index; i++) key = unsafe_yyjson_get_next(unsafe_yyjson_get_next(key));
+    return key;
+}
+
+const char* __djinn_json_key_at(void* object, int32_t index)
+{
+    yyjson_val* key = djinn_json_member((yyjson_val*)object, index);
+    return key != NULL ? yyjson_get_str(key) : NULL;
+}
+
+void* __djinn_json_value_at(void* object, int32_t index)
+{
+    yyjson_val* key = djinn_json_member((yyjson_val*)object, index);
+    return key != NULL ? key + 1 : NULL;
+}
+
 int32_t __djinn_json_length(void* value)
 {
     yyjson_val* v = (yyjson_val*)value;
@@ -75,4 +96,18 @@ const char* __djinn_json_string(void* value)
 {
     const char* text = yyjson_get_str((yyjson_val*)value);
     return text != NULL ? text : "";
+}
+
+/* Member 'key' of an object, for a key that is not NUL-terminated (a Djinn str slice). */
+void* __djinn_json_get_n(void* value, const char* key, int32_t length)
+{
+    if (length < 0) return NULL;
+    return yyjson_obj_getn((yyjson_val*)value, key, (size_t)length);
+}
+
+/* The length in bytes of the key of member 'index' (a key may hold \u0000, so strlen is not enough), or -1. */
+int32_t __djinn_json_key_length_at(void* object, int32_t index)
+{
+    yyjson_val* key = djinn_json_member((yyjson_val*)object, index);
+    return key != NULL ? (int32_t)yyjson_get_len(key) : -1;
 }

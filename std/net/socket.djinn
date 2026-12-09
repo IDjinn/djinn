@@ -8,6 +8,8 @@ public extern "C" {
     i64 __djinn_socket_close(i64 sock);
     i64 __djinn_socket_bind(i64 sock, i8* addr, i32 port);
     i64 __djinn_socket_listen(i64 sock, i32 backlog);
+    i64 __djinn_socket_local_port(i64 sock);
+    i64 __djinn_socket_shutdown(i64 sock);
     i64 __djinn_async_accept(i64 server_sock, i64* out_result, void* coro_handle);
     i64 __djinn_async_connect(i64 sock, i8* addr, i32 port, i64* out_result, void* coro_handle);
     i64 __djinn_async_send(i64 sock, void* buf, i64 count, i64* out_result, void* coro_handle);
@@ -25,6 +27,16 @@ struct Socket {
         this.connected = true;
     }
 
+    // A new socket, or Empty when the system refuses one (the constructor asserts instead).
+    public static Socket? open() {
+        i64 fd = __djinn_socket_create();
+        if (fd < (i64)0) {
+            return optional::Empty;
+        }
+        Socket created = { .fd = fd, .connected = true };
+        return optional::Value(created);
+    }
+
     public i64 bind(i8* addr, i32 port) {
         return __djinn_socket_bind(this.fd, addr, port);
     }
@@ -36,18 +48,35 @@ struct Socket {
     public async task<Socket> accept() {
         i64 client_fd = -1;
         void* handle = std::builtin::coro.handle();
-        __djinn_async_accept(this.fd, &client_fd, handle);
-        std::builtin::coro.suspend();
+        if (__djinn_async_accept(this.fd, &client_fd, handle) >= (i64)0) {
+            std::builtin::coro.suspend();
+        }
 
         Debug.assert(client_fd >= (i8)0, "async_accept failed");
         return { .fd = client_fd, .connected = true };
     }
 
+    // The next connection, or Empty when accepting failed (the listening socket was closed, or the system is out of
+    // sockets); accept asserts instead.
+    public async task<Socket?> try_accept() {
+        i64 client_fd = -1;
+        void* handle = std::builtin::coro.handle();
+        if (__djinn_async_accept(this.fd, &client_fd, handle) >= (i64)0) {
+            std::builtin::coro.suspend();
+        }
+        if (client_fd < (i64)0) {
+            return optional::Empty;
+        }
+        Socket client = { .fd = client_fd, .connected = true };
+        return optional::Value(client);
+    }
+
     public async task<i64> connect(i8* addr, i32 port) {
         i64 result = -1;
         void* handle = std::builtin::coro.handle();
-        __djinn_async_connect(this.fd, addr, port, &result, handle);
-        std::builtin::coro.suspend();
+        if (__djinn_async_connect(this.fd, addr, port, &result, handle) >= (i64)0) {
+            std::builtin::coro.suspend();
+        }
 
         return result;
     }
@@ -57,8 +86,9 @@ struct Socket {
 
         i64 result = -1;
         void* handle = std::builtin::coro.handle();
-        __djinn_async_send(this.fd, buf, count, &result, handle);
-        std::builtin::coro.suspend();
+        if (__djinn_async_send(this.fd, buf, count, &result, handle) >= (i64)0) {
+            std::builtin::coro.suspend();
+        }
 
         return result;
     }
@@ -68,8 +98,9 @@ struct Socket {
 
         i64 result = -1;
         void* handle = std::builtin::coro.handle();
-        __djinn_async_recv(this.fd, buf, count, &result, handle);
-        std::builtin::coro.suspend();
+        if (__djinn_async_recv(this.fd, buf, count, &result, handle) >= (i64)0) {
+            std::builtin::coro.suspend();
+        }
 
         if(result <= (i64)0){
             this.connected = false;
@@ -80,6 +111,33 @@ struct Socket {
 
     [Inline] public bool isConnected() {
         return this.connected;
+    }
+
+    // Sends every byte, in as many sends as it takes. Returns 'count', or -1 when the connection failed first.
+    public async task<i64> send_all(void* buf, i64 count) {
+        mut i64 sent = 0;
+        while (sent < count) {
+            mut i64 step = -1;
+            unsafe { step = await this.send((void*)((i8*)buf + sent), count - sent); }
+            if (step <= (i64)0) {
+                this.connected = false;
+                return -1;
+            }
+            sent = sent + step;
+        }
+        return sent;
+    }
+
+    // The local port, useful after binding port 0 (the system picks a free one); -1 when it is not bound.
+    public i32 local_port() {
+        return (i32)__djinn_socket_local_port(this.fd);
+    }
+
+    // Ends both directions: a receive waiting on this socket completes, so another task can stop a connection that
+    // is waiting for data (a timeout). The socket still has to be closed.
+    public i64 shutdown() {
+        this.connected = false;
+        return __djinn_socket_shutdown(this.fd);
     }
 
     [Inline] public i64 close() {

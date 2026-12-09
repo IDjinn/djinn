@@ -1,0 +1,239 @@
+import std::types;
+import std::text;
+
+namespace std::util;
+
+// Writes JSON text (RFC 8259) into a growing buffer. Commas and, when indented, line breaks are placed by the writer:
+// the caller only opens and closes containers, names members and writes values.
+//
+//   mut JsonWriter json = JsonWriter();
+//   json.begin_object();
+//   json.key("name"); json.write_string("djinn");
+//   json.key("tags"); json.begin_array(); json.write_i64(1); json.write_i64(2); json.end_array();
+//   json.end_object();
+//   str text = json.as_str();       // {"name":"djinn","tags":[1,2]}
+//
+// Strings are escaped as the RFC requires (quote, backslash and control characters); other bytes, UTF-8 included, are
+// copied as they are. A number that is not finite (NaN, infinity) has no JSON form and is written as null. The writer
+// does not check the structure: a key outside an object or a missing end_* gives invalid JSON.
+struct JsonWriter {
+    string_builder output;
+    // One byte per open container: 0 while it is empty, 1 once it holds a value.
+    string_builder open;
+    bool after_key;
+    i32 indent;
+
+    JsonWriter() {
+        this.output = string_builder();
+        this.open = string_builder();
+        this.after_key = false;
+        this.indent = 0;
+    }
+
+    // Each nested value on a line of its own, indented by 'spaces' per level (0 keeps everything on one line).
+    public static JsonWriter indented(i32 spaces) {
+        mut JsonWriter writer = JsonWriter();
+        writer.indent = spaces;
+        return writer;
+    }
+
+    public void begin_object() {
+        this.begin('{');
+    }
+
+    public void end_object() {
+        this.end('}');
+    }
+
+    public void begin_array() {
+        this.begin('[');
+    }
+
+    public void end_array() {
+        this.end(']');
+    }
+
+    // The name of the next member of the current object; the value written next belongs to it.
+    public void key(str name) {
+        this.before_value();
+        this.quoted(name);
+        unsafe {
+            this.output.append_char(':');
+            if (this.indent > 0) {
+                this.output.append_char(' ');
+            }
+        }
+        this.after_key = true;
+    }
+
+    public void write_string(str value) {
+        this.before_value();
+        this.quoted(value);
+    }
+
+    public void write_i64(i64 value) {
+        this.before_value();
+        unsafe { this.output.append_i64(value); }
+    }
+
+    public void write_u64(u64 value) {
+        this.before_value();
+        unsafe { this.output.append_u64(value); }
+    }
+
+    // The shortest text that reads back as the same number; NaN and the infinities are written as null.
+    public void write_f64(f64 value) {
+        this.before_value();
+        unsafe {
+            if (!value.isFinite()) {
+                this.output.append("null");
+                return;
+            }
+            this.output.reserve(32u);
+            i32 written = __djinn_format_f64(&this.output.data[this.output.length], value, 0);
+            this.output.length = this.output.length + (size)written;
+        }
+    }
+
+    public void write_bool(bool value) {
+        this.before_value();
+        unsafe { this.output.append_bool(value); }
+    }
+
+    public void write_null() {
+        this.before_value();
+        unsafe { this.output.append("null"); }
+    }
+
+    // Text that already is one JSON value, copied without checks or escaping.
+    public void write_raw(str json) {
+        this.before_value();
+        unsafe { this.output.append(json); }
+    }
+
+    // The JSON written so far, valid until the next write.
+    public str as_str() {
+        return this.output.as_str();
+    }
+
+    // The JSON written so far, moved out without a copy; the writer is left empty.
+    public string into_string() {
+        unsafe {
+            this.open.clear();
+            this.after_key = false;
+            return this.output.into_string();
+        }
+    }
+
+    // How many containers are open: 0 once the document is complete.
+    public i32 depth() {
+        return (i32)this.open.length;
+    }
+
+    void begin(char bracket) {
+        this.before_value();
+        unsafe {
+            this.output.append_char(bracket);
+            this.open.append_byte(0);
+        }
+    }
+
+    void end(char bracket) {
+        unsafe {
+            if (this.open.length == 0u) {
+                return;
+            }
+            bool filled = this.open.data[this.open.length - 1u] != 0;
+            this.open.length = this.open.length - 1u;
+            if (filled) {
+                this.new_line();
+            }
+            this.output.append_char(bracket);
+        }
+        this.after_key = false;
+    }
+
+    void before_value() {
+        if (this.after_key) {
+            this.after_key = false;
+            return;
+        }
+        unsafe {
+            if (this.open.length == 0u) {
+                return;
+            }
+            size top = this.open.length - 1u;
+            if (this.open.data[top] != 0) {
+                this.output.append_char(',');
+            }
+            this.open.data[top] = 1;
+        }
+        this.new_line();
+    }
+
+    void new_line() {
+        if (this.indent <= 0) {
+            return;
+        }
+        unsafe {
+            this.output.append_char('\n');
+            i64 spaces = (i64)this.indent * (i64)this.open.length;
+            for (mut i64 i = 0; i < spaces; i = i + 1) {
+                this.output.append_char(' ');
+            }
+        }
+    }
+
+    void quoted(str value) {
+        unsafe {
+            this.output.reserve(value.length + 2u);
+            this.output.append_char('"');
+            i8* data = (i8*)value.data;
+            mut size copied = 0u;
+            mut size at = JsonScan.next_special(data, 0u, value.length);
+            while (at < value.length) {
+                if (at > copied) {
+                    this.output.append({ .data = data + copied, .length = at - copied });
+                }
+                this.escape((char)(u8)data[at]);
+                copied = at + 1u;
+                at = JsonScan.next_special(data, copied, value.length);
+            }
+            if (value.length > copied) {
+                this.output.append({ .data = data + copied, .length = value.length - copied });
+            }
+            this.output.append_char('"');
+        }
+    }
+
+    // The escape of '"', '\' or a byte below 32, which a JSON string cannot hold as they are.
+    unsafe void escape(char c) {
+        switch (c) {
+            case '"':
+                this.output.append("\\\"");
+            case '\\':
+                this.output.append("\\\\");
+            case '\n':
+                this.output.append("\\n");
+            case '\r':
+                this.output.append("\\r");
+            case '\t':
+                this.output.append("\\t");
+            case '\u0008':
+                this.output.append("\\b");
+            case '\u000C':
+                this.output.append("\\f");
+            default:
+                this.output.append("\\u00");
+                this.output.append_char(JsonWriter.hex_digit((u32)c >> 4));
+                this.output.append_char(JsonWriter.hex_digit((u32)c & 15u));
+        }
+    }
+
+    static char hex_digit(u32 value) {
+        if (value < 10u) {
+            return (char)((u32)'0' + value);
+        }
+        return (char)((u32)'a' - 10u + value);
+    }
+}

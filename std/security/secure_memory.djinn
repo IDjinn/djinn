@@ -1,0 +1,41 @@
+import std::types;
+
+namespace std::security;
+
+// runtime/secure.c: SecureZeroMemory/explicit_bzero and a constant-time compare, each behind a compiler barrier and
+// never inlined (runtime/web/web_runtime.c on WebAssembly).
+extern "C" {
+    void __djinn_secure_zero(void* data, u64 length);
+    i32 __djinn_secure_equal(void* expected, u64 expected_length, void* received, u64 received_length);
+}
+
+// Operations on secrets (keys, MAC tags, tokens, password hashes) that the optimizer must not change. Ordinary code
+// gets them wrong in ways no test notices:
+//
+// - zeroing a buffer right before it is freed or goes out of scope is a dead store, which the optimizer removes, so the
+//   secret stays in freed memory;
+// - comparing with == stops at the first different byte, so the time taken tells an attacker how much of a forged tag
+//   was right, and a hand-written loop can be turned into the same early exit.
+//
+// Both are done in the C runtime, behind a compiler barrier (an empty asm that clobbers memory) and in functions that
+// are never inlined, so no optimization of Djinn code or of the runtime can undo them. These wrappers are inlined: the
+// call into the runtime stays opaque. https://github.com/IDjinn/djinn/issues/291 tracks a barrier intrinsic that would
+// let this be written in Djinn.
+struct SecureMemory {
+    // Overwrites 'length' bytes at 'data' with zeros, kept even when the memory is freed right after. Use it on every
+    // buffer that held a secret before releasing it.
+    [ForceInline] public static unsafe void wipe(i8* data, size length) {
+        __djinn_secure_zero((void*)data, (u64)length);
+    }
+
+    // True when 'received' holds the same bytes as 'expected' (the secret: the right tag, the stored token). The time
+    // depends only on received's length, which its sender already knows: not on the secret's bytes, not on its length,
+    // and not on where the two differ. Every byte of 'received' is read even when the lengths differ, and the length
+    // mismatch is folded into the result without a branch.
+    [ForceInline] public static bool constant_time_equals(str expected, str received) {
+        unsafe {
+            i32 same = __djinn_secure_equal((void*)expected.data, (u64)expected.length, (void*)received.data, (u64)received.length);
+            return same == 1;
+        }
+    }
+}

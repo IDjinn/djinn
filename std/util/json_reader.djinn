@@ -1,0 +1,521 @@
+import std::types;
+import std::text;
+
+namespace std::util;
+
+// What JsonReader.next found.
+enum JsonEvent {
+    StartObject,
+    EndObject,
+    StartArray,
+    EndArray,
+    Key,
+    String,
+    Number,
+    True,
+    False,
+    Null,
+    End,
+    Error
+}
+
+// Where the grammar is: what the next token may be.
+enum JsonState {
+    ExpectValue,
+    ExpectFirstElement,
+    ExpectFirstKey,
+    ExpectKey,
+    ExpectColon,
+    AfterValue
+}
+
+// A pull reader over RFC 8259 JSON text: call next() until it returns End or Error.
+//
+// Strict: commas and colons are checked, there are no trailing commas, exactly one top-level value is read and nothing
+// but whitespace may follow it, strings hold no raw control characters, their bytes are valid UTF-8, and a lone
+// surrogate in a \u escape is an error. Nesting is limited by set_max_depth (512 by default), so a hostile document
+// cannot grow the reader's stack without bound. String bodies and whitespace runs are scanned with SIMD where the
+// target has it (JsonScan).
+//
+// text() gives the decoded text of a Key or String: a view into the input when the string has no escape, otherwise
+// a view into the reader's buffer. Both are valid until the next call to next. number_text() gives the raw text of a
+// Number and as_i64() / as_f64() read it. After Error, next() keeps returning Error and error() says why.
+//
+//   JsonReader reader = JsonReader("{\"a\": [1, true]}");
+//   while (true) {
+//       JsonEvent event = reader.next();
+//       if (event == JsonEvent::End || event == JsonEvent::Error) { break; }
+//       ...
+//   }
+struct JsonReader {
+    str text;
+    size position;
+    size max_depth;
+    JsonState state;
+    string_builder containers;
+    string_builder buffer;
+    str current;
+    JsonEvent last;
+    bool failed;
+    str message;
+    size error_position;
+
+    JsonReader(str text) {
+        this.text = text;
+        this.position = 0u;
+        this.max_depth = 512u;
+        this.state = JsonState::ExpectValue;
+        this.containers = string_builder();
+        this.buffer = string_builder();
+        unsafe { this.current = { .data = text.data, .length = 0u }; }
+        this.last = JsonEvent::End;
+        this.failed = false;
+        this.message = "";
+        this.error_position = 0u;
+    }
+
+    // The deepest nesting allowed: a container that would be nested deeper is an error.
+    public void set_max_depth(i32 depth) {
+        if (depth < 0) {
+            this.max_depth = 0u;
+            return;
+        }
+        this.max_depth = (size)depth;
+    }
+
+    public JsonEvent next() {
+        if (this.failed) {
+            return JsonEvent::Error;
+        }
+        unsafe {
+            this.last = this.step();
+        }
+        return this.last;
+    }
+
+    // The decoded text of a Key or String, or the raw text of a Number.
+    public str text() {
+        return this.current;
+    }
+
+    // The raw text of a Number, as written in the input.
+    public str number_text() {
+        if (this.last != JsonEvent::Number) {
+            unsafe { return { .data = this.text.data, .length = 0u }; }
+        }
+        return this.current;
+    }
+
+    // The value of a Number that is an integer within i64; Empty for a fraction, an exponent or an overflow.
+    public optional<i64> as_i64() {
+        if (this.last != JsonEvent::Number) {
+            return optional::Empty();
+        }
+        unsafe {
+            for (mut size i = 0u; i < this.current.length; i = i + 1u) {
+                char c = JsonReader.char_of(this.current.data, i);
+                if (c == '.' || c == 'e' || c == 'E') {
+                    return optional::Empty();
+                }
+            }
+            return Numbers.parse_i64(this.current.data, this.current.length);
+        }
+    }
+
+    // The value of a Number as the nearest f64; Empty when the current event is not a Number.
+    public optional<f64> as_f64() {
+        if (this.last != JsonEvent::Number) {
+            return optional::Empty();
+        }
+        unsafe {
+            return Numbers.parse_f64(this.current.data, this.current.length);
+        }
+    }
+
+    // How many containers are open.
+    public size depth() {
+        return this.containers.length;
+    }
+
+    // Why the last Error happened.
+    public str error() {
+        return this.message;
+    }
+
+    // Where it happened: line from 1, column in bytes from 1.
+    public i32 error_line() {
+        mut i32 line = 1;
+        unsafe {
+            for (mut size i = 0u; i < this.error_position && i < this.text.length; i = i + 1u) {
+                if (this.char_at(i) == '\n') {
+                    line = line + 1;
+                }
+            }
+        }
+        return line;
+    }
+
+    public i32 error_column() {
+        mut i32 column = 1;
+        unsafe {
+            for (mut size i = 0u; i < this.error_position && i < this.text.length; i = i + 1u) {
+                if (this.char_at(i) == '\n') {
+                    column = 1;
+                } else {
+                    column = column + 1;
+                }
+            }
+        }
+        return column;
+    }
+
+    unsafe JsonEvent step() {
+        while (true) {
+            this.position = JsonScan.skip_whitespace(this.text.data, this.position, this.text.length);
+            if (this.position >= this.text.length) {
+                if (this.containers.length == 0u && this.state == JsonState::AfterValue) {
+                    return JsonEvent::End;
+                }
+                if (this.containers.length != 0u) {
+                    return this.fail("the text ends before a container is closed");
+                }
+                return this.fail("the text ends before the value");
+            }
+            char c = this.char_at(this.position);
+            if (this.state == JsonState::AfterValue) {
+                if (this.containers.length == 0u) {
+                    return this.fail("unexpected text after the value");
+                }
+                char top = JsonReader.char_of(this.containers.data, this.containers.length - 1u);
+                if (c == ',') {
+                    this.position = this.position + 1u;
+                    if (top == '{') {
+                        this.state = JsonState::ExpectKey;
+                    } else {
+                        this.state = JsonState::ExpectValue;
+                    }
+                    continue;
+                }
+                mut char close = ']';
+                if (top == '{') {
+                    close = '}';
+                }
+                if (c != close) {
+                    return this.fail("expected ',' or the end of the container");
+                }
+                this.position = this.position + 1u;
+                this.containers.length = this.containers.length - 1u;
+                if (top == '{') {
+                    return JsonEvent::EndObject;
+                }
+                return JsonEvent::EndArray;
+            }
+            if (this.state == JsonState::ExpectColon) {
+                if (c != ':') {
+                    return this.fail("expected ':' after a member name");
+                }
+                this.position = this.position + 1u;
+                this.state = JsonState::ExpectValue;
+                continue;
+            }
+            if (this.state == JsonState::ExpectKey || this.state == JsonState::ExpectFirstKey) {
+                if (this.state == JsonState::ExpectFirstKey && c == '}') {
+                    this.position = this.position + 1u;
+                    this.containers.length = this.containers.length - 1u;
+                    this.state = JsonState::AfterValue;
+                    return JsonEvent::EndObject;
+                }
+                if (c != '"') {
+                    return this.fail("expected a member name");
+                }
+                if (!this.read_string()) {
+                    return JsonEvent::Error;
+                }
+                this.state = JsonState::ExpectColon;
+                return JsonEvent::Key;
+            }
+            if (this.state == JsonState::ExpectFirstElement && c == ']') {
+                this.position = this.position + 1u;
+                this.containers.length = this.containers.length - 1u;
+                this.state = JsonState::AfterValue;
+                return JsonEvent::EndArray;
+            }
+            return this.read_value(c);
+        }
+    }
+
+    unsafe JsonEvent read_value(char c) {
+        switch (c) {
+            case '{':
+                return this.open_container('{', JsonEvent::StartObject, JsonState::ExpectFirstKey);
+            case '[':
+                return this.open_container('[', JsonEvent::StartArray, JsonState::ExpectFirstElement);
+            case '"':
+                if (!this.read_string()) {
+                    return JsonEvent::Error;
+                }
+                this.state = JsonState::AfterValue;
+                return JsonEvent::String;
+            case 't':
+                return this.read_word("true", JsonEvent::True);
+            case 'f':
+                return this.read_word("false", JsonEvent::False);
+            case 'n':
+                return this.read_word("null", JsonEvent::Null);
+            case '-': case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9':
+                if (!this.read_number()) {
+                    return JsonEvent::Error;
+                }
+                this.state = JsonState::AfterValue;
+                return JsonEvent::Number;
+            default:
+                return this.fail("expected a value");
+        }
+    }
+
+    unsafe JsonEvent open_container(char bracket, JsonEvent event, JsonState first) {
+        if (this.containers.length >= this.max_depth) {
+            return this.fail("the containers are nested deeper than the limit");
+        }
+        this.containers.append_char(bracket);
+        this.position = this.position + 1u;
+        this.state = first;
+        return event;
+    }
+
+    unsafe JsonEvent read_word(str word, JsonEvent event) {
+        if (this.position + word.length > this.text.length) {
+            return this.fail("expected a value");
+        }
+        for (mut size i = 0u; i < word.length; i = i + 1u) {
+            if (this.char_at(this.position + i) != JsonReader.char_of(word.data, i)) {
+                return this.fail("expected a value");
+            }
+        }
+        this.position = this.position + word.length;
+        this.state = JsonState::AfterValue;
+        return event;
+    }
+
+    unsafe bool read_number() {
+        size start = this.position;
+        mut size at = start;
+        if (this.char_at(at) == '-') {
+            at = at + 1u;
+        }
+        if (at < this.text.length && this.char_at(at) == '0') {
+            at = at + 1u;
+        } else if (this.is_digit(at)) {
+            while (this.is_digit(at)) {
+                at = at + 1u;
+            }
+        } else {
+            this.fail_at("a digit is expected", at);
+            return false;
+        }
+        if (at < this.text.length && this.char_at(at) == '.') {
+            at = at + 1u;
+            if (!this.is_digit(at)) {
+                this.fail_at("a digit is expected after the decimal point", at);
+                return false;
+            }
+            while (this.is_digit(at)) {
+                at = at + 1u;
+            }
+        }
+        if (at < this.text.length && (this.char_at(at) == 'e' || this.char_at(at) == 'E')) {
+            at = at + 1u;
+            if (at < this.text.length && (this.char_at(at) == '+' || this.char_at(at) == '-')) {
+                at = at + 1u;
+            }
+            if (!this.is_digit(at)) {
+                this.fail_at("a digit is expected in the exponent", at);
+                return false;
+            }
+            while (this.is_digit(at)) {
+                at = at + 1u;
+            }
+        }
+        this.current = this.run(start, at);
+        this.position = at;
+        return true;
+    }
+
+    unsafe bool is_digit(size at) {
+        if (at >= this.text.length) {
+            return false;
+        }
+        char c = this.char_at(at);
+        return c >= '0' && c <= '9';
+    }
+
+    // The string whose opening quote is at the position; leaves the position after the closing quote.
+    unsafe bool read_string() {
+        size start = this.position + 1u;
+        mut size at = start;
+        mut bool escaped = false;
+        this.buffer.clear();
+        while (true) {
+            size special = JsonScan.next_special(this.text.data, at, this.text.length);
+            size bad = this.invalid_utf8(at, special);
+            if (bad < special) {
+                this.fail_at("a string holds bytes that are not valid UTF-8", bad);
+                return false;
+            }
+            if (special >= this.text.length) {
+                this.fail_at("the string is not closed", this.text.length);
+                return false;
+            }
+            char c = this.char_at(special);
+            if (c == '"') {
+                if (escaped) {
+                    this.buffer.append(this.run(at, special));
+                    this.current = this.buffer.as_str();
+                } else {
+                    this.current = this.run(start, special);
+                }
+                this.position = special + 1u;
+                return true;
+            }
+            if (c < ' ') {
+                this.fail_at("a control character is not allowed in a string", special);
+                return false;
+            }
+            escaped = true;
+            this.buffer.append(this.run(at, special));
+            if (!this.read_escape(special)) {
+                return false;
+            }
+            at = this.position;
+        }
+    }
+
+    // The escape whose backslash is at 'slash'; leaves the position after it.
+    unsafe bool read_escape(size slash) {
+        size at = slash + 1u;
+        if (at >= this.text.length) {
+            this.fail_at("the string is not closed", this.text.length);
+            return false;
+        }
+        char c = this.char_at(at);
+        if (c == 'u') {
+            return this.read_unicode(slash);
+        }
+        if (c == '"' || c == '\\' || c == '/') {
+            this.buffer.append_char(c);
+        } else if (c == 'b') {
+            this.buffer.append_char((char)8);
+        } else if (c == 'f') {
+            this.buffer.append_char((char)12);
+        } else if (c == 'n') {
+            this.buffer.append_char((char)10);
+        } else if (c == 'r') {
+            this.buffer.append_char((char)13);
+        } else if (c == 't') {
+            this.buffer.append_char((char)9);
+        } else {
+            this.fail_at("an unknown escape sequence", slash);
+            return false;
+        }
+        this.position = at + 1u;
+        return true;
+    }
+
+    // \uXXXX, or a surrogate pair \uD800-\uDBFF followed by \uDC00-\uDFFF, written as one code point.
+    unsafe bool read_unicode(size slash) {
+        mut i32 code = this.read_hex4(slash + 2u);
+        if (code < 0) {
+            this.fail_at("an invalid \\u escape", slash);
+            return false;
+        }
+        mut size next = slash + 6u;
+        if (code >= 55296 && code <= 56319) {
+            mut i32 low = -1;
+            if (next + 6u <= this.text.length && this.char_at(next) == '\\' && this.char_at(next + 1u) == 'u') {
+                low = this.read_hex4(next + 2u);
+            }
+            if (low < 56320 || low > 57343) {
+                this.fail_at("a high surrogate without its low surrogate", slash);
+                return false;
+            }
+            code = 65536 + ((code - 55296) << 10) + (low - 56320);
+            next = next + 6u;
+        } else if (code >= 56320 && code <= 57343) {
+            this.fail_at("a low surrogate without its high surrogate", slash);
+            return false;
+        }
+        this.buffer.append_char((char)(u32)code);
+        this.position = next;
+        return true;
+    }
+
+    unsafe i32 read_hex4(size at) {
+        if (at + 4u > this.text.length) {
+            return -1;
+        }
+        mut i32 value = 0;
+        for (mut size i = 0u; i < 4u; i = i + 1u) {
+            i32 digit = JsonReader.hex_digit(this.char_at(at + i));
+            if (digit < 0) {
+                return -1;
+            }
+            value = value * 16 + digit;
+        }
+        return value;
+    }
+
+    static i32 hex_digit(char c) {
+        if (c >= '0' && c <= '9') {
+            return (i32)c - 48;
+        }
+        if (c >= 'a' && c <= 'f') {
+            return (i32)c - 87;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return (i32)c - 55;
+        }
+        return -1;
+    }
+
+    // The character at 'at' of a byte buffer. The one place a text byte becomes a char.
+    static unsafe char char_of(i8* data, size at) {
+        return (char)(u8)data[at];
+    }
+
+    unsafe char char_at(size at) {
+        return JsonReader.char_of(this.text.data, at);
+    }
+
+    // The offset of the first byte in [from, to) that does not start a well-formed sequence, or 'to' when all do.
+    unsafe size invalid_utf8(size from, size to) {
+        mut size i = from;
+        while (i < to) {
+            i = JsonScan.next_non_ascii(this.text.data, i, to);
+            if (i >= to) {
+                return to;
+            }
+            size width = Utf8.sequence_length(this.text.data, this.text.length, i);
+            if (width == 0u) {
+                return i;
+            }
+            i = i + width;
+        }
+        return to;
+    }
+
+    unsafe str run(size from, size to) {
+        str piece = { .data = &this.text.data[from], .length = to - from };
+        return piece;
+    }
+
+    unsafe JsonEvent fail(str message) {
+        this.fail_at(message, this.position);
+        return JsonEvent::Error;
+    }
+
+    unsafe void fail_at(str message, size at) {
+        this.failed = true;
+        this.message = message;
+        this.error_position = at;
+    }
+}

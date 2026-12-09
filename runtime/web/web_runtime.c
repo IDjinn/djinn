@@ -1154,6 +1154,7 @@ void __djinn_link_debug_support(void) {}
 int64_t __djinn_unix_timestamp_ms(void) { return (int64_t)web_unix_ms(); }
 int64_t __djinn_monotonic_ms(void) { return (int64_t)web_now_ms(); }
 int64_t __djinn_monotonic_precise_ms(void) { return (int64_t)web_now_ms(); }
+int64_t __djinn_monotonic_us(void) { return (int64_t)(web_now_ms() * 1000.0); }
 int64_t __djinn_now_us(void) { return (int64_t)(web_now_ms() * 1000.0); }
 
 // ── Scheduler ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1657,6 +1658,8 @@ FAIL_I64(__djinn_socket_create, void)
 FAIL_I64(__djinn_socket_close, int64_t s)
 FAIL_I64(__djinn_socket_bind, int64_t s, const char* a, int32_t p)
 FAIL_I64(__djinn_socket_listen, int64_t s, int32_t b)
+FAIL_I64(__djinn_socket_local_port, int64_t s)
+FAIL_I64(__djinn_socket_shutdown, int64_t s)
 FAIL_I64(__djinn_async_accept, int64_t s, int64_t* o, void* c)
 FAIL_I64(__djinn_async_connect, int64_t s, const char* a, int32_t p, int64_t* o, void* c)
 FAIL_I64(__djinn_async_send, int64_t s, void* b, int64_t n, int64_t* o, void* c)
@@ -1714,6 +1717,32 @@ uint64_t djinn_image_request_bytes(const uint8_t* data, uint64_t size, int32_t m
 void djinn_image_cancel(uint64_t ticket) { (void)ticket; }
 uint64_t djinn_image_poll(int32_t* status, int32_t* width, int32_t* height, int32_t* stored_width, int32_t* stored_height, uint8_t** pixels) { (void)status; (void)width; (void)height; (void)stored_width; (void)stored_height; (void)pixels; return 0; }
 void djinn_image_free(uint8_t* pixels) { (void)pixels; }
+
+/* std::security::SecureMemory (runtime/secure.c on native targets). WebAssembly has no SecureZeroMemory or
+   explicit_bzero: every store and load goes through a volatile pointer, which the optimizer may not drop or merge. */
+__attribute__((noinline)) void __djinn_secure_zero(void* data, uint64_t length)
+{
+    volatile unsigned char* bytes = (volatile unsigned char*)data;
+    for (uint64_t i = 0; data != 0 && i < length; i++) bytes[i] = 0;
+}
+
+/* Same contract as runtime/secure.c: the time depends only on received_length. */
+__attribute__((noinline)) int32_t __djinn_secure_equal(const void* expected, uint64_t expected_length,
+                                                       const void* received, uint64_t received_length)
+{
+    static const unsigned char empty = 0;
+    const volatile unsigned char* e = (const volatile unsigned char*)(expected_length != 0 ? expected : &empty);
+    const volatile unsigned char* r = (const volatile unsigned char*)received;
+    volatile unsigned char difference = 0;
+    for (uint64_t i = 0; i < received_length; i++)
+    {
+        uint64_t inside = (i - expected_length) >> 63;
+        difference |= (unsigned char)(e[i * inside] ^ r[i]);
+    }
+    uint64_t length_mismatch = expected_length ^ received_length;
+    uint64_t mismatch = ((length_mismatch | (0 - length_mismatch)) >> 63) | (uint64_t)difference;
+    return (int32_t)(((mismatch - 1u) >> 63) & 1u);
+}
 
 #include "web_logger.c"
 #include "web_json.c"

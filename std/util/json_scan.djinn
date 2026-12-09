@@ -1,0 +1,131 @@
+import std::types;
+import std::sys;
+import std::simd;
+import std::text;
+
+namespace std::util;
+
+// The byte scans of JSON text that run on SIMD vectors where the target has them (SSE2 or AVX2 on x86-64, NEON on
+// AArch64, SIMD128 on WebAssembly with +simd128); JsonWriter and JsonReader share them. Each has a plain byte loop
+// (the *_scalar ones) that gives the same answer: it is the path of the JavaScript target, of other architectures, and
+// the tail of the vector scans.
+struct JsonScan {
+    // The index of the first byte at or after 'from' that a JSON string has to escape (a quote, a backslash or a
+    // control character), or 'length' when there is none. It looks at 16 bytes per step (SSE2, NEON, SIMD128), and at
+    // 32 with AVX2 when the CPU has it; elsewhere, and for the last bytes, one at a time.
+    public static unsafe size next_special(i8* data, size from, size length) {
+        return ByteSearch.find_any(data, from, length, (u8)'"', (u8)'\\', (u8)'\\', (u8)'\\', (u8)'\\', (u8)' ', false);
+    }
+
+    public static unsafe size next_special_scalar(i8* data, size from, size length) {
+        mut size at = from;
+        while (at < length) {
+            i8 c = data[at];
+            if (c == (i8)'"' || c == (i8)'\\' || (c >= 0 && c < (i8)' ')) {
+                return at;
+            }
+            at = at + 1u;
+        }
+        return length;
+    }
+
+    // The index of the first byte at or after 'from' that is not JSON whitespace (space, tab, line feed, carriage
+    // return), or 'length'. A short run is read byte by byte; only a longer one goes to the vector scans.
+    public static unsafe size skip_whitespace(i8* data, size from, size length) {
+        mut size at = from;
+        while (at < length && at < from + 2u && JsonScan.is_space(data[at])) {
+            at = at + 1u;
+        }
+        if (at < length && JsonScan.is_space(data[at])) {
+            if constexpr Arch.X64 || Arch.Arm64 || Arch.Wasm32 {
+                if constexpr Arch.X64 {
+                    if (length - at >= 64u && Cpu.has_avx2()) {
+                        at = JsonScan.skip_space_avx2(data, at, length);
+                    }
+                }
+                at = JsonScan.skip_space<16>(data, at, length);
+            }
+            return JsonScan.skip_whitespace_scalar(data, at, length);
+        }
+        return at;
+    }
+
+    public static unsafe size skip_whitespace_scalar(i8* data, size from, size length) {
+        mut size at = from;
+        while (at < length && JsonScan.is_space(data[at])) {
+            at = at + 1u;
+        }
+        return at;
+    }
+
+    // The index of the first byte at or after 'from' that is 128 or more (not ASCII), or 'length'.
+    public static unsafe size next_non_ascii(i8* data, size from, size length) {
+        mut size at = from;
+        if constexpr Arch.X64 || Arch.Arm64 || Arch.Wasm32 {
+            if constexpr Arch.X64 {
+                if (length - at >= 64u && Cpu.has_avx2()) {
+                    at = JsonScan.non_ascii_avx2(data, at, length);
+                }
+            }
+            at = JsonScan.non_ascii<16>(data, at, length);
+        }
+        return JsonScan.next_non_ascii_scalar(data, at, length);
+    }
+
+    public static unsafe size next_non_ascii_scalar(i8* data, size from, size length) {
+        mut size at = from;
+        while (at < length) {
+            if (data[at] < 0) {
+                return at;
+            }
+            at = at + 1u;
+        }
+        return length;
+    }
+
+    [ForceInline] static bool is_space(i8 c) {
+        return c == (i8)' ' || c == (i8)'\t' || c == (i8)'\n' || c == (i8)'\r';
+    }
+
+    // Each scan stops at the first block holding a byte of interest, or where fewer bytes than a block are left; the
+    // caller finds the exact byte with the scalar loop, which starts on that block. The whitespace scan builds a vector
+    // whose lane is 0 exactly for a space, tab, line feed or carriage return (the minimum of four xors), so one compare
+    // against zero per block finds the first block holding a byte that is not whitespace.
+    [ForceInline] static unsafe size skip_space<i32 N>(i8* data, size from, size length) {
+        vector<u8, N> space = vector<u8, N>.splat((u8)' ');
+        vector<u8, N> tab = vector<u8, N>.splat((u8)'\t');
+        vector<u8, N> line_feed = vector<u8, N>.splat((u8)'\n');
+        vector<u8, N> carriage = vector<u8, N>.splat((u8)'\r');
+        mut size at = from;
+        while (at + (size)N <= length) {
+            vector<u8, N> block = vector<u8, N>.load_unaligned((u8*)(data + at));
+            vector<u8, N> other = (block ^ space).minimum(block ^ tab).minimum((block ^ line_feed).minimum(block ^ carriage));
+            if (other.not_equals(vector<u8, N>.zero()).any()) {
+                return at;
+            }
+            at = at + (size)N;
+        }
+        return at;
+    }
+
+    [Target("avx2")] static unsafe size skip_space_avx2(i8* data, size from, size length) {
+        return JsonScan.skip_space<32>(data, from, length);
+    }
+
+    [ForceInline] static unsafe size non_ascii<i32 N>(i8* data, size from, size length) {
+        vector<u8, N> limit = vector<u8, N>.splat((u8)127);
+        mut size at = from;
+        while (at + (size)N <= length) {
+            vector<u8, N> block = vector<u8, N>.load_unaligned((u8*)(data + at));
+            if (block.greater_than(limit).any()) {
+                return at;
+            }
+            at = at + (size)N;
+        }
+        return at;
+    }
+
+    [Target("avx2")] static unsafe size non_ascii_avx2(i8* data, size from, size length) {
+        return JsonScan.non_ascii<32>(data, from, length);
+    }
+}

@@ -11,7 +11,8 @@ as a plain function, see `--no-async-elision`).
 ## Language at a glance
 
 Full references: the documentation site (`docs/content/docs`, a submodule), `GRAMMAR.md` (EBNF syntax, keep it in sync
-with parser changes), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `examples/`.
+with parser changes), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `examples/`. Design proposals (not
+implemented): `djinnc/GUARANTEES.md`, `djinnc/WEB_API.md` (the `std::web` API framework).
 
 - **Types**: `i8`–`i64`, `u8`–`u64`, `f32`/`f64`, `nint`, `bool`, `str` (trivial view), `string` (owned
   heap text), `arr<T>`, `slice<T>`, pointers (`T*`, `ptr<T>`), `T?` nullable with `??`, `object`, `auto`. Integer overflow
@@ -219,16 +220,19 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
 - `memory/` — `arena` (bump allocator with `mark`/`reset_to`/`reset`, blocks from `__djinn_alloc`), `pool`, `allocator`
   (heap, arena or pool handle), `owner<T>`, `shared<T>` (atomic refcount)
 - `text/` — `string_builder`, `Text` (join, number to text, utf-8), `Utf8` (strict RFC 3629 validation and sanitizing: no overlong forms, surrogates or bytes past U+10FFFF), `Numbers`, `Chars`, `str`/`string` methods (`split`,
-  `replace`, `repeat`, `toUpper`, `parseI64`, `utf8At`, ...), `interner`/`symbol` (scoped or `interner.shared`)
-- `encoding/` — `byte_buffer`, `Hex`, `Base64`; `hashing/` — `Hash` (FNV-1a, xxHash64, SHA-256)
-- `format/` — `csv_reader`/`csv_writer`, `toml_reader` (streaming)
+  `replace`, `repeat`, `toUpper`, `parseI64`, `utf8At`, ...), `interner`/`symbol` (scoped or `interner.shared`),
+  `ByteSearch` (SIMD `find_byte`/`find_any` with a scalar fallback), `IFormatInto`/`append_into`
+- `encoding/` — `byte_buffer`, `Hex`, `Base64`; `hashing/` — `Hash` (FNV-1a, xxHash64, SHA-256, HMAC-SHA256);
+  `security/` — `SecureMemory` (`wipe`, `constant_time_equals`, over `runtime/secure.c`)
+- `format/` — `csv_reader`/`csv_writer`, `toml_reader` (streaming), `xml_writer`/`xml_reader` (pull reader, no DTDs)
 - `filesystem/` — validated `Path`, `Directory` capability, `File`, `FsError`; `std::filesystem::native` is the unsafe
   layer (see `std/filesystem/README.md`)
 - `sys/` — `console`, `io`, `debug` (assertions), `libc` (FFI: malloc, free, printf, memcpy, ...), `atomic`, `intrinsics`,
   `math`/`math_native` (`Math.sqrt`, ... foldable at compile time), `process`, `system` (panic hooks), `task`, `logger`,
   `spectre` (terminal UI: tables, trees, spinners), `terminal` (`Terminal.is_tty`, `color_enabled` with NO_COLOR /
   CLICOLOR_FORCE / TERM=dumb), and the typed platform APIs over `runtime/os.c` (`environment`,
-  `arguments`, `handle`, `module`, `memory_region`, `thread`, `system_info`, `duration`, `os_error`)
+  `arguments`, `handle`, `module`, `memory_region`, `thread`, `system_info`, `duration`, `os_error`), `instant`
+  (opaque `Instant` monotonic clock, `Clock.unix_millis`), `byte_size` (`ByteSize`)
 - `cli/` — typed command lines: `commands<T>` parses into a struct (one command) or a union of commands (groups nest),
   driven by reflection; attributes `Program`, `Command`, `Argument` (index, env, stdin, count, rest, prompt, aliases,
   deprecated), `Range`, `Exclusive`; field defaults are option defaults; `--help`/`--version` and errors with "did you
@@ -236,5 +240,10 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
   desugared by the parser (`parser_cli_main.djinn`) into a `main` that calls `commands<T>.from_process()`
 - `meta/tokens.djinn` — `Token`, `TokenStream`, `TokenClass` for procedural macros (`proc macro` / `proc attribute`)
 - `net/socket.djinn` — async sockets; `net/http.djinn` — `HttpClient` over `runtime/io_http.c` (the web targets use
-  `fetch`: `runtime/js/std/net.djinn`, `runtime/web/djinn.js`); `util/` — `json` (document reader over the runtime parser), `version`
+  `fetch`: `runtime/js/std/net.djinn`, `runtime/web/djinn.js`); `net/http_server.djinn` — HTTP/1.1 `HttpServer<H>`
+  with an `HttpHandler` (keep-alive, chunked bodies, limits, timeouts through a watchdog task that shuts the socket
+  down; rejections logged to `std.net.http`); `net/http_status.djinn`, `net/url.djinn` (`Url` like JS's encodeURI*,
+  `QueryString`); `util/` — `json` (raw handles), `JsonDocument`/`JsonValue`, `JsonReader` (pull), `JsonWriter`,
+  `version`. `libs/std_macros` holds the std's proc macros (`json!`), shipped in `lib/` (proc macros cannot live in
+  std.djlib)
 - `builtin/coro.djinn` — coroutine utilities

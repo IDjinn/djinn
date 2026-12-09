@@ -1,0 +1,280 @@
+import std::meta;
+import std::types;
+import std::text;
+import std::libc;
+import std::collections;
+
+namespace std::macros;
+
+struct mut JsonMacroState {
+    TokenStream input;
+    bool failed;
+    i32 span;
+    str message;
+}
+
+// json!{ ... }: a JSON literal (RFC 8259) checked while compiling and expanded to a std::util::JsonDocument, so a
+// malformed literal is a compile error instead of a document that fails to parse at run time.
+//
+//   JsonDocument config = json!{ "name": "api", "port": 8080, "tags": ["a", "b"], "debug": false };
+//   JsonDocument list = json!([1, 2, 3]);
+//
+// The braces of json!{ ... } are the object's own: its members go straight inside. Any other value is written whole,
+// json!([ ... ]), json!("text"), json!(null). Checked: strings with double quotes, numbers in JSON's form (no hex,
+// leading zeros, '_' or suffixes), true/false/null, no trailing commas, no duplicate keys, nesting up to 512 levels.
+// Values are constants: build JSON from variables with std::util::JsonWriter.
+struct JsonMacro {
+    const i32 MAX_DEPTH = 512;
+
+    public static unsafe TokenStream expand(TokenStream input) {
+        mut JsonMacroState state = { .input = input, .failed = false, .span = 0 - 1, .message = "" };
+        mut string_builder text = string_builder();
+        u32 length = input.length();
+        if (length == 0) {
+            text.append("{}");
+        } else if (length > 1 && input.get(1).matches(":")) {
+            JsonMacro.members(&state, &text, 0, length, 1);
+        } else {
+            u32 end = JsonMacro.value(&state, &text, 0, length, 1);
+            if (!state.failed && end < length) {
+                JsonMacro.fail(&state, input.get(end).span, "json!: unexpected tokens after the JSON value");
+            }
+        }
+        mut TokenStream out = TokenStream.create();
+        if (state.failed) {
+            out.push(Token.error(state.span, state.message));
+            return out;
+        }
+        out.push(Token.ident("std"));
+        out.push(Token.punct("::"));
+        out.push(Token.ident("util"));
+        out.push(Token.punct("::"));
+        out.push(Token.ident("JsonDocument"));
+        out.push(Token.punct("."));
+        out.push(Token.ident("parse"));
+        out.push(Token.open("("));
+        out.push(Token.quoted(JsonMacro.keep(text.as_str())));
+        out.push(Token.close(")"));
+        return out;
+    }
+
+    // A copy that outlives the builder: what a handler allocates lives until the compiler exits.
+    static unsafe str keep(str text) {
+        i8* copy = (i8*)__djinn_alloc((size_long)(text.length + 1u));
+        memcpy((void*)copy, (void*)text.data, (u64)text.length);
+        copy[text.length] = 0;
+        return str.view(copy, text.length);
+    }
+
+    static unsafe void fail(JsonMacroState* s, i32 span, str message) {
+        if (!s.failed) {
+            s.failed = true;
+            s.span = span;
+            s.message = message;
+        }
+    }
+
+    // Reads one value at 'pos' (before 'end'), appends it compact to 'out' and returns the position after it.
+    static unsafe u32 value(JsonMacroState* s, string_builder* out, u32 pos, u32 end, i32 depth) {
+        if (s.failed) {
+            return end;
+        }
+        if (pos >= end) {
+            JsonMacro.fail(s, 0 - 1, "json!: a value is missing");
+            return end;
+        }
+        if (depth > JsonMacro.MAX_DEPTH) {
+            JsonMacro.fail(s, s.input.get(pos).span, "json!: nested deeper than 512 levels");
+            return end;
+        }
+        Token token = s.input.get(pos);
+        if (token.kind == TokenClass.OPEN) {
+            u32 close = s.input.matching(pos);
+            if (token.matches("{")) {
+                JsonMacro.members(s, out, pos + 1, close, depth + 1);
+            } else if (token.matches("[")) {
+                JsonMacro.elements(s, out, pos + 1, close, depth + 1);
+            } else {
+                JsonMacro.fail(s, token.span, "json!: values are constants; build JSON from variables with JsonWriter");
+            }
+            return close + 1;
+        }
+        if (token.kind == TokenClass.STRING) {
+            JsonMacro.string(out, token.text);
+            return pos + 1;
+        }
+        if (token.matches("true") || token.matches("false") || token.matches("null")) {
+            out.append(token.text);
+            return pos + 1;
+        }
+        if (token.matches("-") && pos + 1 < end && token.joint && s.input.get(pos + 1).kind == TokenClass.NUMBER) {
+            Token digits = s.input.get(pos + 1);
+            if (!JsonMacro.is_number(digits.text)) {
+                JsonMacro.fail(s, digits.span, "json!: not a JSON number (digits, an optional fraction and exponent)");
+                return end;
+            }
+            out.append_char('-');
+            out.append(digits.text);
+            return pos + 2;
+        }
+        if (token.kind == TokenClass.NUMBER) {
+            if (!JsonMacro.is_number(token.text)) {
+                JsonMacro.fail(s, token.span, "json!: not a JSON number (digits, an optional fraction and exponent)");
+                return end;
+            }
+            out.append(token.text);
+            return pos + 1;
+        }
+        JsonMacro.fail(s, token.span, "json!: expected a JSON value (object, array, string, number, true, false or null)");
+        return end;
+    }
+
+    // The members between '{' and '}' (positions 'from' to 'to'), written with their braces.
+    static unsafe void members(JsonMacroState* s, string_builder* out, u32 from, u32 to, i32 depth) {
+        out.append_char('{');
+        mut array<str> keys = array<str>();
+        mut u32 pos = from;
+        while (pos < to && !s.failed) {
+            Token key = s.input.get(pos);
+            if (key.kind != TokenClass.STRING) {
+                JsonMacro.fail(s, key.span, "json!: an object key must be a string in double quotes");
+                return;
+            }
+            for (mut size k = 0u; k < keys.length; k = k + 1u) {
+                if (keys.get(k) == key.text) {
+                    JsonMacro.fail(s, key.span, "json!: duplicate key in the same object");
+                    return;
+                }
+            }
+            keys.push(key.text);
+            if (pos + 1 >= to || !s.input.get(pos + 1).matches(":")) {
+                JsonMacro.fail(s, key.span, "json!: expected ':' after the key");
+                return;
+            }
+            if (pos > from) {
+                out.append_char(',');
+            }
+            JsonMacro.string(out, key.text);
+            out.append_char(':');
+            pos = JsonMacro.value(s, out, pos + 2, to, depth);
+            pos = JsonMacro.separator(s, pos, to);
+        }
+        out.append_char('}');
+    }
+
+    // The elements between '[' and ']', written with their brackets.
+    static unsafe void elements(JsonMacroState* s, string_builder* out, u32 from, u32 to, i32 depth) {
+        out.append_char('[');
+        mut u32 pos = from;
+        while (pos < to && !s.failed) {
+            if (pos > from) {
+                out.append_char(',');
+            }
+            pos = JsonMacro.value(s, out, pos, to, depth);
+            pos = JsonMacro.separator(s, pos, to);
+        }
+        out.append_char(']');
+    }
+
+    // After a value: the end of the group, or a ',' followed by another item (a trailing comma is an error).
+    static unsafe u32 separator(JsonMacroState* s, u32 pos, u32 to) {
+        if (s.failed || pos >= to) {
+            return pos;
+        }
+        Token token = s.input.get(pos);
+        if (!token.matches(",")) {
+            JsonMacro.fail(s, token.span, "json!: expected ',' between items");
+            return to;
+        }
+        if (pos + 1 >= to) {
+            JsonMacro.fail(s, token.span, "json!: trailing comma");
+            return to;
+        }
+        return pos + 1;
+    }
+
+    // RFC 8259 number without its sign: 0 or a digit run not starting with 0, then an optional fraction and exponent.
+    static unsafe bool is_number(str text) {
+        mut size i = 0u;
+        size n = text.length;
+        if (n == 0u) {
+            return false;
+        }
+        if (JsonMacro.at(text, 0u) == '0') {
+            i = 1u;
+        } else {
+            if (!Chars.is_digit(JsonMacro.at(text, 0u))) {
+                return false;
+            }
+            while (i < n && Chars.is_digit(JsonMacro.at(text, i))) {
+                i = i + 1u;
+            }
+        }
+        if (i < n && JsonMacro.at(text, i) == '.') {
+            i = i + 1u;
+            size digits = i;
+            while (i < n && Chars.is_digit(JsonMacro.at(text, i))) {
+                i = i + 1u;
+            }
+            if (i == digits) {
+                return false;
+            }
+        }
+        if (i < n && (JsonMacro.at(text, i) == 'e' || JsonMacro.at(text, i) == 'E')) {
+            i = i + 1u;
+            if (i < n && (JsonMacro.at(text, i) == '+' || JsonMacro.at(text, i) == '-')) {
+                i = i + 1u;
+            }
+            size digits = i;
+            while (i < n && Chars.is_digit(JsonMacro.at(text, i))) {
+                i = i + 1u;
+            }
+            if (i == digits) {
+                return false;
+            }
+        }
+        return i == n;
+    }
+
+    // 'text' (already unescaped by the lexer) as a JSON string: quotes, backslashes and control characters escaped,
+    // every other byte as is.
+    static unsafe void string(string_builder* out, str text) {
+        out.append_char('"');
+        for (mut size i = 0u; i < text.length; i = i + 1u) {
+            char c = (char)(u8)text.data[i];
+            switch (c) {
+                case '"':
+                    out.append("\\\"");
+                case '\\':
+                    out.append("\\\\");
+                case '\n':
+                    out.append("\\n");
+                case '\r':
+                    out.append("\\r");
+                case '\t':
+                    out.append("\\t");
+                default:
+                    // Backspace and form feed too: Djinn has no '\b' or '\f' literal, and \u0008 is as valid.
+                    if ((u32)c < 32u) {
+                        out.append("\\u00");
+                        out.append_char(JsonMacro.hex_digit((u32)c >> 4));
+                        out.append_char(JsonMacro.hex_digit((u32)c & 15u));
+                    } else {
+                        out.append_char(c);
+                    }
+            }
+        }
+        out.append_char('"');
+    }
+
+    [ForceInline] static unsafe char at(str text, size index) {
+        return (char)(u8)text.data[index];
+    }
+
+    static char hex_digit(u32 value) {
+        if (value < 10u) {
+            return (char)((u32)'0' + value);
+        }
+        return (char)((u32)'a' + value - 10u);
+    }
+}

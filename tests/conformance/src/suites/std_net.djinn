@@ -1,0 +1,560 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// std::net (sockets, URL encoding, HTTP status codes, the HTTP/1.1 server), std::sys::Instant and HMAC-SHA256.
+struct StdNetTests {
+    [Test]
+    void instant_measures_elapsed_time_and_durations_compare() {
+        str source = """
+import std::sys;
+import std::types;
+namespace app;
+i32 main() {
+    Instant start = Instant.now();
+    Thread.sleep(Duration.from_millis(20));
+    Duration taken = start.elapsed();
+    if (taken < Duration.from_millis(19) || taken > Duration.from_seconds(2)) { return 1; }
+    if (!start.is_before(Instant.now()) || Instant.now().is_before(start) || start.plus(Duration.from_seconds(1)).since(start) != Duration.from_seconds(1)) { return 2; }
+    if (Duration.from_seconds(1) + Duration.from_millis(500) != Duration.from_micros(1500000)) { return 3; }
+    if (Clock.unix_millis() < (i64)1700000000000) { return 4; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void hmac_sha256_matches_rfc_4231_and_compares_in_constant_time() {
+        str source = """
+import std::sys;
+import std::types;
+import std::hashing;
+import std::security;
+import std::text;
+import std::encoding;
+namespace app;
+i32 main() {
+    // RFC 4231 test cases 2, 6 (key longer than a block) and an empty key
+    string a = Hash.hmac_sha256_hex("Jefe", "what do ya want for nothing?");
+    if (a != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") { Console.writeSync("{0}\n", a); return 1; }
+    byte_buffer long_key = byte_buffer();
+    for (mut i32 i = 0; i < 131; i = i + 1) { unsafe { long_key.write_u8((u8)0xaa); } }
+    string b = Hash.hmac_sha256_hex(long_key.as_str(), "Test Using Larger Than Block-Size Key - Hash Key First");
+    if (b != "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54") { Console.writeSync("{0}\n", b); return 2; }
+    string c = Hash.hmac_sha256_hex("", "");
+    if (c != "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad") { Console.writeSync("{0}\n", c); return 3; }
+    if (!SecureMemory.constant_time_equals("abc", "abc") || SecureMemory.constant_time_equals("abc", "abd") || SecureMemory.constant_time_equals("abc", "ab")) { return 4; }
+    // lengths differ both ways, empty on either side, a difference only in the first or last byte
+    if (SecureMemory.constant_time_equals("abc", "abcd") || SecureMemory.constant_time_equals("abc", "") || SecureMemory.constant_time_equals("", "a")) { return 5; }
+    if (!SecureMemory.constant_time_equals("", "") || SecureMemory.constant_time_equals("xbc", "abc") || SecureMemory.constant_time_equals("abcdefgh", "abcdefgX")) { return 6; }
+    // received longer than expected and starting with it, then with byte 0 of expected repeated (the masked read)
+    if (SecureMemory.constant_time_equals("a", "aa") || SecureMemory.constant_time_equals("ab", "abaa")) { return 7; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void url_encoding_query_strings_and_http_status_reasons() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+namespace app;
+i32 main() {
+    // The same results as JavaScript's encodeURIComponent / encodeURI / decodeURIComponent / decodeURI.
+    if (Url.encode_uri_component("a b/é~!*'()") != "a%20b%2F%C3%A9~!*'()") { return 1; }
+    if (Url.encode_uri_component(";,/?:@&=+$#") != "%3B%2C%2F%3F%3A%40%26%3D%2B%24%23") { return 2; }
+    if (Url.encode_uri("https://x.dev/a b?q=1&r=é#top") != "https://x.dev/a%20b?q=1&r=%C3%A9#top") { return 3; }
+    if (Url.encode_uri("[a]|\"<>") != "%5Ba%5D%7C%22%3C%3E") { return 4; }
+    string? component = Url.decode_uri_component("%3B%20%2F%c3%a9+");
+    if (!(component is Value c && c == "; /é+")) { return 5; }
+    string? whole = Url.decode_uri("%3B%20%2F%41%23");
+    if (!(whole is Value w && w == "%3B %2FA%23")) { return 6; }
+    string? form = Url.decode_form_component("a+b%2B");
+    if (!(form is Value f && f == "a b+")) { return 7; }
+    // Broken or truncated sequences and bytes that are not UTF-8 are Empty (URIError in JavaScript).
+    string? cut1 = Url.decode_uri_component("%");
+    string? cut2 = Url.decode_uri_component("ab%2");
+    string? hex = Url.decode_uri_component("%zz");
+    string? half = Url.decode_uri_component("%C3");
+    string? lead = Url.decode_uri("%E0%A4%A");
+    if (!(cut1 is Empty) || !(cut2 is Empty) || !(hex is Empty) || !(half is Empty) || !(lead is Empty)) { return 8; }
+    if (!Url.is_component_safe((i8)'~') || Url.is_component_safe((i8)' ') || !Url.is_uri_reserved((i8)'#')) { return 9; }
+
+    QueryString query = QueryString("x=1&name=Ana%20Lu&&page=2&debug&a%2Bb=c+d&tag=1&tag=2&=v&k=");
+    if (query.count() != 9) { return 10; }
+    string? q = query.get("name");
+    if (!(q is Value name && name == "Ana Lu")) { return 11; }
+    string? flag = query.get("debug");
+    if (!(flag is Value dbg && dbg == "") || !query.has("debug") || query.has("y")) { return 12; }
+    string? encoded_name = query.get("a+b");
+    if (!(encoded_name is Value plus && plus == "c d")) { return 13; }
+    string? first_tag = query.get("tag");
+    if (!(first_tag is Value tag && tag == "1") || query.index_of("tag") != 5) { return 14; }
+    if (query.raw_name_at(1) != "name" || query.raw_value_at(1) != "Ana%20Lu" || query.raw_value_at(3) != "") { return 15; }
+    if (query.raw_name_at(7) != "" || query.raw_value_at(7) != "v" || query.raw_name_at(8) != "k" || query.raw_value_at(8) != "") { return 16; }
+    // Indexes outside 0..count()-1 read nothing.
+    i32[] outside = [-1, -2147483647, 9, 10, 2147483647];
+    for (mut i32 i = 0; i < 5; i = i + 1) {
+        i32 at = outside[i];
+        string? n = query.name_at(at);
+        string? v = query.value_at(at);
+        if (query.in_range(at) || query.raw_name_at(at).length != 0u || query.raw_value_at(at).length != 0u || !(n is Empty) || !(v is Empty)) { return 17; }
+    }
+    QueryString empty = QueryString("");
+    QueryString separators = QueryString("&&&");
+    if (empty.count() != 0 || empty.has("") || separators.count() != 0 || separators.raw_name_at(0) != "") { return 18; }
+    // A '%' at the very end of a value is Empty, without reading past the text.
+    QueryString trailing = QueryString("a=%");
+    string? broken = trailing.value_at(0);
+    if (!(broken is Empty) || trailing.raw_value_at(0) != "%") { return 19; }
+    if (HttpStatuses.reason(HttpStatus::NotFound.getValue()) != "Not Found" || HttpStatuses.reason(299) != "") { return 20; }
+    if (HttpStatus::TooManyRequests.getValue() != 429) { return 21; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void socket_echoes_over_loopback_on_a_port_picked_by_the_system() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+namespace app;
+
+unsafe async task<i32> serve(mut Socket server) {
+    Socket? got = await server.try_accept();
+    if (got is Value client) {
+        mut Socket c = client;
+        i8* buffer = (i8*)__djinn_alloc((size_long)64);
+        i64 n = await c.recv((void*)buffer, 64);
+        i64 sent = await c.send_all((void*)buffer, n);
+        __djinn_free((void*)buffer);
+        c.close();
+        return (i32)sent;
+    }
+    return -1;
+}
+
+unsafe async task<i32> run() {
+    mut Socket server = Socket();
+    if (server.bind((i8*)"127.0.0.1", 0) < 0 || server.listen(4) < 0) { return 1; }
+    i32 port = server.local_port();
+    if (port <= 0) { return 2; }
+    task<i32> pending = serve(server);
+    mut Socket client = Socket();
+    if (await client.connect((i8*)"127.0.0.1", port) < 0) { return 3; }
+    i64 sent = await client.send_all((void*)(i8*)"hello", 5);
+    if (sent != 5) { return 4; }
+    i32 echoed = await pending;
+    if (echoed != 5) { return 6; }
+    i8* back = (i8*)__djinn_alloc((size_long)16);
+    i64 got = await client.recv((void*)back, 16);
+    __djinn_free((void*)back);
+    if (got != 5) { return 5; }
+    client.close();
+    server.close();
+    return 0;
+}
+
+i32 main() {
+    unsafe { return run().sync; }
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void http_request_heads_parse_and_malformed_ones_get_a_status() {
+        str source = """
+import std::sys;
+import std::types;
+import std::text;
+import std::net;
+namespace app;
+
+i32 status_of(str head) {
+    result<HttpServerRequest, HttpRequestError> parsed = HttpServerRequest.parse(head, "", 3);
+    if (parsed is Error problem) {
+        if (problem.reason.length == 0u || problem.offset > head.length) { return 1; }
+        return problem.status;
+    }
+    return 0;
+}
+
+i32 main() {
+    result<HttpServerRequest, HttpRequestError> parsed = HttpServerRequest.parse("POST /items/7?x=1&name=a%2Bb HTTP/1.1\r\nHost: example\r\nX-Empty:\r\nContent-Type:  text/plain \r\nConnection: keep-alive, Upgrade\r\n", "data", 10);
+    if (parsed is Ok request) {
+        if (request.method() != "POST" || request.target() != "/items/7?x=1&name=a%2Bb") { return 1; }
+        if (request.path() != "/items/7" || request.query() != "x=1&name=a%2Bb") { return 2; }
+        string? name = request.query_value("name");
+        if (!(name is Value n && n == "a+b")) { return 3; }
+        if (request.header("content-type") != "text/plain" || request.header("x-empty") != "" || request.header("missing") != "") { return 4; }
+        if (!request.has_header("HOST") || request.has_header("missing")) { return 5; }
+        if (request.header_count() != 4 || request.header_name(2) != "Content-Type" || request.header_value(0) != "example") { return 6; }
+        if (request.body() != "data" || request.minor() != 1 || !request.keep_alive()) { return 7; }
+    } else {
+        return 8;
+    }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n") != 0) { return 10; }
+    if (status_of("GET / HTTP/1.0\r\n") != 0) { return 11; }
+    if (status_of("GET / HTTP/1.1\r\n") != 400) { return 12; }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n") != 400) { return 13; }
+    if (status_of("GET / HTTP/2.0\r\nHost: a\r\n") != 505) { return 14; }
+    if (status_of("GET /a b HTTP/1.1\r\nHost: a\r\n") != 400) { return 15; }
+    if (status_of("GET / HTTP/1.1\r\nHost : a\r\n") != 400) { return 16; }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n") != 400) { return 17; }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\nX: b\r\n") != 400) { return 18; }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n") != 400) { return 19; }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n") != 400) { return 20; }
+    if (status_of("GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\n") != 431) { return 21; }
+    if (status_of("G@T / HTTP/1.1\r\nHost: a\r\n") != 400) { return 22; }
+    result<HttpServerRequest, HttpRequestError> folded = HttpServerRequest.parse("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n", "", 10);
+    if (!(folded is Error why && why.status == 400 && why.offset == 25u && why.reason.contains("folded"))) { return 25; }
+    if (status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n") != 400) { return 26; }
+    if (status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n") != 501) { return 27; }
+    if (status_of("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n") != 0) { return 28; }
+
+    result<HttpServerRequest, HttpRequestError> old = HttpServerRequest.parse("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n", "", 10);
+    if (!(old is Ok legacy && legacy.keep_alive() && legacy.minor() == 0)) { return 23; }
+    result<HttpServerRequest, HttpRequestError> closing = HttpServerRequest.parse("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n", "", 10);
+    if (!(closing is Ok last && !last.keep_alive())) { return 24; }
+
+    mut string_builder body = string_builder();
+    str wire = "4\r\nWiki\r\n6;note=x\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\nTrailer: yes\r\n\r\nNEXT";
+    i64 used = HttpChunked.decode(wire, 1000, &body);
+    if (used != (i64)wire.length - 4 || body.as_str() != "Wikipedia in \r\n\r\nchunks.") { return 30; }
+    mut string_builder partial = string_builder();
+    if (HttpChunked.decode("4\r\nWi", 1000, &partial) != 0) { return 31; }
+    mut string_builder large = string_builder();
+    if (HttpChunked.decode("10\r\n", 15, &large) != -2) { return 32; }
+    mut string_builder broken = string_builder();
+    if (HttpChunked.decode("zz\r\n", 1000, &broken) != -1) { return 33; }
+    mut string_builder no_crlf = string_builder();
+    if (HttpChunked.decode("2\r\nabX\r\n0\r\n\r\n", 1000, &no_crlf) != -1) { return 34; }
+
+    mut string_builder date = string_builder();
+    unsafe { HttpDates.write(&date, (i64)784111777000); }
+    if (date.as_str() != "Sun, 06 Nov 1994 08:49:37 GMT") { Console.writeSync("{0}\n", date.as_str()); return 40; }
+    mut string_builder leap = string_builder();
+    unsafe { HttpDates.write(&leap, (i64)951782400000); }
+    if (leap.as_str() != "Tue, 29 Feb 2000 00:00:00 GMT") { Console.writeSync("{0}\n", leap.as_str()); return 41; }
+
+    mut HttpServerResponse response = HttpServerResponse.json(201, "{}");
+    if (!response.set_header("Location", "/items/8")) { return 50; }
+    if (response.set_header("X-Bad", "a\r\nInjected: 1") || response.set_header("Bad Name", "x") || response.set_header("Content-Length", "9")) { return 51; }
+    mut string_builder out = string_builder();
+    response.write_to(&out, false, false, 1);
+    str text = out.as_str();
+    if (!text.startsWith("HTTP/1.1 201 Created\r\nDate: ") || !text.contains("\r\nContent-Length: 2\r\nConnection: close\r\nContent-Type: application/json\r\nLocation: /items/8\r\n\r\n{}")) { return 52; }
+    mut HttpServerResponse empty = HttpServerResponse(204);
+    mut string_builder none = string_builder();
+    empty.write_to(&none, false, true, 1);
+    if (none.as_str().contains("Content-Length") || none.as_str().contains("Connection")) { return 53; }
+    // HTTP/1.0: still an HTTP/1.1 status line, but persistence has to be said.
+    mut string_builder old_client = string_builder();
+    empty.write_to(&old_client, false, true, 0);
+    if (!old_client.as_str().startsWith("HTTP/1.1 204 No Content\r\n") || !old_client.as_str().contains("\r\nConnection: keep-alive\r\n")) { return 54; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void http_server_serves_pipelined_chunked_and_rejects_bad_requests() {
+        str source = """
+import std::sys;
+import std::types;
+import std::text;
+import std::net;
+namespace app;
+
+struct Echo : HttpHandler {
+    i32 calls;
+
+    async task<HttpServerResponse> handle(HttpServerRequest request) {
+        this.calls = this.calls + 1;
+        mut string name = "";
+        string? found = request.query_value("name");
+        if (found is Value n) { name = n; }
+        string text = $"{request.method()} {request.path()} q={name} body={request.body()}";
+        mut HttpServerResponse response = HttpServerResponse.text(200, text);
+        response.set_header("X-Test", "yes");
+        return response;
+    }
+}
+
+unsafe async task<string> exchange(i32 port, str raw) {
+    mut Socket client = Socket();
+    if (await client.connect((i8*)"127.0.0.1", port) < (i64)0) { return "connect failed"; }
+    await client.send_all((void*)raw.data, (i64)raw.length);
+    mut string_builder got = string_builder();
+    i8* buffer = (i8*)__djinn_alloc((size_long)4096);
+    while (true) {
+        i64 n = await client.recv((void*)buffer, 4096);
+        if (n <= (i64)0) { break; }
+        got.append({ .data = buffer, .length = (size)n });
+    }
+    __djinn_free((void*)buffer);
+    client.close();
+    return got.into_string();
+}
+
+bool has(string* text, str part) {
+    unsafe { return str.view(text.data, text.length).contains(part); }
+}
+
+unsafe async task<i32> run() {
+    HttpServerOptions options = { .port = 0, .request_timeout = Duration.from_millis(300), .idle_timeout = Duration.from_millis(300), .max_body_size = ByteSize.from_bytes(10) };
+    mut HttpServer<Echo> server = HttpServer<Echo>(Echo { .calls = 0 }, options);
+    if (!server.start()) { return 1; }
+    i32 port = server.port();
+    if (port <= 0) { return 2; }
+    spawn server.run();
+
+    string one = await exchange(port, "GET /hello?name=Ana%20Lu HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    if (!one.startsWith("HTTP/1.1 200 OK\r\n") || !has(&one, "\r\nContent-Length: 25\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nX-Test: yes\r\n\r\nGET /hello q=Ana Lu body=")) { return 10; }
+
+    string two = await exchange(port, "POST /items HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET /second HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    if (!has(&two, "POST /items q= body=helloHTTP/1.1 200 OK") || !has(&two, "GET /second q= body=")) { return 11; }
+
+    string three = await exchange(port, "POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-T: 1\r\n\r\n");
+    if (!has(&three, "POST /c q= body=abcde")) { return 12; }
+
+    string missing_host = await exchange(port, "GET / HTTP/1.1\r\n\r\n");
+    if (!missing_host.startsWith("HTTP/1.1 400 Bad Request\r\n")) { return 13; }
+
+    Instant before = Instant.now();
+    string slow = await exchange(port, "GET / HTTP/1.1\r\nHost: x\r\n");
+    if (slow.length != 0u || before.elapsed() < Duration.from_millis(250)) { return 14; }
+
+    string big = await exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world");
+    if (!big.startsWith("HTTP/1.1 413 Content Too Large\r\n")) { return 15; }
+
+    string head = await exchange(port, "HEAD /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    if (!has(&head, "Content-Length: 16\r\n") || has(&head, "HEAD /h")) { return 16; }
+
+    string legacy = await exchange(port, "GET /old HTTP/1.0\r\n\r\n");
+    if (!has(&legacy, "Connection: close\r\n") || !has(&legacy, "GET /old q= body=")) { return 17; }
+
+    string gzip = await exchange(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n");
+    if (!gzip.startsWith("HTTP/1.1 501 Not Implemented\r\n")) { return 18; }
+
+    string idle = await exchange(port, "GET /keep HTTP/1.1\r\nHost: x\r\n\r\n");
+    if (!has(&idle, "GET /keep q= body=") || has(&idle, "Connection: close")) { return 19; }
+
+    if (server.handler.calls != 7) { return 20; }
+    await server.stop();
+    return 0;
+}
+
+i32 main() {
+    unsafe { return run().sync; }
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void http_parsers_hold_their_invariants_on_mutated_input() {
+        str source = """
+import std::sys;
+import std::types;
+import std::text;
+import std::net;
+namespace app;
+
+// xorshift64: the same mutations on every run, so a failure can be replayed.
+u64 next(u64* state) {
+    mut u64 x = *state;
+    x = x ^ (x << (u64)13);
+    x = x ^ (x >> (u64)7);
+    x = x ^ (x << (u64)17);
+    *state = x;
+    return x;
+}
+
+size below(u64* state, size limit) {
+    return (size)(next(state) % (u64)limit);
+}
+
+// Half the time a byte that means something to a parser, otherwise any byte (non-ASCII included).
+i8 some_byte(u64* state) {
+    str pool = "\r\n\0: \t%&=+?#/;,\"'<>[]~-0123456789abcdefABCDEFxX";
+    if (next(state) % (u64)2 == (u64)0) {
+        unsafe { return pool.data[below(state, pool.length)]; }
+    }
+    return (i8)(u8)below(state, 256u);
+}
+
+str view(string* text) {
+    unsafe { return str.view(text.data, text.length); }
+}
+
+// One to four edits: replace, insert or delete a byte, cut the text, or repeat a piece of it.
+string mutate(str seed, u64* state) {
+    mut string text = "";
+    unsafe { text = Text.copy_of((i8*)seed.data, seed.length); }
+    size edits = 1u + below(state, 4u);
+    for (mut size e = 0u; e < edits; e = e + 1u) {
+        str now = view(&text);
+        size at = below(state, now.length + 1u);
+        size kind = below(state, 5u);
+        mut string_builder out = string_builder();
+        unsafe {
+            out.append({ .data = now.data, .length = at });
+            if (kind == 0u && at < now.length) {
+                out.append_byte(some_byte(state));
+                out.append({ .data = now.data + at + 1u, .length = now.length - at - 1u });
+            } else if (kind == 1u) {
+                out.append_byte(some_byte(state));
+                out.append({ .data = now.data + at, .length = now.length - at });
+            } else if (kind == 2u && at < now.length) {
+                out.append({ .data = now.data + at + 1u, .length = now.length - at - 1u });
+            } else if (kind == 4u) {
+                size piece = below(state, 16u);
+                size end = at + piece;
+                mut size stop = now.length;
+                if (end < stop) { stop = end; }
+                out.append({ .data = now.data + at, .length = stop - at });
+                out.append({ .data = now.data + at, .length = now.length - at });
+            }
+        }
+        text = out.into_string();
+    }
+    return text;
+}
+
+bool inside(str part, str whole) {
+    return part.length <= whole.length;
+}
+
+i32 check_request(str head) {
+    result<HttpServerRequest, HttpRequestError> parsed = HttpServerRequest.parse(head, "", 16);
+    if (parsed is Error problem) {
+        if (problem.offset > head.length || problem.reason.length == 0u) { return 1; }
+        if (problem.status != 400 && problem.status != 431 && problem.status != 501 && problem.status != 505) { return 2; }
+        return 0;
+    }
+    if (parsed is Ok request) {
+        str target = request.target();
+        if (request.method().length == 0u || !inside(target, head)) { return 3; }
+        if (request.path().length > target.length || request.query().length > target.length) { return 4; }
+        i32 count = request.header_count();
+        for (mut i32 i = -2; i <= count + 1; i = i + 1) {
+            if (!inside(request.header_name(i), head) || !inside(request.header_value(i), head)) { return 5; }
+        }
+        if (request.header_name(count).length != 0u || request.header_name(-1).length != 0u) { return 6; }
+        QueryString pairs = request.query_string();
+        for (mut i32 i = -1; i <= pairs.count(); i = i + 1) {
+            if (pairs.raw_name_at(i).length + pairs.raw_value_at(i).length > request.query().length) { return 7; }
+            string? name = pairs.name_at(i);
+            string? value = pairs.value_at(i);
+            if (!pairs.in_range(i) && (!(name is Empty) || !(value is Empty))) { return 8; }
+        }
+        if (request.is_chunked() && request.content_length() >= (i64)0) { return 9; }
+        bool keep = request.keep_alive();
+        str host = request.header("host");
+        if (!inside(host, head) || (keep && request.minor() != 0 && request.minor() != 1)) { return 10; }
+    }
+    return 0;
+}
+
+i32 check_chunked(str body) {
+    mut string_builder out = string_builder();
+    mut i64 used = 0;
+    unsafe { used = HttpChunked.decode(body, 64, &out); }
+    if (used > (i64)body.length || used < (i64)-2) { return 20; }
+    if (used > (i64)0 && out.length() > 64u) { return 21; }
+    return 0;
+}
+
+i32 check_head_end(str text) {
+    mut size naive = text.length;
+    unsafe {
+        for (mut size i = 0u; i + 3u < text.length; i = i + 1u) {
+            if (text.data[i] == (i8)'\r' && text.data[i + 1u] == (i8)'\n' && text.data[i + 2u] == (i8)'\r' && text.data[i + 3u] == (i8)'\n') {
+                naive = i;
+                break;
+            }
+        }
+    }
+    size? found = HttpWire.find_head_end(text, 0u);
+    if (found is Value at) {
+        if (at != naive) { return 30; }
+    } else if (naive != text.length) {
+        return 31;
+    }
+    return 0;
+}
+
+i32 check_url(str text) {
+    // Any bytes: encoding then decoding gives them back exactly when they are UTF-8.
+    string encoded = Url.encode_uri_component(text);
+    string? back = Url.decode_uri_component(view(&encoded));
+    mut bool valid = false;
+    unsafe { valid = Utf8.is_valid_text(text); }
+    if (back is Value same) {
+        if (!valid || view(&same) != text) { return 40; }
+    } else if (valid) {
+        return 41;
+    }
+    // Whatever decodes, re-encodes and decodes to the same text.
+    string? decoded = Url.decode_uri_component(text);
+    if (decoded is Value plain) {
+        string again = Url.encode_uri_component(view(&plain));
+        string? round = Url.decode_uri_component(view(&again));
+        if (!(round is Value r && view(&r) == view(&plain))) { return 42; }
+    }
+    string? whole = Url.decode_uri(text);
+    string? form = Url.decode_form_component(text);
+    QueryString pairs = QueryString(text);
+    for (mut i32 i = -1; i <= pairs.count(); i = i + 1) {
+        if (pairs.raw_name_at(i).length + pairs.raw_value_at(i).length > text.length) { return 43; }
+        string? name = pairs.name_at(i);
+    }
+    return 0;
+}
+
+i32 main() {
+    str[] requests = [
+        "GET /a?x=1&y=%20&&z HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n",
+        "POST /p HTTP/1.1\r\nHost: b\r\nTransfer-Encoding: chunked\r\nX-A: 1\r\n",
+        "GET / HTTP/1.0\r\nConnection: keep-alive\r\nAccept: */*\r\n"
+    ];
+    str[] bodies = ["4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\nT: 1\r\n\r\n", "1A\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n"];
+    str[] urls = ["a%20b+c%C3%A9&x=%2B=&=v&k", "%E2%82%AC/%3F?q=1#f", "plain"];
+    mut u64 state = (u64)88172645463325252;
+    for (mut i32 round = 0; round < 4000; round = round + 1) {
+        for (mut size s = 0u; s < 3u; s = s + 1u) {
+            string head = mutate(requests[s], &state);
+            mut i32 code = check_request(view(&head));
+            if (code != 0) { Console.writeSync("request {0} round {1}\n", code, round); return code; }
+            mut string_builder framed = string_builder();
+            unsafe { framed.append(view(&head)); framed.append("\r\nbody"); }
+            code = check_head_end(framed.as_str());
+            if (code != 0) { return code; }
+            string link = mutate(urls[s], &state);
+            code = check_url(view(&link));
+            if (code != 0) { Console.writeSync("url {0} round {1}\n", code, round); return code; }
+        }
+        for (mut size b = 0u; b < 2u; b = b + 1u) {
+            string body = mutate(bodies[b], &state);
+            i32 code = check_chunked(view(&body));
+            if (code != 0) { return code; }
+        }
+    }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+}

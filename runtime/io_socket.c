@@ -322,6 +322,32 @@ int64_t __djinn_socket_listen(int64_t socket_fd, int backlog)
     return 0;
 }
 
+/* The port the socket is bound to (useful after binding port 0), or -1. */
+int64_t __djinn_socket_local_port(int64_t socket_fd)
+{
+    struct sockaddr_in socket_address;
+    memset(&socket_address, 0, sizeof(socket_address));
+#ifdef _WIN32
+    int length = (int)sizeof(socket_address);
+    if (getsockname((SOCKET)socket_fd, (struct sockaddr*)&socket_address, &length) == SOCKET_ERROR) return -1;
+#else
+    socklen_t length = (socklen_t)sizeof(socket_address);
+    if (getsockname((int)socket_fd, (struct sockaddr*)&socket_address, &length) < 0) return -1;
+#endif
+    return (int64_t)ntohs(socket_address.sin_port);
+}
+
+/* Ends both directions of a connection: a pending receive completes (with 0 or an error), so a task waiting on it
+   wakes up. Used to enforce timeouts; the socket still has to be closed. */
+int64_t __djinn_socket_shutdown(int64_t socket_fd)
+{
+#ifdef _WIN32
+    return shutdown((SOCKET)socket_fd, SD_BOTH) == 0 ? 0 : -1;
+#else
+    return shutdown((int)socket_fd, SHUT_RDWR) == 0 ? 0 : -1;
+#endif
+}
+
 int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* coro)
 {
     DJINN_ASSERT(coro, "coro handle is NULL");

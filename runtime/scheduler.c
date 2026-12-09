@@ -777,6 +777,22 @@ int64_t __djinn_monotonic_precise_ms(void)
 #endif
 }
 
+/* Monotonic microseconds from the high resolution clock: for measuring elapsed time (std::sys::Instant). */
+int64_t __djinn_monotonic_us(void)
+{
+#ifdef _WIN32
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER counter;
+    if (frequency.QuadPart == 0) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return (int64_t)(counter.QuadPart / frequency.QuadPart * 1000000 + counter.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+#endif
+}
+
 int64_t __djinn_async_sleep(int64_t milliseconds, void* coro)
 {
     DJINN_ASSERT(coro, "coro handle is NULL");
