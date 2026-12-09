@@ -151,7 +151,7 @@ grep -q "^PASS Hello.exits_with_seven" "$out/compilation.log" || fail "compilati
 export FEATURES_TEARDOWN="$out/features_teardown.log" FEATURES_LOCK="$out/features.lock"
 rm -f "$FEATURES_TEARDOWN" "$FEATURES_LOCK"
 "$compiler" test tests/features -o "$out/features_tests$exe" "${flags[@]}" -- --junit "$out/features.xml" > "$out/features.log" 2>&1 || { grep -v -E "$progress_lines" "$out/features.log" | head -30; fail "features: the run must pass"; }
-expect_line "$out/features.log" "^11 passed, 0 failed, 3 skipped, 14 total" "features: the summary must count 3 skipped"
+expect_line "$out/features.log" "^15 passed, 0 failed, 3 skipped, 18 total" "features: the summary must count 3 skipped"
 expect_line "$out/features.log" "^SKIP Skipping.later: not written yet" "features: [Skip] must carry its reason"
 expect_line "$out/features.log" "^SKIP Skipping.needs_base: skipped with Skipping.base_value" "features: a dependent of a skipped test must be skipped"
 expect_line "$out/features.log" "^PASS Parameterized.sum(10,20,30)" "features: every [Case] must run as its own test"
