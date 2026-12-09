@@ -74,7 +74,7 @@ for name in $(python3 -c 'import json,sys; print(" ".join(t["name"] for t in jso
                 || { tail -30 "$log"; failed+=("$name"); continue; } ;;
         c)
             clang -g -O1 -fsanitize="$sanitize" -fno-omit-frame-pointer -I runtime -I runtime/image \
-                fuzz/targets/"$name"/*.c -o "$out/bin/$name" $(cat "fuzz/targets/$name/link.txt" 2>/dev/null | sed "s|@RUNTIME@|$work/runtime-fuzz|g") \
+                fuzz/targets/"$name"/*.c -o "$out/bin/$name" $(tr -d $'\r' < "fuzz/targets/$name/link.txt" 2>/dev/null | sed "s|@RUNTIME@|$work/runtime-fuzz|g") \
                 > "$log" 2>&1 || { tail -30 "$log"; failed+=("$name"); continue; } ;;
         *) echo "unknown kind '$kind'"; failed+=("$name"); continue ;;
     esac
