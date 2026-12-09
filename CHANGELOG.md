@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-09
+
 ### Added
 
 - `--sanitize=fuzzer` (Linux): LLVM's SanitizerCoverage for libFuzzer (inline 8-bit counters, PC table, comparison
@@ -31,6 +33,22 @@
   all text with them, with weight matching and per-character fallback). Native renderers only; the web target keeps the
   browser's own fonts and emoji.
 - `djinnc new --target=server` (a minimal `std::net::HttpServer`) and `--target=api` (login with HMAC signed tokens, protected routes, JSON bodies and replies, in-memory notes). Both read `--port`, `--address` (and for `api` `--secret`, `--admin-password`, `--token-minutes`, also from `PORT`, `API_SECRET`, `API_ADMIN_PASSWORD`) with `std::cli`.
+
+- Generic operators: `operator +<T>(Span left, T right) -> Span where T : INumber`, instantiated for the operand types of
+  each use after the operators written for exactly those types. `default(T)` is the zero value of a type parameter and
+  `T { .field = value }` builds one field by field. Optional fields take defaults: a value, `null` or
+  `optional<T>::Empty()` (`i32? retries = 3;`).
+- Field defaults are any compile-time expression: calls to `constexpr` functions, `constexpr` globals, `const` members
+  and struct values (`Duration timeout = Duration.from_seconds(30);`); the `E3099` error names the subexpression that is
+  not constant.
+- `T(args)` builds a type parameter by value, a generic struct infers its type arguments from its constructor (`Box(h)`
+  is `Box<Hello>`), and `where T : new(i32, str)` requires a constructor with those parameter types (`E3005` otherwise).
+- `compiler_barrier(pointer)` and `value_barrier(x)` intrinsics (unsafe; no-ops on the web target), for wiping secrets
+  and branch-free selects (issue #291).
+- Testing: `[Data]` replaces `[Row]` for theory data: typed `DataCell` arguments (int, f64, str per parameter) or an
+  array as the fifth argument, kinds checked against the parameter types (an invalid one is a compile error), one
+  report entry per row with its values in the name. Attributes accept struct and array constants.
+- Installers: an `icons` component (Inno Setup, `install.ps1`, `install.sh`) and the icon libraries in the Linux release.
 
 ### Changed
 
