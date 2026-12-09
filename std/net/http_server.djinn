@@ -2,6 +2,7 @@ import std::types;
 import std::text;
 import std::sys;
 import std::libc;
+import std::logger;
 
 namespace std::net;
 
@@ -11,15 +12,50 @@ struct HttpServerOptions {
     str address = "127.0.0.1";
     i32 port = 8080;
     i32 backlog = 128;
-    // The request line and the headers together.
-    i32 max_header_bytes = 32768;
     i32 max_headers = 100;
-    i32 max_body_bytes = 1048576;
-    // Time to receive one whole request once its first byte arrived (the time the handler takes is not counted).
-    i64 request_timeout_ms = 30000;
-    // Time a kept-alive connection may wait for its next request.
-    i64 idle_timeout_ms = 120000;
+    // The sizes and timeouts below, left out (zero), take the default in brackets when the HttpServer is made (field
+    // defaults can only be plain constants, not a ByteSize or a Duration).
+    // The request line and the headers together [32 KiB].
+    ByteSize max_header_size;
+    // The body after any chunked framing is removed [1 MiB].
+    ByteSize max_body_size;
+    // Time to receive one whole request once its first byte arrived; the handler's time is not counted [30 s].
+    Duration request_timeout;
+    // Time a kept-alive connection may wait for its next request [120 s].
+    Duration idle_timeout;
+    // Time to send one response: a client that stops reading it (to hold the connection open) is cut off [30 s].
+    Duration send_timeout;
     i32 max_requests_per_connection = 1000;
+
+    // These options with every size and timeout left out set to its default. Goes away once fields can default to a
+    // constexpr value (https://github.com/IDjinn/djinn/issues/290).
+    public HttpServerOptions with_defaults() {
+        mut HttpServerOptions resolved = *this;
+        if (resolved.max_header_size.is_zero()) {
+            resolved.max_header_size = ByteSize.from_kib(32);
+        }
+        if (resolved.max_body_size.is_zero()) {
+            resolved.max_body_size = ByteSize.from_mib(1);
+        }
+        if (resolved.request_timeout == Duration.zero()) {
+            resolved.request_timeout = Duration.from_seconds(30);
+        }
+        if (resolved.idle_timeout == Duration.zero()) {
+            resolved.idle_timeout = Duration.from_seconds(120);
+        }
+        if (resolved.send_timeout == Duration.zero()) {
+            resolved.send_timeout = Duration.from_seconds(30);
+        }
+        return resolved;
+    }
+}
+
+// Why a request was rejected: the status the server answers with, a fixed reason for logs (never sent to the client,
+// which only gets the status line), and the byte offset in the head where it was found.
+struct HttpRequestError {
+    public i32 status;
+    public str reason;
+    public size offset;
 }
 
 // An HTTP/1.1 request as the server received it. It owns its bytes: the views it gives are valid while it is.
@@ -31,10 +67,13 @@ struct HttpServerRequest {
     size target_length;
     i32 minor_version;
     size headers_start;
+    i64 declared_length;
+    bool chunked;
 
     // Parses a request head: the request line and the header lines, each ending in CRLF, without the empty line that
-    // ends the head. On a malformed head the error is the status to answer with (400, 431 or 505).
-    public static result<HttpServerRequest, i32> parse(str head, str body, i32 max_headers) {
+    // ends the head. On a malformed head the error says the status to answer with (400, 431 or 505), why, and where.
+    // Line ends and the bytes a header line may not hold are found with ByteSearch (SIMD where the target has it).
+    public static result<HttpServerRequest, HttpRequestError> parse(str head, str body, i32 max_headers) {
         unsafe {
             i8* data = (i8*)head.data;
             size length = head.length;
@@ -42,26 +81,23 @@ struct HttpServerRequest {
             while (at < length && HttpWire.is_token(data[at])) {
                 at = at + 1u;
             }
-            if (at == 0u || at >= length || data[at] != (i8)32) {
-                return result::Error(400);
+            if (at == 0u || at >= length || data[at] != (i8)' ') {
+                return HttpServerRequest.reject(400, "the method is not a token followed by one space", at);
             }
             size method_length = at;
             size target_start = at + 1u;
             at = target_start;
-            while (at < length && data[at] > (i8)32 && data[at] != (i8)127) {
+            while (at < length && data[at] > (i8)' ' && data[at] != (i8)127) {
                 at = at + 1u;
             }
-            if (at == target_start || at >= length || data[at] != (i8)32) {
-                return result::Error(400);
+            if (at == target_start || at >= length || data[at] != (i8)' ') {
+                return HttpServerRequest.reject(400, "the request target is empty or holds a space, a control or a non-ASCII byte", at);
             }
             size target_length = at - target_start;
             size version_start = at + 1u;
-            mut size line_end = version_start;
-            while (line_end < length && data[line_end] != (i8)13) {
-                line_end = line_end + 1u;
-            }
-            if (line_end + 1u >= length || data[line_end + 1u] != (i8)10) {
-                return result::Error(400);
+            size line_end = ByteSearch.find_byte(data, version_start, length, (u8)'\r');
+            if (line_end + 1u >= length || data[line_end + 1u] != (i8)'\n') {
+                return HttpServerRequest.reject(400, "the request line does not end in CRLF", line_end);
             }
             str version = { .data = data + version_start, .length = line_end - version_start };
             mut i32 minor = 1;
@@ -70,51 +106,69 @@ struct HttpServerRequest {
             } else if (version == "HTTP/1.0") {
                 minor = 0;
             } else if (version.length > 5u && version.startsWith("HTTP/")) {
-                return result::Error(505);
+                return HttpServerRequest.reject(505, "the HTTP version is not 1.0 or 1.1", version_start);
             } else {
-                return result::Error(400);
+                return HttpServerRequest.reject(400, "the request line has no HTTP version", version_start);
             }
 
             size headers_start = line_end + 2u;
             mut i32 count = 0;
             mut i32 hosts = 0;
             mut i64 content_length = -1;
+            mut i32 transfers = 0;
+            mut str transfer = "";
             at = headers_start;
             while (at < length) {
-                mut size end = at;
-                while (end < length && data[end] != (i8)13 && data[end] != (i8)10 && data[end] != (i8)0) {
-                    end = end + 1u;
-                }
-                if (end + 1u >= length || data[end] != (i8)13 || data[end + 1u] != (i8)10) {
-                    return result::Error(400);
+                size end = ByteSearch.find_any(data, at, length, (u8)'\r', (u8)'\n', (u8)'\0', (u8)'\0', (u8)'\0', (u8)0, false);
+                if (end + 1u >= length || data[end] != (i8)'\r' || data[end + 1u] != (i8)'\n') {
+                    return HttpServerRequest.reject(400, "a header line holds a bare CR, LF or NUL", end);
                 }
                 mut size colon = at;
                 while (colon < end && HttpWire.is_token(data[colon])) {
                     colon = colon + 1u;
                 }
-                if (colon == at || colon >= end || data[colon] != (i8)58) {
-                    return result::Error(400);
+                if (colon == at || colon >= end || data[colon] != (i8)':') {
+                    return HttpServerRequest.reject(400, "a header name is empty or not a token, or the line has no ':' (folded lines are not accepted)", colon);
                 }
                 count = count + 1;
                 if (count > max_headers) {
-                    return result::Error(431);
+                    return HttpServerRequest.reject(431, "more headers than max_headers", at);
                 }
                 str name = { .data = data + at, .length = colon - at };
                 str value = HttpWire.trim({ .data = data + colon + 1u, .length = end - colon - 1u });
                 if (name.equalsIgnoreCase("host")) {
                     hosts = hosts + 1;
                 }
+                if (name.equalsIgnoreCase("transfer-encoding")) {
+                    transfers = transfers + 1;
+                    transfer = value;
+                }
                 if (name.equalsIgnoreCase("content-length")) {
                     i64 parsed = HttpWire.parse_length(value);
-                    if (parsed < (i64)0 || (content_length >= (i64)0 && content_length != parsed)) {
-                        return result::Error(400);
+                    if (parsed < (i64)0) {
+                        return HttpServerRequest.reject(400, "Content-Length is not a decimal number of at most 15 digits", colon + 1u);
+                    }
+                    if (content_length >= (i64)0 && content_length != parsed) {
+                        return HttpServerRequest.reject(400, "Content-Length is given twice with different values", at);
                     }
                     content_length = parsed;
                 }
                 at = end + 2u;
             }
-            if ((minor == 1 && hosts != 1) || hosts > 1) {
-                return result::Error(400);
+            if (hosts > 1) {
+                return HttpServerRequest.reject(400, "more than one Host header", headers_start);
+            }
+            if (minor == 1 && hosts != 1) {
+                return HttpServerRequest.reject(400, "an HTTP/1.1 request without a Host header", headers_start);
+            }
+            if (transfers > 1) {
+                return HttpServerRequest.reject(400, "Transfer-Encoding is given more than once", headers_start);
+            }
+            if (transfers == 1 && content_length >= (i64)0) {
+                return HttpServerRequest.reject(400, "both Transfer-Encoding and Content-Length (request smuggling)", headers_start);
+            }
+            if (transfers == 1 && !transfer.equalsIgnoreCase("chunked")) {
+                return HttpServerRequest.reject(501, "a Transfer-Encoding other than chunked", headers_start);
             }
             HttpServerRequest request = {
                 .head_text = Text.copy_of(data, length),
@@ -123,10 +177,27 @@ struct HttpServerRequest {
                 .target_start = target_start,
                 .target_length = target_length,
                 .minor_version = minor,
-                .headers_start = headers_start
+                .headers_start = headers_start,
+                .declared_length = content_length,
+                .chunked = transfers == 1
             };
             return result::Ok(request);
         }
+    }
+
+    // The Content-Length the head declares, -1 when it has none.
+    public i64 content_length() {
+        return this.declared_length;
+    }
+
+    // Whether the body came with "Transfer-Encoding: chunked" (it is decoded already).
+    public bool is_chunked() {
+        return this.chunked;
+    }
+
+    static result<HttpServerRequest, HttpRequestError> reject(i32 status, str reason, size offset) {
+        HttpRequestError error = { .status = status, .reason = reason, .offset = offset };
+        return result::Error(error);
     }
 
     // "GET", "POST", ... (methods are case-sensitive).
@@ -143,32 +214,32 @@ struct HttpServerRequest {
     public str path() {
         str whole = this.target();
         unsafe {
-            for (mut size i = 0u; i < whole.length; i = i + 1u) {
-                if (whole.data[i] == (i8)63) {
-                    return { .data = whole.data, .length = i };
-                }
-            }
+            size mark = ByteSearch.find_byte((i8*)whole.data, 0u, whole.length, (u8)'?');
+            return { .data = whole.data, .length = mark };
         }
-        return whole;
     }
 
     // The target after the '?', "" when there is none.
     public str query() {
         str whole = this.target();
         unsafe {
-            for (mut size i = 0u; i < whole.length; i = i + 1u) {
-                if (whole.data[i] == (i8)63) {
-                    return { .data = whole.data + i + 1u, .length = whole.length - i - 1u };
-                }
+            size mark = ByteSearch.find_byte((i8*)whole.data, 0u, whole.length, (u8)'?');
+            if (mark >= whole.length) {
+                return { .data = whole.data + whole.length, .length = 0u };
             }
+            return { .data = whole.data + mark + 1u, .length = whole.length - mark - 1u };
         }
-        str none = "";
-        return none;
     }
 
-    // The decoded value of a query parameter.
+    // The pairs of the query string; it views this request, so it is valid while the request is.
+    public QueryString query_string() {
+        return QueryString(this.query());
+    }
+
+    // The decoded value of the first query parameter with this name.
     public string? query_value(str name) {
-        return Url.query_value(this.query(), name);
+        QueryString pairs = QueryString(this.query());
+        return pairs.get(name);
     }
 
     // 0 for HTTP/1.0, 1 for HTTP/1.1.
@@ -243,31 +314,39 @@ struct HttpServerRequest {
         return HttpWire.has_token(connection, "keep-alive");
     }
 
+    // head_text[start..start+length), clamped to it: every view a request gives stays inside the bytes it owns, even
+    // for offsets that parse did not produce (an empty request made with {}).
     str part(size start, size length) {
-        unsafe { return { .data = this.head_text.data + start, .length = length }; }
+        size total = this.head_text.length;
+        if (start >= total) {
+            unsafe { return { .data = this.head_text.data + total, .length = 0u }; }
+        }
+        mut size count = length;
+        if (count > total - start) {
+            count = total - start;
+        }
+        unsafe { return { .data = this.head_text.data + start, .length = count }; }
     }
 
     size line_end(size start) {
-        mut size end = start;
         unsafe {
-            while (end < this.head_text.length && this.head_text.data[end] != (i8)13) {
-                end = end + 1u;
-            }
+            return ByteSearch.find_byte((i8*)this.head_text.data, start, this.head_text.length, (u8)'\r');
         }
-        return end;
     }
 
+    // The ':' of the header line at 'start'; parse guarantees one, and the search still stops at the line end.
     size colon_of(size start) {
-        mut size colon = start;
+        size end = this.line_end(start);
         unsafe {
-            while (this.head_text.data[colon] != (i8)58) {
-                colon = colon + 1u;
-            }
+            return ByteSearch.find_byte((i8*)this.head_text.data, start, end, (u8)':');
         }
-        return colon;
     }
 
+    // Where header 'index' starts; the head length (no header) for an index outside 0..header_count()-1.
     size line_start(i32 index) {
+        if (index < 0) {
+            return this.head_text.length;
+        }
         mut size at = this.headers_start;
         mut i32 left = index;
         while (left > 0 && at < this.head_text.length) {
@@ -346,11 +425,16 @@ struct HttpServerResponse {
     }
 
     // The bytes sent on the wire. 'head_only' answers a HEAD request: the headers of the body, without it.
-    public void write_to(string_builder* out, bool head_only, bool keep_alive) {
+    // The status line is always HTTP/1.1, also to an HTTP/1.0 client: RFC 9110 (6.2) has a server answer with the
+    // highest version it conforms to that has the request's major version. What differs for 1.0 ('minor_version' 0)
+    // is persistence: a 1.0 client only keeps the connection when the response says "Connection: keep-alive", while
+    // for 1.1 that is the default and only "close" is written. The body is always framed by Content-Length (never
+    // chunked), which both versions read.
+    public void write_to(string_builder* out, bool head_only, bool keep_alive, i32 minor_version) {
         unsafe {
             out.append("HTTP/1.1 ");
             out.append_i64((i64)this.status);
-            out.append_byte((i8)32);
+            out.append_byte((i8)' ');
             out.append(HttpStatuses.reason(this.status));
             out.append("\r\nDate: ");
             HttpDates.write(out, Clock.unix_millis());
@@ -362,6 +446,8 @@ struct HttpServerResponse {
             }
             if (!keep_alive) {
                 out.append("Connection: close\r\n");
+            } else if (minor_version == 0) {
+                out.append("Connection: keep-alive\r\n");
             }
             out.append(this.header_lines.as_str());
             out.append("\r\n");
@@ -398,10 +484,12 @@ struct HttpServer<H> where H : HttpHandler {
     Socket listener;
     bool listening;
     bool stopping;
+    Logger log;
 
     HttpServer(H handler, HttpServerOptions options) {
         this.handler = handler;
-        this.options = options;
+        this.options = options.with_defaults();
+        this.log = Logger("std.net.http");
         this.listener = { .fd = -1, .connected = false };
         this.listening = false;
         this.stopping = false;
@@ -424,6 +512,12 @@ struct HttpServer<H> where H : HttpHandler {
         }
         this.listening = true;
         return true;
+    }
+
+    // The server's logger, "std.net.http". It writes rejected requests (malformed, too large) as warnings, with the
+    // reason and the byte where it was found; filter them with its level at run time (setLevel, runtime.properties).
+    public Logger logger() {
+        return this.log;
     }
 
     // The port it listens on (the one the system picked when options.port is 0).
@@ -468,7 +562,7 @@ struct HttpServer<H> where H : HttpHandler {
 // The state a connection shares with its watchdog task, which shuts the socket down when a deadline passes.
 struct HttpWatch {
     i64 socket;
-    i64 deadline_us;
+    Instant deadline;
     bool finished;
     i32 owners;
 }
@@ -480,7 +574,7 @@ struct HttpServerConnection {
         HttpServerOptions options = server.options;
         HttpWatch* watch = (HttpWatch*)__djinn_alloc((size_long)sizeof(HttpWatch));
         watch.socket = client.fd;
-        watch.deadline_us = Instant.now().micros + options.request_timeout_ms * (i64)1000;
+        watch.deadline = Instant.now().plus(options.request_timeout);
         watch.finished = false;
         watch.owners = 2;
         spawn HttpServerConnection.watchdog(watch);
@@ -490,10 +584,10 @@ struct HttpServerConnection {
         mut i32 served = 0;
         mut bool open = true;
         while (open) {
-            mut i64 head_end = HttpWire.find_head_end(pending.as_str());
-            while (head_end < (i64)0) {
-                if (pending.length() >= (size)options.max_header_bytes) {
-                    await HttpServerConnection.fail(&client, 431);
+            mut size? found = HttpWire.find_head_end(pending.as_str(), 0u);
+            while (found is Empty) {
+                if (pending.length() >= (size)options.max_header_size.as_bytes()) {
+                    await HttpServerConnection.refuse(server.log, &client, 431, "the head is larger than max_header_size", pending.length());
                     open = false;
                     break;
                 }
@@ -503,45 +597,50 @@ struct HttpServerConnection {
                     break;
                 }
                 if (pending.length() == 0u) {
-                    watch.deadline_us = Instant.now().micros + options.request_timeout_ms * (i64)1000;
+                    watch.deadline = Instant.now().plus(options.request_timeout);
+                }
+                // A CRLF CRLF can start up to 3 bytes before the new ones.
+                mut size resume = pending.length();
+                if (resume > 3u) {
+                    resume = resume - 3u;
+                } else {
+                    resume = 0u;
                 }
                 pending.append({ .data = chunk, .length = (size)received });
-                head_end = HttpWire.find_head_end(pending.as_str());
+                found = HttpWire.find_head_end(pending.as_str(), resume);
             }
             if (!open) {
                 break;
             }
-            if (head_end + (i64)4 > (i64)options.max_header_bytes) {
-                await HttpServerConnection.fail(&client, 431);
+            mut size head_end = 0u;
+            if (found is Value end) {
+                head_end = end;
+            }
+            if (head_end + 4u > (size)options.max_header_size.as_bytes()) {
+                await HttpServerConnection.refuse(server.log, &client, 431, "the head is larger than max_header_size", head_end);
                 break;
             }
 
-            str head = { .data = pending.as_str().data, .length = (size)head_end + 2u };
-            str transfer = HttpWire.find_header(head, "transfer-encoding");
-            str declared = HttpWire.find_header(head, "content-length");
-            bool chunked = transfer.length > 0u;
-            if (chunked && !transfer.equalsIgnoreCase("chunked")) {
-                await HttpServerConnection.fail(&client, 501);
+            // The head is checked before any of the body is read, and the body is framed only by what the checked
+            // head says: no header is looked up in unchecked text (request smuggling).
+            str head = { .data = pending.as_str().data, .length = head_end + 2u };
+            result<HttpServerRequest, HttpRequestError> parsed = HttpServerRequest.parse(head, "", options.max_headers);
+            if (parsed is Error problem) {
+                await HttpServerConnection.refuse(server.log, &client, problem.status, problem.reason, problem.offset);
                 break;
             }
-            if (chunked && declared.length > 0u) {
-                await HttpServerConnection.fail(&client, 400);
+            mut HttpServerRequest request = HttpServerConnection.take(parsed);
+            bool chunked = request.is_chunked();
+            mut i64 body_length = request.content_length();
+            if (body_length < (i64)0) {
+                body_length = 0;
+            }
+            if (body_length > options.max_body_size.as_bytes()) {
+                await HttpServerConnection.refuse(server.log, &client, 413, "Content-Length is larger than max_body_size", 0u);
                 break;
             }
-            mut i64 body_length = 0;
-            if (declared.length > 0u) {
-                body_length = HttpWire.parse_length(declared);
-                if (body_length < (i64)0) {
-                    await HttpServerConnection.fail(&client, 400);
-                    break;
-                }
-                if (body_length > (i64)options.max_body_bytes) {
-                    await HttpServerConnection.fail(&client, 413);
-                    break;
-                }
-            }
-            size body_start = (size)head_end + 4u;
-            bool wants_continue = HttpWire.find_header(head, "expect").equalsIgnoreCase("100-continue");
+            size body_start = head_end + 4u;
+            bool wants_continue = request.header("expect").equalsIgnoreCase("100-continue");
             if (wants_continue && (body_length > (i64)0 || chunked) && pending.length() == body_start) {
                 str go_on = "HTTP/1.1 100 Continue\r\n\r\n";
                 await client.send_all((void*)go_on.data, (i64)go_on.length);
@@ -550,9 +649,9 @@ struct HttpServerConnection {
             mut string_builder decoded = string_builder();
             mut size consumed = body_start;
             if (chunked) {
-                mut i64 used = HttpChunked.decode(HttpServerConnection.after(&pending, body_start), (i64)options.max_body_bytes, &decoded);
+                mut i64 used = HttpChunked.decode(HttpServerConnection.after(&pending, body_start), options.max_body_size.as_bytes(), &decoded);
                 while (used == (i64)0) {
-                    if ((i64)pending.length() - (i64)body_start > (i64)options.max_body_bytes + (i64)65536) {
+                    if ((i64)pending.length() - (i64)body_start > options.max_body_size.as_bytes() + (i64)65536) {
                         used = -2;
                         break;
                     }
@@ -563,16 +662,16 @@ struct HttpServerConnection {
                     }
                     pending.append({ .data = chunk, .length = (size)received });
                     decoded.clear();
-                    used = HttpChunked.decode(HttpServerConnection.after(&pending, body_start), (i64)options.max_body_bytes, &decoded);
+                    used = HttpChunked.decode(HttpServerConnection.after(&pending, body_start), options.max_body_size.as_bytes(), &decoded);
                 }
                 if (!open) {
                     break;
                 }
                 if (used < (i64)0) {
                     if (used == (i64)-2) {
-                        await HttpServerConnection.fail(&client, 413);
+                        await HttpServerConnection.refuse(server.log, &client, 413, "the chunked body is larger than max_body_size", body_start);
                     } else {
-                        await HttpServerConnection.fail(&client, 400);
+                        await HttpServerConnection.refuse(server.log, &client, 400, "a malformed chunked body", body_start);
                     }
                     break;
                 }
@@ -592,31 +691,26 @@ struct HttpServerConnection {
                 decoded.append({ .data = pending.as_str().data + body_start, .length = (size)body_length });
                 consumed = body_start + (size)body_length;
             }
-
-            str whole_head = { .data = pending.as_str().data, .length = (size)head_end + 2u };
-            result<HttpServerRequest, i32> parsed = HttpServerRequest.parse(whole_head, decoded.as_str(), options.max_headers);
             HttpServerConnection.drop_front(&pending, consumed);
-            if (parsed is Error status) {
-                await HttpServerConnection.fail(&client, status);
-                break;
+            request.content = decoded.into_string();
+
+            served = served + 1;
+            bool head_only = request.method() == "HEAD";
+            i32 minor = request.minor();
+            mut bool keep = request.keep_alive() && served < options.max_requests_per_connection && !server.stopping;
+            watch.deadline = (Instant)i64.MAX_VALUE;
+            HttpServerResponse response = await server.handler.handle(request);
+            if (response.close_connection) {
+                keep = false;
             }
-            if (parsed is Ok request) {
-                served = served + 1;
-                bool head_only = request.method() == "HEAD";
-                mut bool keep = request.keep_alive() && served < options.max_requests_per_connection && !server.stopping;
-                watch.deadline_us = i64.MAX_VALUE;
-                HttpServerResponse response = await server.handler.handle(request);
-                if (response.close_connection) {
-                    keep = false;
-                }
-                mut string_builder wire = string_builder();
-                response.write_to(&wire, head_only, keep);
-                i64 sent = await client.send_all((void*)wire.as_str().data, (i64)wire.length());
-                if (sent < (i64)0 || !keep) {
-                    open = false;
-                }
-                watch.deadline_us = Instant.now().micros + options.idle_timeout_ms * (i64)1000;
+            mut string_builder wire = string_builder();
+            response.write_to(&wire, head_only, keep, minor);
+            watch.deadline = Instant.now().plus(options.send_timeout);
+            i64 sent = await client.send_all((void*)wire.as_str().data, (i64)wire.length());
+            if (sent < (i64)0 || !keep) {
+                open = false;
             }
+            watch.deadline = Instant.now().plus(options.idle_timeout);
         }
 
         __djinn_free((void*)chunk);
@@ -627,16 +721,12 @@ struct HttpServerConnection {
 
     static unsafe async task<void> watchdog(HttpWatch* watch) {
         while (!watch.finished) {
-            i64 now = Instant.now().micros;
-            if (now >= watch.deadline_us) {
+            Instant now = Instant.now();
+            if (!now.is_before(watch.deadline)) {
                 __djinn_socket_shutdown(watch.socket);
                 break;
             }
-            mut i64 wait_ms = (watch.deadline_us - now) / (i64)1000 + (i64)1;
-            if (wait_ms > (i64)250) {
-                wait_ms = 250;
-            }
-            await Task.delay(wait_ms);
+            await Task.delay(watch.deadline.since(now).whole_millis().min(250));
         }
         HttpServerConnection.release(watch);
     }
@@ -648,11 +738,28 @@ struct HttpServerConnection {
         }
     }
 
+    // Answers a rejected request with its status and writes why, as a warning, to the logger "std.net.http". Whether
+    // it shows is up to that logger's level, set at run time (runtime.properties, or HttpServer.logger().setLevel).
+    // The reason never goes to the client.
+    static unsafe async task<void> refuse(Logger log, Socket* client, i32 status, str reason, size offset) {
+        logger!(warn, log, "rejected a request with %d: %.*s (byte %llu)", status, (i32)reason.length, reason.data, (u64)offset);
+        await HttpServerConnection.fail(client, status);
+    }
+
     static unsafe async task<void> fail(Socket* client, i32 status) {
         mut HttpServerResponse response = HttpServerResponse.text(status, HttpStatuses.reason(status));
         mut string_builder wire = string_builder();
-        response.write_to(&wire, false, false);
+        response.write_to(&wire, false, false, 1);
         await client.send_all((void*)wire.as_str().data, (i64)wire.length());
+    }
+
+    // The request of a parse already known to be Ok.
+    static HttpServerRequest take(result<HttpServerRequest, HttpRequestError> parsed) {
+        if (parsed is Ok request) {
+            return request;
+        }
+        HttpServerRequest none = { .head_text = "", .content = "" };
+        return none;
     }
 
     static unsafe str after(string_builder* pending, size start) {
@@ -682,8 +789,8 @@ struct HttpChunked {
         while (true) {
             mut i64 chunk_size = 0;
             mut size digits = 0u;
-            while (at < length && HttpWire.hex_value(bytes[at]) >= 0) {
-                chunk_size = chunk_size * (i64)16 + (i64)HttpWire.hex_value(bytes[at]);
+            while (at < length && Chars.digit_value((char)(u8)bytes[at]) >= 0) {
+                chunk_size = chunk_size * (i64)16 + (i64)Chars.digit_value((char)(u8)bytes[at]);
                 digits = digits + 1u;
                 if (digits > 15u) {
                     return -1;
@@ -696,8 +803,8 @@ struct HttpChunked {
             if (digits == 0u) {
                 return -1;
             }
-            while (at < length && bytes[at] != (i8)13) {
-                if (bytes[at] == (i8)10) {
+            while (at < length && bytes[at] != (i8)'\r') {
+                if (bytes[at] == (i8)'\n') {
                     return -1;
                 }
                 at = at + 1u;
@@ -705,20 +812,20 @@ struct HttpChunked {
             if (at + 1u >= length) {
                 return 0;
             }
-            if (bytes[at + 1u] != (i8)10) {
+            if (bytes[at + 1u] != (i8)'\n') {
                 return -1;
             }
             at = at + 2u;
             if (chunk_size == (i64)0) {
                 while (true) {
                     mut size end = at;
-                    while (end < length && bytes[end] != (i8)13) {
+                    while (end < length && bytes[end] != (i8)'\r') {
                         end = end + 1u;
                     }
                     if (end + 1u >= length) {
                         return 0;
                     }
-                    if (bytes[end + 1u] != (i8)10) {
+                    if (bytes[end + 1u] != (i8)'\n') {
                         return -1;
                     }
                     if (end == at) {
@@ -736,7 +843,7 @@ struct HttpChunked {
             }
             out.append({ .data = bytes + at, .length = (size)chunk_size });
             at = at + (size)chunk_size;
-            if (bytes[at] != (i8)13 || bytes[at + 1u] != (i8)10) {
+            if (bytes[at] != (i8)'\r' || bytes[at + 1u] != (i8)'\n') {
                 return -1;
             }
             at = at + 2u;
@@ -774,15 +881,15 @@ struct HttpDates {
         }
 
         HttpDates.two(out, day);
-        out.append_byte((i8)32);
+        out.append_byte((i8)' ');
         out.append({ .data = months.data + (size)((month - (i64)1) * (i64)3), .length = 3u });
-        out.append_byte((i8)32);
+        out.append_byte((i8)' ');
         out.append_i64(year);
-        out.append_byte((i8)32);
+        out.append_byte((i8)' ');
         HttpDates.two(out, of_day / (i64)3600);
-        out.append_byte((i8)58);
+        out.append_byte((i8)':');
         HttpDates.two(out, of_day / (i64)60 % (i64)60);
-        out.append_byte((i8)58);
+        out.append_byte((i8)':');
         HttpDates.two(out, of_day % (i64)60);
         out.append(" GMT");
     }
@@ -796,13 +903,18 @@ struct HttpDates {
 // Byte-level helpers of the HTTP/1.1 syntax (RFC 9110, RFC 9112).
 struct HttpWire {
     // tchar: ALPHA / DIGIT / "!#$%&'*+-.^_`|~"
-    public static bool is_token(i8 c) {
-        if ((c >= (i8)48 && c <= (i8)57) || (c >= (i8)65 && c <= (i8)90) || (c >= (i8)97 && c <= (i8)122)) {
+    [ForceInline] public static bool is_token(i8 byte) {
+        char c = (char)(u8)byte;
+        if (Chars.is_alnum(c)) {
             return true;
         }
-        return c == (i8)33 || c == (i8)35 || c == (i8)36 || c == (i8)37 || c == (i8)38 || c == (i8)39 || c == (i8)42
-            || c == (i8)43 || c == (i8)45 || c == (i8)46 || c == (i8)94 || c == (i8)95 || c == (i8)96 || c == (i8)124
-            || c == (i8)126;
+        switch (c) {
+            case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+': case '-': case '.': case '^':
+            case '_': case '`': case '|': case '~':
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static bool is_token_text(str text) {
@@ -819,24 +931,18 @@ struct HttpWire {
     // No CR, LF or NUL: what may follow "Name:" without breaking the message apart.
     public static bool is_field_value(str text) {
         unsafe {
-            for (mut size i = 0u; i < text.length; i = i + 1u) {
-                i8 c = text.data[i];
-                if (c == (i8)13 || c == (i8)10 || c == (i8)0) {
-                    return false;
-                }
-            }
+            return ByteSearch.find_any((i8*)text.data, 0u, text.length, (u8)'\r', (u8)'\n', (u8)'\0', (u8)'\0', (u8)'\0', (u8)0, false) == text.length;
         }
-        return true;
     }
 
     public static str trim(str text) {
         unsafe {
             mut size start = 0u;
             mut size end = text.length;
-            while (start < end && (text.data[start] == (i8)32 || text.data[start] == (i8)9)) {
+            while (start < end && (text.data[start] == (i8)' ' || text.data[start] == (i8)'\t')) {
                 start = start + 1u;
             }
-            while (end > start && (text.data[end - 1u] == (i8)32 || text.data[end - 1u] == (i8)9)) {
+            while (end > start && (text.data[end - 1u] == (i8)' ' || text.data[end - 1u] == (i8)'\t')) {
                 end = end - 1u;
             }
             return { .data = text.data + start, .length = end - start };
@@ -851,11 +957,11 @@ struct HttpWire {
         mut i64 value = 0;
         unsafe {
             for (mut size i = 0u; i < text.length; i = i + 1u) {
-                i8 c = text.data[i];
-                if (c < (i8)48 || c > (i8)57) {
+                char c = (char)(u8)text.data[i];
+                if (!Chars.is_digit(c)) {
                     return -1;
                 }
-                value = value * (i64)10 + (i64)(c - (i8)48);
+                value = value * (i64)10 + (i64)Chars.digit_value(c);
             }
         }
         return value;
@@ -867,7 +973,7 @@ struct HttpWire {
             mut size start = 0u;
             while (start <= list.length) {
                 mut size end = start;
-                while (end < list.length && list.data[end] != (i8)44) {
+                while (end < list.length && list.data[end] != (i8)',') {
                     end = end + 1u;
                 }
                 if (HttpWire.trim({ .data = list.data + start, .length = end - start }).equalsIgnoreCase(token)) {
@@ -879,51 +985,47 @@ struct HttpWire {
         return false;
     }
 
-    // The index of the CRLF CRLF that ends a request head, or -1.
-    public static i64 find_head_end(str data) {
-        if (data.length < 4u) {
-            return -1;
-        }
+    // The index of the CRLF CRLF that ends a request head, looking from 'from' on (where the last search stopped, so
+    // bytes that arrive in pieces are not scanned again); Empty when it is not there yet. Each CR is found with
+    // ByteSearch (SIMD where the target has it); indexes are only compared with what is left of the text, never summed
+    // past it.
+    public static size? find_head_end(str data, size from) {
         unsafe {
-            for (mut size i = 0u; i + 3u < data.length; i = i + 1u) {
-                if (data.data[i] == (i8)13 && data.data[i + 1u] == (i8)10 && data.data[i + 2u] == (i8)13 && data.data[i + 3u] == (i8)10) {
-                    return (i64)i;
+            i8* bytes = (i8*)data.data;
+            mut size at = from;
+            while (at < data.length) {
+                at = ByteSearch.find_byte(bytes, at, data.length, (u8)'\r');
+                if (data.length - at < 4u) {
+                    return optional::Empty;
                 }
-            }
-        }
-        return -1;
-    }
-
-    // The trimmed value of the first header with this name in a raw head, "" when there is none.
-    public static str find_header(str head, str name) {
-        unsafe {
-            mut size at = 0u;
-            while (at < head.length && head.data[at] != (i8)10) {
+                if (bytes[at + 1u] == (i8)'\n' && bytes[at + 2u] == (i8)'\r' && bytes[at + 3u] == (i8)'\n') {
+                    return optional::Value(at);
+                }
                 at = at + 1u;
             }
-            at = at + 1u;
-            while (at < head.length) {
-                mut size end = at;
-                while (end < head.length && head.data[end] != (i8)13 && head.data[end] != (i8)10) {
-                    end = end + 1u;
-                }
-                if (end - at > name.length && head.data[at + name.length] == (i8)58) {
-                    str candidate = { .data = head.data + at, .length = name.length };
-                    if (candidate.equalsIgnoreCase(name)) {
-                        return HttpWire.trim({ .data = head.data + at + name.length + 1u, .length = end - at - name.length - 1u });
-                    }
-                }
-                at = end + 2u;
-            }
         }
-        str none = "";
-        return none;
+        return optional::Empty;
     }
 
-    public static i32 hex_value(i8 c) {
-        if (c >= (i8)48 && c <= (i8)57) { return (i32)c - 48; }
-        if (c >= (i8)65 && c <= (i8)70) { return (i32)c - 55; }
-        if (c >= (i8)97 && c <= (i8)102) { return (i32)c - 87; }
-        return -1;
+    // The trimmed value of the first header with this name in a raw, unchecked head; Empty when there is none (a
+    // header that is there with an empty value is Value("")). The server does not use it: it reads headers only
+    // from a head HttpServerRequest.parse accepted.
+    public static str? find_header(str head, str name) {
+        unsafe {
+            i8* data = (i8*)head.data;
+            mut size at = ByteSearch.find_byte(data, 0u, head.length, (u8)'\n') + 1u;
+            while (at < head.length) {
+                size end = ByteSearch.find_any(data, at, head.length, (u8)'\r', (u8)'\n', (u8)'\n', (u8)'\n', (u8)'\n', (u8)0, false);
+                if (end - at > name.length && data[at + name.length] == (i8)':') {
+                    str candidate = { .data = data + at, .length = name.length };
+                    if (candidate.equalsIgnoreCase(name)) {
+                        str value = HttpWire.trim({ .data = data + at + name.length + 1u, .length = end - at - name.length - 1u });
+                        return optional::Value(value);
+                    }
+                }
+                at = ByteSearch.find_byte(data, end, head.length, (u8)'\n') + 1u;
+            }
+        }
+        return optional::Empty;
     }
 }

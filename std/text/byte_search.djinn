@@ -1,0 +1,123 @@
+import std::types;
+import std::sys;
+import std::simd;
+
+namespace std::text;
+
+// Byte searches that look at a whole SIMD vector per step where the target has one, and at one byte per step where it
+// does not; both give the same answer.
+//
+// - x86-64: 16 bytes per step (SSE2, every x86-64 CPU), 32 with AVX2 when the CPU has it (asked at run time with
+//   Cpu.has_avx2: the std is compiled for the baseline, so AVX2 code exists only behind that check).
+// - AArch64: 16 bytes per step (NEON, every AArch64 CPU).
+// - WebAssembly: 16 bytes per step, as SIMD128 when the program is built with --features +simd128; without it LLVM
+//   turns the vector into plain operations.
+// - The JavaScript target and other CPUs: the byte loop. The last bytes of a text, fewer than a vector, always go
+//   through the byte loop too.
+//
+// Each vector body is one generic function over the width; the AVX2 entry only compiles that body with AVX2 enabled.
+// A lane is computed to be 0 exactly when its byte is one being looked for, so a block costs one compare against zero
+// (joining several masks with | is much slower).
+struct ByteSearch {
+    // The index of the first 'wanted' byte at or after 'from', or 'length'.
+    public static unsafe size find_byte(i8* data, size from, size length, u8 wanted) {
+        mut size at = from;
+        while (at < length) {
+            at = ByteSearch.skip_blocks(data, at, length, wanted, wanted, wanted, wanted, wanted, (u8)0, false);
+            size stop = ByteSearch.block_end(at, length);
+            while (at < stop) {
+                if ((u8)data[at] == wanted) {
+                    return at;
+                }
+                at = at + 1u;
+            }
+        }
+        return length;
+    }
+
+    // The index of the first byte at or after 'from' that is one of a..e, is below 'below' (0 looks for none), or,
+    // when 'non_ascii', is 128 or more; 'length' when there is none. Repeat a byte to look for fewer than five.
+    public static unsafe size find_any(i8* data, size from, size length, u8 a, u8 b, u8 c, u8 d, u8 e, u8 below, bool non_ascii) {
+        mut size at = from;
+        while (at < length) {
+            at = ByteSearch.skip_blocks(data, at, length, a, b, c, d, e, below, non_ascii);
+            size stop = ByteSearch.block_end(at, length);
+            while (at < stop) {
+                u8 byte = (u8)data[at];
+                if (byte == a || byte == b || byte == c || byte == d || byte == e || byte < below || (non_ascii && byte >= (u8)128)) {
+                    return at;
+                }
+                at = at + 1u;
+            }
+        }
+        return length;
+    }
+
+    // The index of the first byte of 128 or more at or after 'from' (the end of a run of ASCII), or 'length'.
+    public static unsafe size skip_ascii(i8* data, size from, size length) {
+        return ByteSearch.find_any(data, from, length, (u8)128, (u8)128, (u8)128, (u8)128, (u8)128, (u8)0, true);
+    }
+
+    // Where the byte loop takes over: one vector's worth after 'at' on targets with vectors (the block the vector loop
+    // stopped on), the end of the text otherwise.
+    [ForceInline] static size block_end(size at, size length) {
+        if constexpr Arch.X64 || Arch.Arm64 || Arch.Wasm32 {
+            if (length - at > 32u) {
+                return at + 32u;
+            }
+        }
+        return length;
+    }
+
+    // Skips whole blocks that hold none of the bytes looked for; returns the start of the first block that may hold
+    // one, or where fewer bytes than a block are left.
+    [ForceInline] static unsafe size skip_blocks(i8* data, size from, size length, u8 a, u8 b, u8 c, u8 d, u8 e, u8 below, bool non_ascii) {
+        mut size at = from;
+        if constexpr Arch.X64 || Arch.Arm64 || Arch.Wasm32 {
+            if constexpr Arch.X64 {
+                if (length - at >= 64u && Cpu.has_avx2()) {
+                    at = ByteSearch.blocks_avx2(data, at, length, a, b, c, d, e, below, non_ascii);
+                }
+            }
+            at = ByteSearch.blocks<16>(data, at, length, a, b, c, d, e, below, non_ascii);
+        }
+        return at;
+    }
+
+    [Target("avx2")] static unsafe size blocks_avx2(i8* data, size from, size length, u8 a, u8 b, u8 c, u8 d, u8 e, u8 below, bool non_ascii) {
+        return ByteSearch.blocks<32>(data, from, length, a, b, c, d, e, below, non_ascii);
+    }
+
+    [ForceInline] static unsafe size blocks<i32 N>(i8* data, size from, size length, u8 a, u8 b, u8 c, u8 d, u8 e, u8 below, bool non_ascii) {
+        vector<u8, N> va = vector<u8, N>.splat(a);
+        vector<u8, N> vb = vector<u8, N>.splat(b);
+        vector<u8, N> vc = vector<u8, N>.splat(c);
+        vector<u8, N> vd = vector<u8, N>.splat(d);
+        vector<u8, N> ve = vector<u8, N>.splat(e);
+        vector<u8, N> zero = vector<u8, N>.zero();
+        mut u8 low_limit = a;
+        mut bool low = false;
+        if (below != (u8)0) {
+            low_limit = below - (u8)1;
+            low = true;
+        }
+        vector<u8, N> vlow = vector<u8, N>.splat(low_limit);
+        vector<u8, N> high_limit = vector<u8, N>.splat((u8)127);
+        mut size at = from;
+        while (at + (size)N <= length) {
+            vector<u8, N> block = vector<u8, N>.load_unaligned((u8*)(data + at));
+            mut vector<u8, N> near = (block ^ va).minimum(block ^ vb).minimum(block ^ vc).minimum(block ^ vd).minimum(block ^ ve);
+            if (low) {
+                near = near.minimum(block.saturating_subtract(vlow));
+            }
+            if (non_ascii) {
+                near = near.minimum(high_limit.saturating_subtract(block));
+            }
+            if (near.equals(zero).any()) {
+                return at;
+            }
+            at = at + (size)N;
+        }
+        return at;
+    }
+}

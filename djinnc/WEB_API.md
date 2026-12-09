@@ -126,6 +126,8 @@ struct User {
     string id;
     string name;
     string email;
+    // A credential stored with the user (a refresh or API token): never written when a User is serialized and redacted
+    // from logs. The token a login hands out travels in LoginResponse::Success, which is not Sensitive.
     [Sensitive] string token;
 }
 
@@ -312,6 +314,52 @@ struct AppServices {
 
 Because every lookup is a compile-time field access, injection costs the same as passing the value by hand.
 
+### 6.4 Other ways to register services
+
+The `[Services]` struct is the canonical form: one place lists every service, and the generated code reads it with
+static reflection (§5). Two other front ends can produce the same struct, so the resolver and its checks stay one
+implementation:
+
+1. **Discovery by attribute** **[later]**. Services carry their lifetime themselves and are found by scanning the
+   program, as ASP.NET's assembly scanning does:
+
+   ```djinn
+   [Service(Lifetime::Scoped)]
+   struct DbSession { ... }
+
+   WebHost<discover_services!()> host = ...;   // every [Service] type of the program and its libraries
+   ```
+
+   Needs a compile-time query the language does not have: "every type with attribute `A`" (a `$types_with<A>()` list
+   for `$for`). A proc attribute cannot do it, since it sees only the tokens of its own item. The trade-off is
+   implicit wiring: two implementations of one constraint both get registered (a compile error the user resolves
+   with an explicit entry), and reading the composition root no longer shows what is in the container.
+
+2. **A configure method**, like C#'s `IServiceCollection` / `services.AddScoped<T>()` **[proposed]**:
+
+   ```djinn
+   [Services]
+   static void configure(ServiceBuilder* services) {
+       services.singleton<DbAuthenticator>();
+       services.singleton<Clock>(SystemClock());
+       services.scoped<DbSession>();
+       services.transient<PasswordHasher>();
+       services.add_jwt_auth(JwtOptions { ... });     // a library's own registrations, as an extension method
+       if constexpr (Build.is_debug) {
+           services.singleton<Mailer>(ConsoleMailer());
+       }
+   }
+   ```
+
+   The proc attribute reads the calls (their type arguments and factory expressions) and generates the same
+   `AppServices` struct as §6.1, so lifetimes, captive dependencies and cycles are still compile errors. Only
+   straight-line calls and `if constexpr` are accepted: a registration that depends on a run-time value would make the
+   graph unknown at compile time. Its advantage over the struct is composition: a library (auth, database, mail) can
+   ship one `add_<feature>` method that registers its services and options, as ASP.NET packages do.
+
+Recommendation: ship the struct first (phase 4), the configure method with it or right after (it is a front end over
+the same generator), and discovery only once the language has the attribute query.
+
 ---
 
 ## 7. Endpoints
@@ -447,7 +495,7 @@ Std (items 9-15 were done right after this survey, see the table; 16-18 are stil
 | 12 | XML: `xml_writer`, `xml_reader` pull parser without DTDs (`std/format/xml.djinn`) | **[exists]** |
 | 13 | `HttpStatus` and `HttpStatuses.reason` (`std/net/http_status.djinn`), `Url` encode/decode/query (`std/net/url.djinn`) | **[exists]** |
 | 14 | Clock: `Instant` (monotonic, microseconds), `Clock.unix_millis`, `Duration` comparisons and arithmetic (`std/sys/instant.djinn`) | **[exists]** |
-| 15 | `Hash.hmac_sha256`, `Hash.same_bytes` (constant time) | **[exists]**; JWT itself and asymmetric signatures (RS256, ES256) are not done |
+| 15 | `Hash.hmac_sha256`, `SecureMemory.constant_time_equals` | **[exists]**; JWT itself and asymmetric signatures (RS256, ES256) are not done |
 | 16 | IPv6 and kqueue (macOS) sockets; socket errors as `result` instead of `Debug.assert` in `Socket()`/`accept()` | open |
 | 17 | Server TLS: none (client TLS goes through the OS HTTP stacks); terminate HTTPS at a reverse proxy | open |
 | 18 | Concurrency: single event-loop thread; no mutex or channel in the std (atomics exist) | open |

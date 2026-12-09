@@ -7,22 +7,44 @@
 - `std::net::HttpServer<H>`: an HTTP/1.1 server over `Socket`. A handler implements `HttpHandler`
   (`task<HttpServerResponse> handle(HttpServerRequest request)`); each connection runs on its own task. Persistent
   connections, pipelining, `Content-Length` and chunked request bodies, `Expect: 100-continue`, `Date`, `HEAD`.
-  `HttpServerOptions` defaults to `127.0.0.1` with limits on: header bytes and count (`431`), body size (`413`), request
-  and idle timeouts, requests per connection. Malformed requests get `400`, other transfer codings `501`, other
-  versions `505`. `HttpServerResponse.set_header` refuses CR/LF (header injection) and the headers the server writes.
-- `std::net::HttpStatus` (the RFC 9110 status codes, the value is the code) and `HttpStatuses.reason`/`is_success`/...;
-  `std::net::Url` (`encode_component`, `decode`, `query_value`).
+  `HttpServerOptions` defaults to `127.0.0.1` with limits on: head size and header count (`431`), body size (`413`),
+  request, idle and send timeouts (`Duration`), requests per connection; sizes are `ByteSize`. A request split over
+  many packets is put together before parsing, and the head is checked before any of the body is read (no request
+  smuggling: two `Transfer-Encoding`s, `Transfer-Encoding` with `Content-Length`, folded lines, whitespace before a
+  colon, bare LF and NUL are `400`; other codings `501`; other versions `505`). Rejections send only the status line;
+  the reason and byte offset go to the `std.net.http` logger at `warn` and come back from `HttpServerRequest.parse` as
+  `HttpRequestError`. `HttpServerResponse.set_header` refuses CR/LF (header injection) and the headers the server
+  writes; `write_to` answers an HTTP/1.0 client that keeps the connection with `Connection: keep-alive`.
+- `std::net::HttpStatus` (the RFC 9110 status codes, the value is the code) and `HttpStatuses.reason`/`is_success`/...
+- `std::net::Url`: `encode_uri_component`, `encode_uri`, `decode_uri_component`, `decode_uri` and
+  `decode_form_component`, matching JavaScript's functions; `QueryString` reads a query's parameters without copying
+  and never reads outside the text for an index out of range.
 - `Socket.open()` and `Socket.try_accept()` (no assert), `send_all`, `local_port` (after binding port 0) and `shutdown`.
-- `std::sys::Instant` (monotonic clock, microseconds; `now`, `elapsed`, `since`, `plus`, comparisons) and
-  `Clock.unix_millis`; `Duration` gets `<`, `<=`, `>`, `>=`, `+` and `-`. Runtime: `__djinn_monotonic_us`.
-- `Hash.hmac_sha256`/`hmac_sha256_hex` (RFC 2104, checked against RFC 4231) and `Hash.same_bytes`, a comparison whose
-  time depends only on the lengths.
-- `std::util::JsonWriter` (RFC 8259 escaping, compact or indented, non-finite floats as `null`) and
-  `Json.key_at`/`Json.value_at` to walk the members of an object.
+- `std::sys::Instant`, an opaque type over the monotonic clock (`now`, `elapsed`, `since`, `plus`, `is_before`,
+  `is_after`), and `Clock.unix_millis`; `Duration` gets `<`, `<=`, `>`, `>=`, `+` and `-`. Runtime:
+  `__djinn_monotonic_us`.
+- `std::sys::ByteSize` (`from_bytes`, `from_kib`, `from_mib`, `from_gib`, `as_bytes`, comparisons), so sizes are
+  declared like durations.
+- `clamp(low, high)` on every integer and float type, next to `min` and `max`.
+- `Hash.hmac_sha256`/`hmac_sha256_hex` (RFC 2104, checked against RFC 4231). SHA-256 and HMAC wipe their state, padded
+  key and intermediate hashes before releasing them.
+- `std::security::SecureMemory`: `wipe` (zeroing the optimizer may not remove) and `constant_time_equals` (time
+  depends only on the lengths), in the C runtime behind a compiler barrier (`runtime/secure.c`:
+  `SecureZeroMemory`/`explicit_bzero`). Issue #291 tracks a barrier intrinsic to write such code in Djinn.
+- `std::util::JsonWriter` (RFC 8259 escaping, compact or indented, non-finite floats as `null`), `JsonReader` (a pull
+  reader: checked strings, numbers and nesting depth, error line and column), `JsonDocument`/`JsonValue` (an owning
+  tree with chainable lookups) and `Json.key_at`/`Json.value_at`. Runtime: `__djinn_json_get_n`,
+  `__djinn_json_key_length_at`.
+- `libs/std_macros`, the std's procedural macros, shipped in `lib/` of the install: `json!{ ... }` checks a JSON literal
+  while compiling (no trailing commas, duplicate keys or non-JSON numbers) and expands to a `JsonDocument`.
 - `std::format::xml_writer` and `xml_reader` (XML 1.0 pull reader: entities, CDATA, error line and column). Document
-  type declarations are skipped and never read, so no external entity or entity expansion.
+  type declarations are skipped and never read, so no external entity or entity expansion. CDATA is sanitized and
+  split at `]]>`.
+- `std::text::ByteSearch`: `find_byte` and `find_any`, SIMD scans (SSE2/AVX2/NEON, picked at run time) with a scalar
+  path on every other target; the JSON, XML, URL and HTTP code use them.
+- `IFormatInto` and `string_builder.append_into<T>`: a value writes itself into a builder without a string of its own.
 - `djinnc/WEB_API.md`: the design of the planned `std::web` API framework (controllers, typed responses, static
-  reflection, static DI).
+  reflection, static DI, and the ways to register services).
 
 ### Fixed
 

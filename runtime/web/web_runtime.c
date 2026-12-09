@@ -1718,5 +1718,23 @@ void djinn_image_cancel(uint64_t ticket) { (void)ticket; }
 uint64_t djinn_image_poll(int32_t* status, int32_t* width, int32_t* height, int32_t* stored_width, int32_t* stored_height, uint8_t** pixels) { (void)status; (void)width; (void)height; (void)stored_width; (void)stored_height; (void)pixels; return 0; }
 void djinn_image_free(uint8_t* pixels) { (void)pixels; }
 
+/* std::security::SecureMemory (runtime/secure.c on native targets). WebAssembly has no SecureZeroMemory or
+   explicit_bzero: every store and load goes through a volatile pointer, which the optimizer may not drop or merge. */
+void __djinn_secure_zero(void* data, uint64_t length)
+{
+    volatile unsigned char* bytes = (volatile unsigned char*)data;
+    for (uint64_t i = 0; data != 0 && i < length; i++) bytes[i] = 0;
+}
+
+int32_t __djinn_secure_equal(const void* left, const void* right, uint64_t length)
+{
+    const volatile unsigned char* a = (const volatile unsigned char*)left;
+    const volatile unsigned char* b = (const volatile unsigned char*)right;
+    volatile unsigned char difference = 0;
+    for (uint64_t i = 0; i < length; i++) difference |= (unsigned char)(a[i] ^ b[i]);
+    uint32_t d = (uint32_t)difference;
+    return (int32_t)(((d - 1u) >> 8) & 1u);
+}
+
 #include "web_logger.c"
 #include "web_json.c"
