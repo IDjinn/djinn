@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-09
+
+0.13.0 was not published (its release build failed building the icon libraries on Linux): this release also carries its
+changes, listed in their own section of the changelog, breaking ones included.
+
 ### Added
 
 - `fuzz/`: targets `memory` (heap, arena, pool, `shared`/`owner` and stack arrays), `collections` (every
@@ -10,6 +15,9 @@
 
 ### Fixed
 
+- Casting an inline array or a struct to a pointer or a number (`(ptr<u8>)buffer` for a `u8[31]` local) produced invalid
+  LLVM IR or a program that crashed; it is an error now (`E3073`). Take the address with `&buffer[0]` or `&value`.
+- The release workflow's icon libraries step had a literal backslash-n instead of a line continuation.
 - The compiler crashed on a field default holding a struct with a `str` or `string` field (`Version v = { ... };`);
   such values are constants now, as are array literals of inline arrays and `arr<T>` (`i32[3] steps = [1, 2, 4];`). A default can also build
   a struct declared later without losing that struct's own defaults.
@@ -18,6 +26,8 @@
 
 ### Changed
 
+- **Breaking:** `JsonDocument.parse` throws `JsonParseError` instead of returning a document whose `ok()` is false;
+  call it with `try` or `switch` on the result. `JsonDocument.literal` builds one from text already known to be valid.
 - `fuzz/host`: after steal time (a burstable machine out of CPU credits) the supervisor holds the low CPU budget for 15
   minutes, doubling up to 4 hours while it repeats, instead of going back to high after a minute.
 
