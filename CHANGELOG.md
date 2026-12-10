@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create
+  lazily, so an input after one that dropped a declaration read freed arena memory. A false positive: `djinnc` itself
+  compiles once per process. `Target` now frees the triple LLVM returns, which LeakSanitizer reported there.
+
 ## [0.13.1] - 2026-12-09
 
 0.13.0 was not published (its release build failed building the icon libraries on Linux): this release also carries its
