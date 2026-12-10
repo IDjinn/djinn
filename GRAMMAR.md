@@ -155,8 +155,10 @@ impl                 = "impl" ( type | IDENTIFIER [ generic_args ] "for" type ) 
 A field default (`str output = "build/";`) is a compile-time constant (`E3099` otherwise) of the field's type: any
 expression the evaluator folds, including calls to `constexpr` functions, `constexpr` globals and `const` members, and struct
 values (`Duration timeout = Duration.from_seconds(30);`, `Point origin = { .x = 0, .y = 0 };`). An optional field takes a
-value, `null` or `optional<T>::Empty()` (`i32? retries = 3;`, `str? name = null;`). The error names the
-subexpression that is not constant. A struct
+value, `null` or `optional<T>::Empty()` (`i32? retries = 3;`, `str? name = null;`). Struct initializers and array
+literals (`i32[3] steps = [1, 2, 4];`) are accepted when every value in them is constant, text included; an `arr<T>`
+literal (`arr<str> names = ["a", "b"];`) is built anew for each value that takes the default. The error
+names the subexpression that is not constant. A struct
 initializer that leaves the field out gets the default instead of zero, and so does an attribute use. Reflection marks
 such a field with flag `2` and `TypeInfoExt.defaults` points to an instance holding every default. A field of a generic
 struct cannot have one yet (`E3099`).
