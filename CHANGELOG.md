@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-09
+
+0.13.0 was not published (its release build failed building the icon libraries on Linux): this release also carries its
+changes, listed in their own section of the changelog, breaking ones included.
+
 ### Added
 
 - `fuzz/`: targets `memory` (heap, arena, pool, `shared`/`owner` and stack arrays), `collections` (every
@@ -10,11 +15,14 @@
 
 ### Fixed
 
+- The release workflow's icon libraries step had a literal backslash-n instead of a line continuation.
 - `allocator.resize` over an arena copied the old size into the new block when shrinking, writing past its end; it
   copies only the bytes both sizes cover (found by the `memory` fuzz target).
 
 ### Changed
 
+- **Breaking:** `JsonDocument.parse` throws `JsonParseError` instead of returning a document whose `ok()` is false;
+  call it with `try` or `switch` on the result. `JsonDocument.literal` builds one from text already known to be valid.
 - `fuzz/host`: after steal time (a burstable machine out of CPU credits) the supervisor holds the low CPU budget for 15
   minutes, doubling up to 4 hours while it repeats, instead of going back to high after a minute.
 
