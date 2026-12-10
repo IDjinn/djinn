@@ -490,7 +490,8 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
   for a constant index (`E3057`), at run time otherwise (R10010); writing an element needs a `mut` holder. It is built
   with `{}` (zeros) or an array literal of exactly N elements, `.length` is not needed (N is known), and its elements must
   be trivially copyable (`E3081` for `string[4]`). It is copied as a whole, so one type holds at most 4096 values in
-  inline arrays (`E3081`); larger buffers belong in `arr<T>` or `List<T>`.
+  inline arrays (`E3081`); larger buffers belong in `arr<T>` or `List<T>`. Neither an inline array nor a struct casts to a
+  pointer or a number (`E3073`): take the address of an element (`&a[0]`) or of the value (`&s`).
 - Overflow suffix: `w` wrapped, `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating. Without one
   the project decides (`overflow:` in `djinn.proj`, `--overflow=wrap|checked`): by default it **wraps**; with `checked` it is
   checked, throwing `Overflow` where the function lists it in `throws` and panicking otherwise. The setting covers `+`,

@@ -15,6 +15,8 @@ changes, listed in their own section of the changelog, breaking ones included.
 
 ### Fixed
 
+- Casting an inline array or a struct to a pointer or a number (`(ptr<u8>)buffer` for a `u8[31]` local) produced invalid
+  LLVM IR or a program that crashed; it is an error now (`E3073`). Take the address with `&buffer[0]` or `&value`.
 - The release workflow's icon libraries step had a literal backslash-n instead of a line continuation.
 - The compiler crashed on a field default holding a struct with a `str` or `string` field (`Version v = { ... };`);
   such values are constants now, as are array literals of inline arrays and `arr<T>` (`i32[3] steps = [1, 2, 4];`). A default can also build
