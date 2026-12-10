@@ -16,6 +16,9 @@ changes, listed in their own section of the changelog, breaking ones included.
 ### Fixed
 
 - The release workflow's icon libraries step had a literal backslash-n instead of a line continuation.
+- The compiler crashed on a field default holding a struct with a `str` or `string` field (`Version v = { ... };`);
+  such values are constants now, as are array literals of inline arrays and `arr<T>` (`i32[3] steps = [1, 2, 4];`). A default can also build
+  a struct declared later without losing that struct's own defaults.
 - `allocator.resize` over an arena copied the old size into the new block when shrinking, writing past its end; it
   copies only the bytes both sizes cover (found by the `memory` fuzz target).
 
