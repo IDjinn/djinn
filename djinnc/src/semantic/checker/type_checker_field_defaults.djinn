@@ -22,9 +22,25 @@ impl TypeChecker {
                     this.error_code(member.second(), DiagnosticErrors.FIELD_DEFAULT_NOT_CONSTANT, "a field of a generic struct cannot have a default value");
                     continue;
                 }
-                this.check_field_default(info, field);
+                this.ensure_field_default(info, field);
             }
         }
+    }
+
+    // A default may build a struct declared later, whose own defaults must be folded before they are copied into it,
+    // so each one is checked the first time anything needs it.
+    unsafe void ensure_field_default(StructInfo* info, FieldInfo* field) {
+        if (field.default_state != 0) {
+            return;
+        }
+        field.default_state = 1;
+        CheckState* state = this.enter_nested();
+        SymbolTable* symbols = this.symbols;
+        symbols.bindings = (U32Map*)0;
+        this.unsafe_depth = 0;
+        this.check_field_default(info, field);
+        this.leave_nested(state);
+        field.default_state = 2;
     }
 
     unsafe void check_field_default(StructInfo* info, FieldInfo* field) {
@@ -35,22 +51,12 @@ impl TypeChecker {
         LocalScopes* scopes = this.scopes;
         scopes.reset_to(0);
         this.require_value_type(value, this.check_expression(value, field.type), field.type);
-        ConstEval* evaluator = this.const_eval;
-        if (evaluator.evaluate_whole(value, value.value_type(), field.type)) {
-            if (evaluator.is_struct_value(field.type)) {
-                Node* built = evaluator.build_struct(value, field.type);
-                if (built != null) {
-                    member.set_second(built);
-                    return;
-                }
-            } else {
-                evaluator.fold(value, field.type);
-                return;
-            }
-        }
-        if (this.is_plain_variant(value, field.type) || this.is_constant_optional(value, field.type)) {
+        Node* constant = this.constant_default(value, field.type);
+        if (constant != null) {
+            member.set_second(constant);
             return;
         }
+        ConstEval* evaluator = this.const_eval;
         mut Node* at = evaluator.failure_node;
         if (at == null) {
             at = value;
@@ -60,6 +66,60 @@ impl TypeChecker {
         message.append(evaluator.failure);
         this.error_code(at, DiagnosticErrors.FIELD_DEFAULT_NOT_CONSTANT, message.cstr());
         member.set_second((Node*)0);
+    }
+
+    // The node an initializer copies for a checked default, or null when it is not a constant (the reason is in
+    // const_eval). Array literals and struct initializers are constant when every value in them is, so they are folded
+    // value by value and may hold anything a field can hold by itself.
+    unsafe Node* constant_default(Node* value, u32 type) {
+        NodeKind kind = value.kind();
+        // An 'arr<T>' literal is not a value in static data: every initializer that copies it allocates its own, as if the
+        // literal had been written there.
+        mut u32 element = 0;
+        if (kind == NodeKind::ARRAY_LITERAL) {
+            if (Types.is_array(type)) {
+                element = Types.element(type);
+            } else {
+                element = this.array_element(type);
+            }
+        }
+        if (element != 0) {
+            for (mut i32 i = 0; i < value.count(); i = i + 1) {
+                Node* item = this.constant_default(value.child(i), element);
+                if (item == null) {
+                    return (Node*)0;
+                }
+                value.set_child(i, item);
+            }
+            return value;
+        }
+        if (kind == NodeKind::STRUCT_INIT && value.value_type() == type) {
+            for (mut i32 i = 0; i < value.count(); i = i + 1) {
+                Node* init = value.child(i);
+                FieldInfo* field = (FieldInfo*)init.symbol();
+                if (field == null) {
+                    return (Node*)0;
+                }
+                Node* part = this.constant_default(init.first(), field.type);
+                if (part == null) {
+                    return (Node*)0;
+                }
+                init.set_first(part);
+            }
+            return value;
+        }
+        ConstEval* evaluator = this.const_eval;
+        if (evaluator.evaluate_whole(value, value.value_type(), type)) {
+            if (evaluator.is_struct_value(type)) {
+                return evaluator.build_struct(value, type);
+            }
+            evaluator.fold(value, type);
+            return value;
+        }
+        if (this.is_plain_variant(value, type) || this.is_constant_optional(value, type)) {
+            return value;
+        }
+        return (Node*)0;
     }
 
     // 'Level::Full' of an enum without payloads: a constant the evaluator does not fold, but code generation does.
@@ -93,7 +153,12 @@ impl TypeChecker {
     unsafe Node* field_default(FieldInfo* field) {
         StructInfo* owner = field.owner;
         Node* member = field.node;
-        if (member == null || owner == null || owner.origin != null || owner.is_template) {
+        if (member == null || owner == null || owner.origin != null || owner.is_template || member.second() == null) {
+            return (Node*)0;
+        }
+        this.ensure_field_default(owner, field);
+        // still under way: the defaults refer to each other
+        if (field.default_state != 2) {
             return (Node*)0;
         }
         return member.second();
