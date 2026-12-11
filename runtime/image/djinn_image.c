@@ -27,15 +27,15 @@ static int is_png(const uint8_t* d, size_t n)
 }
 
 // stb_image sizes its IDAT buffer from the length a chunk declares before it reads the chunk, so 68 bytes that claim a
-// 512 MB chunk cost 512 MB. Every chunk up to IEND has to fit in the bytes that are there (a truncated file fails in stb
-// all the same).
+// 512 MB chunk cost 512 MB. The data of every chunk header up to IEND has to be there, the last one too: 8 bytes of
+// length and type are all stb needs to believe it (a truncated file fails in stb all the same).
 static int png_chunks_fit(const uint8_t* d, size_t n)
 {
     size_t at = 8;
-    while (n - at >= 12) {
+    while (n - at >= 8) {
         uint32_t length = ((uint32_t)d[at] << 24) | ((uint32_t)d[at + 1] << 16) | ((uint32_t)d[at + 2] << 8) | d[at + 3];
-        if (length > n - at - 12) return 0;
-        if (memcmp(d + at + 4, "IEND", 4) == 0) return 1;
+        if (length > n - at - 8) return 0;
+        if (memcmp(d + at + 4, "IEND", 4) == 0 || n - at - 8 - length < 4) return 1; // the end, or a cut off CRC
         at += 12 + (size_t)length;
     }
     return 1;
