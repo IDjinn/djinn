@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `runtime/image`: a PNG ending in a chunk header in its last 8 to 11 bytes passed the check on declared lengths, so
+  94 bytes could make `stb_image` allocate 1 GB (`http_upload` fuzzer, #314).
 - `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create
   lazily, so an input after one that dropped a declaration read freed arena memory. A false positive: `djinnc` itself
   compiles once per process. `Target` now frees the triple LLVM returns, which LeakSanitizer reported there.
