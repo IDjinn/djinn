@@ -318,6 +318,24 @@ what it can show: an operation written in the function, or one that every call o
 proof that the promise holds (aliases kept in locals, function values, interface calls and code of libraries are not
 followed).
 
+### Lint warnings and hints
+
+Code that compiles and is probably not what was meant. They report on the program's own files (not the core library,
+dependencies or code a macro produced) and never change what is generated. A hint is about how the code is written; its
+JSON `severity` is `hint`.
+
+| Code | Reports | Not reported |
+|---|---|---|
+| `E6015` | `==`, `!=`, `<`, ... between an expression and itself | `x != x` on a float (the NaN test); calls and properties |
+| `E6016` | `==` or `!=` on floating point values | against `null` |
+| `E6017` | a local or parameter named like a field, constant or property of the method's struct | a method that also writes `this.name`; constructor parameters |
+| `E6018` | a local pointer dereferenced where it is `null` on every path (`p == null && p!.x > 0`) | a pointer that may have been assigned, or whose address is taken |
+| `E6019` | `i <= xs.length` (or `.count`) guarding `xs[i]` | when `i` is also compared another way, or changed before the access |
+| `E6020` | `&` or <code>&#124;</code> between booleans whose right side reads a member or element, or calls | `a &= f()`; a right side that takes an address |
+| `E6021` | an integer `/` or `*` cast to a float: `(f64)(a / b)` | constants with an exact result; `*` with an overflow suffix |
+| `E6022` (hint) | a condition with more than three groups of `&&` and <code>&#124;&#124;</code> (a run of one counts once) | |
+| `E6023` (hint) | a `string` that is appended to itself in a loop | a string declared inside that loop |
+
 ### Native errors (`[NativeError]`)
 
 `[NativeError(detect = <condition on result>, capture = errno | last_error | return_code)]` on an `extern "C"` function

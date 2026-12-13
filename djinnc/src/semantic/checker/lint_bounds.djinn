@@ -1,0 +1,158 @@
+namespace djinnc;
+
+// W6019: 'i <= xs.length' lets 'i' equal the length, and 'xs[i]' is then past the end. Nothing is reported when the
+// code on the way to the element compares the two another way or changes either of them.
+struct LintBounds {
+    Node* index;
+    Node* collection;
+
+    static const i32 NOTHING = 0;
+    static const i32 ACCESS = 1;
+    static const i32 GUARDED = 2;
+
+    static unsafe bool is_size_name(ptr<i8> name) {
+        return name != null && (Strings.same(name, "length") || Strings.same(name, "count") || Strings.same(name, "Length"));
+    }
+
+    // The 'xs' of 'xs.length' or 'xs.count()', or null.
+    static unsafe Node* measured(Node* node) {
+        mut Node* access = node;
+        if (access.kind() == NodeKind::CALL && access.count() == 0) {
+            access = access.first();
+        }
+        if (access == null || access.kind() != NodeKind::FIELD_ACCESS || !LintBounds.is_size_name(access.text())) {
+            return (Node*)0;
+        }
+        return access.first();
+    }
+
+    // A variable, or a chain of fields of one.
+    static unsafe bool is_place(Node* node) {
+        if (node.kind() == NodeKind::IDENTIFIER) {
+            return LintWarnings.is_variable(node);
+        }
+        return node.kind() == NodeKind::FIELD_ACCESS && node.symbol_kind() == SymbolKind.FIELD && LintBounds.is_place(node.first());
+    }
+
+    static unsafe bool is_index(Node* node) {
+        return node.kind() == NodeKind::IDENTIFIER && LintWarnings.is_variable(node);
+    }
+
+    unsafe bool names(Node* node, Node* wanted) {
+        return LintBounds.is_place(node) && LintWarnings.same(node, wanted);
+    }
+
+    unsafe bool compares(Node* node) {
+        if (node.kind() != NodeKind::BINARY || !LintWarnings.is_comparison(node.op_kind())) {
+            return false;
+        }
+        Node* left = node.first();
+        Node* right = node.second();
+        Node* from_right = LintBounds.measured(right);
+        if (from_right != null && this.names(left, this.index) && this.names(from_right, this.collection)) {
+            return true;
+        }
+        Node* from_left = LintBounds.measured(left);
+        return from_left != null && this.names(right, this.index) && this.names(from_left, this.collection);
+    }
+
+    // What the code under the bad guard does first: reach the element, or make the guard irrelevant.
+    unsafe i32 search(Node* node) {
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA) {
+            return LintBounds.NOTHING;
+        }
+        if (this.compares(node)) {
+            TokenKind op = node.op_kind();
+            bool from_left = this.names(node.first(), this.index);
+            bool repeats = (from_left && op == TokenKind::LESS_EQUAL) || (!from_left && op == TokenKind::GREATER_EQUAL);
+            return repeats ? LintBounds.NOTHING : LintBounds.GUARDED;
+        }
+        if (kind == NodeKind::INDEX && this.names(node.first(), this.collection) && this.names(node.second(), this.index)) {
+            return LintBounds.ACCESS;
+        }
+        if (kind == NodeKind::ASSIGN) {
+            // the value is evaluated before the place is written
+            i32 value = this.search(node.second());
+            if (value != LintBounds.NOTHING) {
+                return value;
+            }
+            Node* target = node.first();
+            if (this.names(target, this.index) || this.names(target, this.collection)) {
+                return LintBounds.GUARDED;
+            }
+            return this.search(target);
+        }
+        if (kind == NodeKind::UNARY && (node.op_kind() == TokenKind::PLUS_PLUS || node.op_kind() == TokenKind::MINUS_MINUS)
+            && this.names(node.first(), this.index)) {
+            return LintBounds.GUARDED;
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            i32 result = this.search((Node*)found.get(i));
+            if (result != LintBounds.NOTHING) {
+                return result;
+            }
+        }
+        return LintBounds.NOTHING;
+    }
+
+    static unsafe void conjuncts(Node* node, PointerList* terms) {
+        if (node.kind() == NodeKind::BINARY && node.op_kind() == TokenKind::AND_AND) {
+            LintBounds.conjuncts(node.first(), terms);
+            LintBounds.conjuncts(node.second(), terms);
+            return;
+        }
+        terms.push((ptr)node);
+    }
+
+    static unsafe void guarded(LintWarnings* lint, Node* condition, Node* body) {
+        PointerList* terms = PointerList.create();
+        LintBounds.conjuncts(condition, terms);
+        for (mut i32 i = 0; i < terms.length; i = i + 1) {
+            Node* term = (Node*)terms.get(i);
+            if (term.kind() != NodeKind::BINARY) {
+                continue;
+            }
+            mut Node* index = term.first();
+            mut Node* size = term.second();
+            if (term.op_kind() == TokenKind::GREATER_EQUAL) {
+                index = term.second();
+                size = term.first();
+            } else if (term.op_kind() != TokenKind::LESS_EQUAL) {
+                continue;
+            }
+            Node* collection = LintBounds.measured(size);
+            if (collection == null || !LintBounds.is_index(index) || !LintBounds.is_place(collection)) {
+                continue;
+            }
+            LintBounds* search = (LintBounds*)Memory.zalloc(sizeof(LintBounds));
+            search.index = index;
+            search.collection = collection;
+            // another term of the same condition may already keep the index inside
+            mut bool covered = false;
+            for (mut i32 other = 0; other < terms.length; other = other + 1) {
+                if (other != i && search.search((Node*)terms.get(other)) == LintBounds.GUARDED) {
+                    covered = true;
+                }
+            }
+            if (!covered && search.search(body) == LintBounds.ACCESS) {
+                lint.report(term, DiagnosticWarnings.INDEX_OFF_BY_ONE, LintWarnings.named_message("'<=' lets '", index.text(),
+                    "' reach the length, one past the last element it indexes: compare with '<'"));
+            }
+        }
+    }
+
+    public static unsafe void check(LintWarnings* lint, Node* node) {
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::IF || kind == NodeKind::WHILE || kind == NodeKind::COND_EXPR) {
+            if (node.first() != null && node.second() != null) {
+                LintBounds.guarded(lint, node.first(), node.second());
+            }
+        } else if (kind == NodeKind::FOR) {
+            if (node.second() != null && node.fourth() != null) {
+                LintBounds.guarded(lint, node.second(), node.fourth());
+            }
+        }
+    }
+}
