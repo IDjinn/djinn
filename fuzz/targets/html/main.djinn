@@ -1,0 +1,256 @@
+import std::types;
+import std::text;
+import ui;
+
+namespace fuzz;
+
+// The HTML writer of libs/ui over a tree whose tags, attribute names and values, texts and island props come from the
+// input. Whatever they hold, the page stays the markup the writer meant: tags balance, names are names, no handler or
+// 'srcdoc' is written, no URL attribute runs script, and no value or text opens a tag.
+
+str pick_tag(FuzzInput* input) {
+    unsafe {
+        u32 which = input.next_u8();
+        if (which == 0u) { return "a"; }
+        if (which == 1u) { return "br"; }
+        if (which == 2u) { return "script"; }
+        if (which == 3u) { return "iframe"; }
+        if (which == 4u) { return "svg"; }
+        if (which == 5u) { return "textarea"; }
+        return input.next_text(12u);
+    }
+}
+
+str pick_name(FuzzInput* input) {
+    unsafe {
+        u32 which = input.next_u8();
+        if (which == 0u) { return "href"; }
+        if (which == 1u) { return "src"; }
+        if (which == 2u) { return "SRC"; }
+        if (which == 3u) { return "xlink:href"; }
+        if (which == 4u) { return "formaction"; }
+        if (which == 5u) { return "onclick"; }
+        if (which == 6u) { return "srcdoc"; }
+        if (which == 7u) { return "data-load"; }
+        if (which == 8u) { return "data"; }
+        return input.next_text(12u);
+    }
+}
+
+str pick_prefix(FuzzInput* input) {
+    unsafe {
+        u32 which = input.next_u8();
+        if (which == 0u) { return "javascript:"; }
+        if (which == 1u) { return " \tJava\nScript:"; }
+        if (which == 2u) { return "data:"; }
+        if (which == 3u) { return "data:image/png"; }
+        if (which == 4u) { return "vbscript:"; }
+        return "";
+    }
+}
+
+i8 lower(i8 c) {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+bool is_letter(i8 c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+bool is_name_byte(i8 c) {
+    return is_letter(c) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 58 || c == 46;
+}
+
+unsafe bool same_name(str name, str wanted) {
+    if (name.length != wanted.length) { return false; }
+    for (mut size i = 0u; i < name.length; i = i + 1u) {
+        if (lower(name.data[i]) != wanted.data[i]) { return false; }
+    }
+    return true;
+}
+
+unsafe bool is_url_name(str name) {
+    return same_name(name, "href") || same_name(name, "src") || same_name(name, "action") || same_name(name, "formaction")
+        || same_name(name, "xlink:href") || same_name(name, "poster") || same_name(name, "cite") || same_name(name, "background")
+        || same_name(name, "data") || same_name(name, "codebase") || same_name(name, "manifest") || same_name(name, "ping")
+        || same_name(name, "longdesc") || same_name(name, "lowsrc") || same_name(name, "dynsrc");
+}
+
+// The character an entity of the writer stands for at 'at' (only these six may follow a '&'), and its length.
+unsafe i8 entity(str page, size at, size* length) {
+    str rest = { .data = page.data + at, .length = page.length - at };
+    if (rest.startsWith("&amp;")) { *length = 5u; return 38; }
+    if (rest.startsWith("&lt;")) { *length = 4u; return 60; }
+    if (rest.startsWith("&gt;")) { *length = 4u; return 62; }
+    if (rest.startsWith("&quot;")) { *length = 6u; return 34; }
+    if (rest.startsWith("&#39;")) { *length = 5u; return 39; }
+    if (rest.startsWith("&#96;")) { *length = 5u; return 96; }
+    FuzzCheck.fail("a '&' that is not an entity of the writer");
+    return 0;
+}
+
+// The media type of the URL is 'type' and nothing longer: ';' or ',' ends it.
+unsafe bool is_type(str url, str type) {
+    if (!url.startsWith(type)) { return false; }
+    mut size at = type.length;
+    while (at < url.length && url.data[at] == 32) { at = at + 1u; }
+    return at < url.length && (url.data[at] == 59 || url.data[at] == 44);
+}
+
+// The value as a browser reads a URL: entities decoded, leading spaces and controls and every tab and line break
+// dropped, lower case. Only the start matters.
+unsafe void check_url(str value) {
+    mut i8[32] url;
+    mut size count = 0u;
+    mut size at = 0u;
+    while (at < value.length && count < 31u) {
+        mut i8 c = value.data[at];
+        mut size length = 1u;
+        if (c == 38) { c = entity(value, at, &length); }
+        at = at + length;
+        if (c == 9 || c == 10 || c == 13 || (count == 0u && (u8)c <= (u8)32)) { continue; }
+        url[count] = lower(c);
+        count = count + 1u;
+    }
+    str start = { .data = &url[0], .length = count };
+    if (start.startsWith("javascript:") || start.startsWith("vbscript:")) { FuzzCheck.fail("a URL attribute that runs script"); }
+    if (start.startsWith("data:") && !(is_type(start, "data:image/png") || is_type(start, "data:image/gif")
+            || is_type(start, "data:image/jpeg") || is_type(start, "data:image/webp") || is_type(start, "data:image/avif"))) {
+        FuzzCheck.fail("a data: URL that is not a raster image");
+    }
+}
+
+unsafe size name_end(str page, size at) {
+    mut size end = at;
+    while (end < page.length && is_name_byte(page.data[end])) { end = end + 1u; }
+    return end;
+}
+
+unsafe void check_text(str text) {
+    for (mut size i = 0u; i < text.length; i = i + 1u) {
+        i8 c = text.data[i];
+        if (c == 60 || c == 62) { FuzzCheck.fail("'<' or '>' outside a tag"); }
+        if (c == 38) {
+            mut size length = 0u;
+            entity(text, i, &length);
+        }
+    }
+}
+
+unsafe void check_page(str page) {
+    if (!Utf8.is_valid_text(page)) { FuzzCheck.fail("the page is not UTF-8"); }
+    for (mut size i = 0u; i < page.length; i = i + 1u) {
+        u8 c = (u8)page.data[i];
+        if ((c < (u8)32 && c != (u8)9 && c != (u8)10 && c != (u8)13) || c == (u8)127) { FuzzCheck.fail("a control byte in the page"); }
+    }
+    mut str[64] open;
+    mut size depth = 0u;
+    mut size at = 0u;
+    while (at < page.length) {
+        mut size stop = at;
+        while (stop < page.length && page.data[stop] != 60) { stop = stop + 1u; }
+        str between = { .data = page.data + at, .length = stop - at };
+        check_text(between);
+        if (stop == page.length) { break; }
+        str rest = { .data = page.data + stop, .length = page.length - stop };
+        if (rest.startsWith("<!--[-->") || rest.startsWith("<!--]-->")) {
+            at = stop + 8u;
+            continue;
+        }
+        bool closing = rest.startsWith("</");
+        mut size from = stop + 1u;
+        if (closing) { from = stop + 2u; }
+        mut size end = name_end(page, from);
+        if (end == from || !is_letter(page.data[from])) { FuzzCheck.fail("'<' without a tag name"); }
+        str tag = { .data = page.data + from, .length = end - from };
+        if (closing) {
+            if (depth == 0u || end >= page.length || page.data[end] != 62) { FuzzCheck.fail("a closing tag nothing opened"); }
+            depth = depth - 1u;
+            if (open[depth] != tag) { FuzzCheck.fail("tags that do not balance"); }
+            at = end + 1u;
+            continue;
+        }
+        while (end < page.length && page.data[end] == 32) {
+            size start = end + 1u;
+            size after = name_end(page, start);
+            if (after == start) { FuzzCheck.fail("an attribute without a name"); }
+            str name = { .data = page.data + start, .length = after - start };
+            if (name.length >= 2u && lower(name.data[0]) == 111 && lower(name.data[1]) == 110) { FuzzCheck.fail("an event handler attribute"); }
+            if (same_name(name, "srcdoc")) { FuzzCheck.fail("a srcdoc attribute"); }
+            end = after;
+            if (end + 1u < page.length && page.data[end] == 61) {
+                if (page.data[end + 1u] != 34) { FuzzCheck.fail("an unquoted attribute value"); }
+                mut size close = end + 2u;
+                while (close < page.length && page.data[close] != 34) { close = close + 1u; }
+                if (close == page.length) { FuzzCheck.fail("an attribute value without its end"); }
+                str value = { .data = page.data + end + 2u, .length = close - (end + 2u) };
+                check_text(value);
+                if (is_url_name(name)) { check_url(value); }
+                end = close + 1u;
+            }
+        }
+        if (end >= page.length || page.data[end] != 62) { FuzzCheck.fail("a tag without its end"); }
+        if (!Html.is_void(tag)) {
+            if (depth == 64u) { FuzzCheck.fail("deeper than the tree that was built"); }
+            open[depth] = tag;
+            depth = depth + 1u;
+        }
+        at = end + 1u;
+    }
+    if (depth != 0u) { FuzzCheck.fail("a tag left open"); }
+}
+
+unsafe i32 one(ptr<u8> data, u64 length) {
+    mut FuzzInput input = FuzzInput.of(data, length);
+    bool markers = (input.next_u8() & 1u) != 0u;
+    u32 root = Dom.element("div");
+    // the nodes that take children; the first 'elements' of them in the order made
+    mut u32[24] holders;
+    mut bool[24] element;
+    holders[0] = root;
+    element[0] = true;
+    mut u32 count = 1u;
+    while (input.more()) {
+        u32 operation = input.below(6u);
+        u32 which = input.below(count);
+        u32 target = holders[which];
+        if (operation == 0u) {
+            str value = input.next_text(48u);
+            Dom.append(target, Dom.text(value));
+        } else if (operation == 1u) {
+            str name = pick_name(&input);
+            str prefix = pick_prefix(&input);
+            str tail = input.next_text(48u);
+            mut TextBuffer value = TextBuffer.create();
+            value.append(prefix);
+            value.append(tail);
+            Dom.set_attr(target, name, value.data, value.length);
+            value.release();
+        } else if (count < 24u) {
+            mut u32 child = 0u;
+            if (operation == 2u) {
+                child = Dom.element(pick_tag(&input));
+            } else if (operation == 3u) {
+                child = Dom.fragment();
+            } else if (operation == 4u) {
+                child = Dom.island(input.next_text(16u));
+                Dom.set_props(child, input.next_text(48u));
+            } else {
+                child = Dom.server_slot(input.next_text(16u));
+            }
+            Dom.append(target, child);
+            holders[count] = child;
+            count = count + 1u;
+        }
+    }
+    mut TextBuffer out = Html.render(Node.of(root), markers);
+    check_page(out.view());
+    out.release();
+    Dom.remove(root);
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}
