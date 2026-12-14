@@ -15,6 +15,10 @@
 
 ### Fixed
 
+- `djinnc`: moving a value inside a loop, where the next iteration would move it again, is now error `E5001`. It was
+  accepted, so a value was disposed twice; passing a `fn` parameter on from a `for` in a recursive function crashed in
+  `__djinn_closure_drop` when the closure had captures. A move followed by `return`, `throw`, `break` or an assignment
+  to the variable is still accepted. Code that moved the same value in every iteration no longer compiles.
 - `libs/ui`: the URL filter accepted any `data:` URL that started like a raster image type, so `data:image/png+xml`,
   which a browser reads as XML, reached `href` and `src`. The type now has to end at `;` or `,` (`html` fuzzer).
 - `libs/ui`: parsing a stylesheet leaked the tokens of every selector and each repeated `@layer` name.
