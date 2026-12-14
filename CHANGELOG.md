@@ -14,6 +14,9 @@
 - `libs/ui`: parsing a stylesheet leaked the tokens of every selector and each repeated `@layer` name.
 - `runtime/image`: a PNG ending in a chunk header in its last 8 to 11 bytes passed the check on declared lengths, so
   94 bytes could make `stb_image` allocate 1 GB (`http_upload` fuzzer, #314).
+- `runtime/image`: a 136 byte JPEG claiming 80 million pixels took seconds to decode, as libjpeg fills the missing
+  blocks with grey. A JPEG over 4 million pixels with less than a bit per 8 x 8 block, or with more than 100 scans, is
+  refused (`image_decode` fuzzer, #316, #317, #318).
 - `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create
   lazily, so an input after one that dropped a declaration read freed arena memory. A false positive: `djinnc` itself
   compiles once per process. `Target` now frees the triple LLVM returns, which LeakSanitizer reported there.
