@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-14
+
 ### Fixed
 
 - `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create
