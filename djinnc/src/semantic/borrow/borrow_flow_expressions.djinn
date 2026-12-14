@@ -7,7 +7,8 @@ impl BorrowFlow {
             return (BorrowSet*)0;
         }
         BorrowSet* set = this.visit(node);
-        if (set == null || !this.types.holds_borrow(node.value_type())) {
+        u32 type = node.value_type();
+        if (set == null || (!this.types.holds_borrow(type) && !Types.is_raw_pointer(type))) {
             return (BorrowSet*)0;
         }
         return set;
@@ -21,6 +22,9 @@ impl BorrowFlow {
         BorrowSet* set = this.value(node);
         u32 given = node.value_type();
         BorrowTypes* types = this.types;
+        if (Types.is_raw_pointer(wanted) && !Types.is_raw_pointer(given)) {
+            return (BorrowSet*)0;
+        }
         if (given == wanted || given == 0u || Types.is_pointer(given) || types.is_view(given) || !types.is_view(wanted)) {
             return set;
         }
@@ -50,6 +54,7 @@ impl BorrowFlow {
             case CALL: return this.call(node);
             case CAST: return this.converted(node.first(), node.value_type());
             case STRUCT_INIT: return this.initializer(node);
+            case ARRAY_LITERAL: return this.elements(node);
             case NEW_EXPR: return this.construct(node, node);
             case COND_EXPR:
                 this.value(node.first());
@@ -89,6 +94,17 @@ impl BorrowFlow {
         return this.project(set, BorrowFlow.EVERY, BorrowOrigin.ANY);
     }
 
+    unsafe BorrowSet* elements(Node* node) {
+        u32 type = node.value_type();
+        SymbolTable* symbols = this.symbols;
+        u32 element = Types.is_array(type) ? Types.element(type) : symbols.viewed_element(type);
+        mut BorrowSet* set = (BorrowSet*)0;
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            set = BorrowSet.join(set, this.converted(node.child(i), element));
+        }
+        return this.project(set, BorrowFlow.EVERY, BorrowOrigin.ANY);
+    }
+
     unsafe BorrowSet* let_value(Node* node) {
         i32 mark = this.open.length;
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
@@ -113,7 +129,9 @@ impl BorrowFlow {
             return held;
         }
         if (kind == SymbolKind.IMPLICIT_FIELD) {
-            return this.field_of(this.project(this.receiver(), BorrowFlow.INSIDE, BorrowFlow.EVERY), (FieldInfo*)node.symbol());
+            BorrowSet* receiver = this.receiver();
+            BorrowSet* field = this.field_of(this.project(receiver, BorrowFlow.INSIDE, BorrowFlow.EVERY), (FieldInfo*)node.symbol());
+            return BorrowSet.join(field, this.owned_by((FieldInfo*)node.symbol(), receiver));
         }
         if (kind == SymbolKind.IMPLICIT_GET) {
             PointerList* sets = PointerList.create();
@@ -222,9 +240,20 @@ impl BorrowFlow {
             return (BorrowSet*)0;
         }
         if (Types.is_pointer(base.value_type())) {
-            return this.field_of(this.project(held, BorrowFlow.INSIDE, BorrowFlow.EVERY), (FieldInfo*)node.symbol());
+            BorrowSet* field = this.field_of(this.project(held, BorrowFlow.INSIDE, BorrowFlow.EVERY), (FieldInfo*)node.symbol());
+            return BorrowSet.join(field, this.owned_by((FieldInfo*)node.symbol(), held));
         }
-        return this.field_of(held, (FieldInfo*)node.symbol());
+        return BorrowSet.join(this.field_of(held, (FieldInfo*)node.symbol()), this.owned_by((FieldInfo*)node.symbol(), this.storage(base)));
+    }
+
+    // A pointer or a view in a struct that frees its memory ('array.data') lasts as long as the struct.
+    unsafe BorrowSet* owned_by(FieldInfo* field, BorrowSet* holder) {
+        StructInfo* owner = field.owner;
+        bool points = Types.is_pointer(field.type) || this.types.is_view(field.type);
+        if (!points || owner == null || this.slot_of_field(field) >= 0 || !Ownership.needs_dispose(this.symbols, owner.type_id)) {
+            return (BorrowSet*)0;
+        }
+        return this.project(holder, BorrowOrigin.OUTER, BorrowOrigin.OUTER);
     }
 
     // What one field of a value that borrows 'held' borrows: the entries of its lifetime when the struct names it.
@@ -284,7 +313,14 @@ impl BorrowFlow {
                 continue;
             }
             i32 slot = this.slot_of_field(field);
-            set = BorrowSet.join(set, this.project(this.converted(item.first(), field.type), BorrowFlow.EVERY, slot < 0 ? BorrowOrigin.ANY : slot));
+            bool view = this.types.is_view(node.value_type());
+            // the pointer of a view is raw, and still says what the view looks at
+            BorrowSet* given = view ? this.value(item.first()) : this.converted(item.first(), field.type);
+            if (Types.is_raw_pointer(field.type) && !view) {
+                continue;
+            }
+            i32 placed = view ? BorrowOrigin.OUTER : (slot < 0 ? BorrowOrigin.ANY : slot);
+            set = BorrowSet.join(set, this.project(given, BorrowFlow.EVERY, placed));
         }
         return set;
     }
