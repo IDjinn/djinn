@@ -13,6 +13,10 @@
 
 ### Fixed
 
+- `djinnc`: moving a value inside a loop, where the next iteration would move it again, is now error `E5001`. It was
+  accepted, so a value was disposed twice; passing a `fn` parameter on from a `for` in a recursive function crashed in
+  `__djinn_closure_drop` when the closure had captures. A move followed by `return`, `throw`, `break` or an assignment
+  to the variable is still accepted. Code that moved the same value in every iteration no longer compiles.
 - `runtime/image`: a PNG ending in a chunk header in its last 8 to 11 bytes passed the check on declared lengths, so
   94 bytes could make `stb_image` allocate 1 GB (`http_upload` fuzzer, #314).
 - `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create

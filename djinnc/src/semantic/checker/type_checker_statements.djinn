@@ -14,6 +14,8 @@ impl TypeChecker {
         state.scopes = this.scopes;
         state.loop_depth = this.loop_depth;
         state.switch_depth = this.switch_depth;
+        state.moves = this.moves;
+        this.moves = MoveFlow.create();
         state.unsafe_depth = this.unsafe_depth;
         state.assign_target = this.assign_target;
         state.bindings = symbols.bindings;
@@ -31,6 +33,7 @@ impl TypeChecker {
         this.scopes = state.scopes;
         this.loop_depth = state.loop_depth;
         this.switch_depth = state.switch_depth;
+        this.moves = state.moves;
         this.unsafe_depth = state.unsafe_depth;
         this.assign_target = state.assign_target;
         this.lambda = state.lambda;
@@ -99,7 +102,7 @@ impl TypeChecker {
         info.check_state = 2;
     }
 
-    void check_statement(Node* node) {
+    unsafe void check_statement(Node* node) {
         NodeKind kind = node.kind();
         LocalScopes* scopes = this.scopes;
 
@@ -128,8 +131,10 @@ impl TypeChecker {
                 }
             case RETURN:
                 this.check_return(node);
+                this.leave_path((PointerList*)0);
             case THROW_STMT:
                 this.check_throw(node);
+                this.leave_path((PointerList*)0);
             case ATOMIC_STMT:
                 this.check_region(node);
             case IF:
@@ -137,38 +142,31 @@ impl TypeChecker {
                     this.check_compile_time_if(node);
                 } else {
                     this.check_condition(node.first());
-                    this.check_statement(node.second());
-                    if (node.third() != null) {
-                        this.check_statement(node.third());
-                    }
+                    this.check_branches(node.second(), node.third());
                 }
             case WHILE:
-                this.check_condition(node.first());
-                this.check_loop_body(node.second());
+                this.check_loop(node.first(), (Node*)0, node.second(), (Node*)0);
             case DO_WHILE:
-                this.check_loop_body(node.second());
-                this.check_condition(node.first());
+                this.check_loop((Node*)0, (Node*)0, node.second(), node.first());
             case FOR:
                 i32 mark = scopes.mark();
                 if (node.first() != null) {
                     this.check_statement(node.first());
                 }
-                if (node.second() != null) {
-                    this.check_condition(node.second());
-                }
-                if (node.third() != null) {
-                    this.check_expression(node.third(), 0);
-                }
-                this.check_loop_body(node.fourth());
+                this.check_loop(node.second(), node.third(), node.fourth(), (Node*)0);
                 scopes.reset_to(mark);
             case BREAK:
                 if (this.loop_depth == 0 && this.switch_depth == 0) {
                     this.error_code(node, DiagnosticErrors.INVALID_JUMP, "'break' outside of a loop or switch");
                 }
+                MoveFlow* broken = this.moves;
+                this.leave_path(broken.breaks);
             case CONTINUE:
                 if (this.loop_depth == 0) {
                     this.error_code(node, DiagnosticErrors.INVALID_JUMP, "'continue' outside of a loop");
                 }
+                MoveFlow* continued = this.moves;
+                this.leave_path(continued.continues);
             case SWITCH:
                 this.check_switch(node);
             default:
@@ -232,6 +230,12 @@ impl TypeChecker {
         mut bool has_default = false;
         PointerList* taken = PointerList.create();
         this.switch_depth = this.switch_depth + 1;
+        // Each arm starts from the moves made before the switch, and a 'break' leaves the switch, not the loop around it.
+        MoveFlow* flow = this.moves;
+        PointerList* outer_breaks = flow.breaks;
+        flow.breaks = PointerList.create();
+        PointerList* before = MoveFlow.copy(flow.live);
+        PointerList* after = MoveFlow.copy(flow.live);
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
             Node* arm = node.child(i);
             if (arm.first() == null) {
@@ -272,11 +276,16 @@ impl TypeChecker {
             }
             LocalScopes* scopes = this.scopes;
             i32 mark = scopes.mark();
+            flow.live = MoveFlow.copy(before);
             for (mut i32 j = 0; j < arm.count(); j = j + 1) {
                 this.check_statement(arm.child(j));
             }
+            MoveFlow.join(after, flow.live);
             scopes.reset_to(mark);
         }
+        MoveFlow.join(after, flow.breaks);
+        flow.live = after;
+        flow.breaks = outer_breaks;
         this.switch_depth = this.switch_depth - 1;
     }
 
@@ -294,12 +303,6 @@ impl TypeChecker {
         added.low = low;
         added.high = high;
         taken.push((ptr)added);
-    }
-
-    void check_loop_body(Node* body) {
-        this.loop_depth = this.loop_depth + 1;
-        this.check_statement(body);
-        this.loop_depth = this.loop_depth - 1;
     }
 
     void check_condition(Node* node) {

@@ -51,7 +51,10 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
   fields) or a **Value** (moved: structs implementing `Disposable`, structs with a field that needs disposal, tagged enums,
   `string`).
 - Move semantics: a local moves when returned, assigned to a field/index, used in a struct initializer or passed by value;
-  using a moved variable is an error, assigning re-initializes it. A Value parameter is owned (and disposed) by the callee.
+  using a moved variable is an error, assigning re-initializes it. A move inside a loop of a variable declared outside
+  it is `E5001` when its path can reach the next iteration (`checker/type_checker_loop_moves.djinn`): it is allowed
+  before a `return`, `throw`, `break` of that loop or an assignment to the variable. `fn` values are moved like any
+  Value, so a recursive function cannot pass its `fn` parameter on from a loop. A Value parameter is owned (and disposed) by the callee.
   Extern functions, operators and property accessors borrow their parameters.
 - Unions never dispose their payload. A local moves when used as a variant payload. Moving a name bound by `is` or a
   `switch` arm also moves the matched local (`E5001` on reuse); from a field, element or pointer it is `E5008`.
