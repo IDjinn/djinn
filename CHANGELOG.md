@@ -13,6 +13,8 @@
 - `fuzz/`: targets `html` (the `libs/ui` HTML writer over hostile tags, attributes, texts and island props) and
   `image_url` (the placeholder sent as a `data:` URL, through the image loader).
 
+## [0.14.0] - 2026-12-14
+
 ### Fixed
 
 - `djinnc`: moving a value inside a loop, where the next iteration would move it again, is now error `E5001`. It was
