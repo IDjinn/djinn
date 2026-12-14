@@ -4,6 +4,12 @@
 
 ### Added
 
+- Lint warnings, on the program's own files: a comparison of an expression with itself (`E6015`), `==`/`!=` on floats
+  (`E6016`), a local hiding a member (`E6017`), a pointer that is always `null` where it is dereferenced (`E6018`),
+  `i <= xs.length` guarding `xs[i]` (`E6019`), `&`/`|` on booleans that should short-circuit (`E6020`) and integer
+  `/` or `*` cast to a float (`E6021`). See "Lint warnings and hints" in `GRAMMAR.md`.
+- A `hint` severity, shown by `djinn-lsp`, for two of them: a condition with more than three groups of `&&`/`||`
+  (`E6022`) and a `string` concatenated in a loop (`E6023`).
 - `fuzz/`: targets `html` (the `libs/ui` HTML writer over hostile tags, attributes, texts and island props) and
   `image_url` (the placeholder sent as a `data:` URL, through the image loader).
 
