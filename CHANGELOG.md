@@ -13,7 +13,7 @@
 - `fuzz/`: targets `html` (the `libs/ui` HTML writer over hostile tags, attributes, texts and island props) and
   `image_url` (the placeholder sent as a `data:` URL, through the image loader).
 
-## [0.13.2] - 2026-12-14
+## [0.14.0] - 2026-12-14
 
 ### Fixed
 
