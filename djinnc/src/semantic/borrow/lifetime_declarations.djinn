@@ -1,0 +1,167 @@
+namespace djinnc;
+
+// Checks the lifetimes that declarations write: every name is declared, a type takes as many as it has, and a result that
+// could borrow from more than one parameter says which (MISSING_LIFETIME). Each declaration is checked once, as it is
+// written: a generic one as a template.
+struct LifetimeDeclarations {
+    SymbolTable* symbols;
+    Diagnostics* diagnostics;
+    BorrowTypes* types;
+
+    public static unsafe void check(SymbolTable* symbols, Diagnostics* diagnostics, BorrowTypes* types) {
+        LifetimeDeclarations* check = (LifetimeDeclarations*)Memory.zalloc(sizeof(LifetimeDeclarations));
+        check.symbols = symbols;
+        check.diagnostics = diagnostics;
+        check.types = types;
+        PointerList* structs = symbols.structs;
+        for (mut i32 i = 0; i < structs.length; i = i + 1) {
+            check.structure((StructInfo*)structs.get(i));
+        }
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            check.function((FunctionInfo*)functions.get(i));
+        }
+    }
+
+    unsafe void error(Node* at, i32 code, ptr<i8> message) {
+        Diagnostics* diagnostics = this.diagnostics;
+        diagnostics.error_span(code, at.file_name(), at.line(), at.column(), at.length(), message);
+    }
+
+    unsafe void structure(StructInfo* info) {
+        Node* declaration = info.node;
+        if (declaration == null || declaration.kind() != NodeKind::STRUCT_DECL || info.origin != null || declaration.is_library_interface()) {
+            return;
+        }
+        GenericParams* params = declaration.declared_params();
+        this.bounds(declaration, params);
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i);
+            if (member.kind() == NodeKind::FIELD_DECL) {
+                this.written(member, member.type(), params, info.namespace_id);
+            }
+        }
+    }
+
+    unsafe void function(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (declaration == null || declaration.kind() != NodeKind::FUNCTION || info.is_extern || declaration.is_library_interface()) {
+            return;
+        }
+        bool instance = info.bindings != null || (info.owner != null && info.owner.origin != null);
+        if (instance && !info.is_template) {
+            this.ambiguous_result(info);
+            return;
+        }
+        GenericParams* params = declaration.declared_params();
+        this.bounds(declaration, params);
+        this.written(declaration, declaration.type(), params, info.namespace_id);
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            this.written(declaration.child(i), declaration.child(i).type(), params, info.namespace_id);
+        }
+        this.ambiguous_result(info);
+    }
+
+    // The result of a function with several parameters to borrow from. 'this' wins in a method, and 'unsafe' code is taken
+    // to borrow from all of them.
+    unsafe void ambiguous_result(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (info.is_template || info.is_instance || info.is_unsafe || info.is_async || !declaration.has_feature(LanguageFeature.LIFETIMES)) {
+            return;
+        }
+        TypeRef* result = declaration.type();
+        if (BorrowSignature.has_lifetimes(result) || !BorrowSignature.names_borrow(result) || !this.types.holds_borrow(info.return_type)) {
+            return;
+        }
+        mut i32 sources = 0;
+        IdList* types = info.param_types;
+        for (mut i32 i = 0; i < types.length; i = i + 1) {
+            if (this.types.holds_borrow(types.get(i))) {
+                sources = sources + 1;
+            }
+        }
+        if (sources < 2) {
+            return;
+        }
+        Diagnostics* diagnostics = this.diagnostics;
+        if (info.bindings != null && diagnostics.failed()) {
+            return;
+        }
+        this.error(declaration, DiagnosticErrors.MISSING_LIFETIME,
+            "the result may borrow from more than one parameter: write its lifetime, as in \"str<'a> f<'a>(str<'a> x, str y)\", or 'static when it borrows from none");
+    }
+
+    unsafe void bounds(Node* at, GenericParams* params) {
+        if (params == null) {
+            return;
+        }
+        IdList* pairs = params.outlives;
+        for (mut i32 i = 0; i < pairs.length; i = i + 1) {
+            this.known(at, pairs.get(i), params);
+        }
+    }
+
+    unsafe void known(Node* at, u32 atom, GenericParams* params) {
+        if (Lifetimes.is_reserved(atom)) {
+            return;
+        }
+        if (params != null && (Lifetimes.index_in(params.lifetimes, atom) >= 0 || Lifetimes.index_in(params.outer_lifetimes, atom) >= 0)) {
+            return;
+        }
+        AtomTable* atoms = Atoms.get();
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("lifetime ");
+        message.append(atoms.text(atom));
+        message.append(" is not declared: add it to the parameters of the declaration (\"name<");
+        message.append(atoms.text(atom));
+        message.append(">\")");
+        this.error(at, DiagnosticErrors.INVALID_LIFETIME, message.cstr());
+    }
+
+    unsafe void written(Node* at, TypeRef* type, GenericParams* params, u32 scope) {
+        if (type == null) {
+            return;
+        }
+        IdList* lifetimes = type.lifetimes;
+        if (lifetimes != null) {
+            for (mut i32 i = 0; i < lifetimes.length; i = i + 1) {
+                this.known(at, lifetimes.get(i), params);
+            }
+            if (type.kind == TypeKind.NAMED) {
+                this.counted(at, type, scope);
+            }
+        }
+        if (type.kind == TypeKind.POINTER || type.kind == TypeKind.ARRAY) {
+            this.written(at, type.element, params, scope);
+            return;
+        }
+        if (type.args != null) {
+            for (mut i32 i = 0; i < type.args.length; i = i + 1) {
+                this.written(at, (TypeRef*)type.args.get(i), params, scope);
+            }
+        }
+    }
+
+    unsafe void counted(Node* at, TypeRef* type, u32 scope) {
+        mut i32 takes = 1;
+        if (!BorrowTypes.is_view_name(type.name_atom)) {
+            SymbolTable* symbols = this.symbols;
+            StructInfo* named = symbols.find_struct(type.full_atom, type.name_atom, scope);
+            if (named == null) {
+                return;
+            }
+            IdList* declared = BorrowTypes.lifetimes_of(BorrowTypes.declaration_of(named));
+            takes = declared == null ? 0 : declared.length;
+        }
+        if (takes == type.lifetimes.length) {
+            return;
+        }
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("'");
+        message.append(type.name);
+        message.append("' takes ");
+        message.append_int((i64)takes);
+        message.append(takes == 1 ? " lifetime" : " lifetimes");
+        this.error(at, DiagnosticErrors.INVALID_LIFETIME, message.cstr());
+    }
+}

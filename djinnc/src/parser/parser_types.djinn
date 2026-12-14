@@ -137,6 +137,9 @@ impl Parser {
         }
         while (this.kind_of(this.peek_token(offset)) == TokenKind::STAR) {
             offset = offset + 1;
+            if (this.kind_of(this.peek_token(offset)) == TokenKind::LIFETIME) {
+                offset = offset + 1;
+            }
         }
         while (this.kind_of(this.peek_token(offset)) == TokenKind::LBRACKET) {
             if (this.kind_of(this.peek_token(offset + 1)) == TokenKind::RBRACKET) {
@@ -166,7 +169,10 @@ impl Parser {
         mut bool names_may_be_constants = loose;
         while (true) {
             mut i32 end = 0;
-            if (this.at_value_argument(offset)) {
+            if (this.kind_of(this.peek_token(offset)) == TokenKind::LIFETIME) {
+                names_may_be_constants = true;
+                end = offset + 1;
+            } else if (this.at_value_argument(offset)) {
                 end = this.scan_value_argument(offset);
             } else if (names_may_be_constants && this.kind_of(this.peek_token(offset)) == TokenKind::IDENTIFIER
                 && !this.is_type_start(this.peek_token(offset)) && !this.is_qualified_start(offset)) {
@@ -221,8 +227,13 @@ impl Parser {
 
     bool scan_generic_head(i32 less) {
         mut i32 offset = less + 1;
-        while (this.kind_of(this.peek_token(offset)) == TokenKind::IDENTIFIER) {
+        while (this.kind_of(this.peek_token(offset)) == TokenKind::IDENTIFIER || this.kind_of(this.peek_token(offset)) == TokenKind::LIFETIME) {
+            bool lifetime = this.kind_of(this.peek_token(offset)) == TokenKind::LIFETIME;
             offset = offset + 1;
+            if (lifetime && (this.kind_of(this.peek_token(offset)) == TokenKind::COLON || this.kind_of(this.peek_token(offset)) == TokenKind::PLUS)) {
+                offset = offset + 1;
+                continue;
+            }
             if (this.kind_of(this.peek_token(offset)) == TokenKind::COMMA) {
                 offset = offset + 1;
             }
@@ -307,6 +318,28 @@ impl Parser {
 
     PointerList* parse_type_arguments() {
         this.expect(TokenKind::LESS, "expected '<'");
+        return this.parse_argument_list();
+    }
+
+    // "<'a>" and "<'a, T>": the lifetimes come before the types and are kept apart from them.
+    unsafe void parse_named_arguments(TypeRef* type) {
+        this.expect(TokenKind::LESS, "expected '<'");
+        while (this.check(TokenKind::LIFETIME)) {
+            type.add_lifetime(this.atom_of(this.advance()));
+            if (this.match(TokenKind::COMMA)) {
+                continue;
+            }
+            if (this.match(TokenKind::GREATER_GREATER)) {
+                this.half_greater = true;
+                return;
+            }
+            this.expect(TokenKind::GREATER, "expected '>' after the lifetime arguments");
+            return;
+        }
+        type.args = this.parse_argument_list();
+    }
+
+    PointerList* parse_argument_list() {
         PointerList* args = PointerList.create();
         while (!this.failed) {
             args.push((ptr)this.parse_template_argument());
@@ -334,6 +367,12 @@ impl Parser {
         IdList* names = params.names;
         PointerList* value_types = params.value_types;
         this.expect(TokenKind::LESS, "expected '<'");
+        params.lifetimes_token = this.current();
+        while (this.check(TokenKind::LIFETIME) && !this.failed) {
+            if (this.parse_lifetime_parameter(params)) {
+                return params;
+            }
+        }
         while (!this.failed) {
             mut TypeRef* value_type = (TypeRef*)0;
             if (this.check(TokenKind::IDENTIFIER) && this.kind_of(this.peek_token(1)) == TokenKind::IDENTIFIER) {
@@ -358,6 +397,43 @@ impl Parser {
         return params;
     }
 
+    // One of "'a" and "'a : 'b + 'c"; true when the list ended with it.
+    unsafe bool parse_lifetime_parameter(GenericParams* params) {
+        i32 token = this.advance();
+        u32 atom = this.atom_of(token);
+        if (Lifetimes.is_reserved(atom)) {
+            this.diagnostics.error(DiagnosticErrors.INVALID_LIFETIME, this.line_of(token), this.column_of(token), "'static and '_ cannot be declared as lifetime parameters");
+        } else if (Lifetimes.index_in(params.lifetimes, atom) >= 0) {
+            this.diagnostics.error(DiagnosticErrors.INVALID_LIFETIME, this.line_of(token), this.column_of(token), "lifetime is already declared");
+        }
+        IdList* lifetimes = params.lifetimes;
+        lifetimes.push(atom);
+        if (this.match(TokenKind::COLON)) {
+            this.parse_outlives(params, atom, false);
+        }
+        if (this.match(TokenKind::COMMA)) {
+            return false;
+        }
+        this.expect(TokenKind::GREATER, "expected '>' after the lifetime parameters");
+        return true;
+    }
+
+    // What follows "'a :", in a parameter list (where a ',' starts the next parameter) or in a 'where'.
+    unsafe void parse_outlives(GenericParams* params, u32 longer, bool in_where) {
+        IdList* outlives = params.outlives;
+        while (!this.failed) {
+            i32 token = this.expect(TokenKind::LIFETIME, "expected a lifetime after ':'");
+            if (this.failed) {
+                return;
+            }
+            outlives.push(longer);
+            outlives.push(this.atom_of(token));
+            if (!this.match(TokenKind::PLUS) && !(in_where && this.match(TokenKind::COMMA))) {
+                return;
+            }
+        }
+    }
+
     // An interface, or 'new(i32, str)': the type argument has a constructor taking those types ('new()': a default one).
     unsafe TypeRef* parse_bound() {
         if (!this.match(TokenKind::NEW)) {
@@ -377,8 +453,32 @@ impl Parser {
         return constraint;
     }
 
+    // A member knows the lifetimes of the struct around it, by position.
+    void attach_outer_lifetimes(Node* function) {
+        IdList* outer = this.outer_lifetimes;
+        if (outer == null || outer.length == 0) {
+            return;
+        }
+        mut GenericParams* params = function.declared_params();
+        if (params == null) {
+            params = GenericParams.create();
+            params.lifetimes_token = this.current();
+            function.set_generics(params);
+        }
+        params.outer_lifetimes = this.outer_lifetimes;
+    }
+
     void parse_where_clauses(GenericParams* params) {
         while (this.match(TokenKind::WHERE)) {
+            if (this.check(TokenKind::LIFETIME)) {
+                u32 longer = this.atom_of(this.advance());
+                this.expect(TokenKind::COLON, "expected ':' after the constrained lifetime");
+                this.parse_outlives(params, longer, true);
+                if (this.check(TokenKind::SEMICOLON) && this.kind_of(this.peek_token(1)) == TokenKind::WHERE) {
+                    this.advance();
+                }
+                continue;
+            }
             i32 token = this.expect(TokenKind::IDENTIFIER, "expected a type parameter after 'where'");
             if (this.kind_of(token) != TokenKind::IDENTIFIER) {
                 return;
@@ -478,11 +578,14 @@ impl Parser {
         }
 
         if (this.check(TokenKind::LESS) && base.kind == TypeKind.NAMED) {
-            base.args = this.parse_type_arguments();
+            this.parse_named_arguments(base);
         }
 
         while (this.match(TokenKind::STAR)) {
             base = TypeRef.pointer_to(base);
+            if (this.check(TokenKind::LIFETIME)) {
+                base.add_lifetime(this.atom_of(this.advance()));
+            }
         }
 
         while (this.check(TokenKind::LBRACKET)) {

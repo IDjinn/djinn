@@ -1,0 +1,146 @@
+namespace djinnc;
+
+// The signature of the function being checked: what its parameters borrow on entry, and what it may return.
+impl BorrowFlow {
+    unsafe BorrowSet* receiver_borrows(FunctionInfo* info) {
+        u32 type = info.this_variable.type;
+        mut BorrowSet* set = this.origin((BorrowSet*)0, BorrowOrigin.PARAMETER, BorrowOrigin.OUTER, (LocalVariable*)0, 0u, 0);
+        GenericParams* params = BorrowSignature.params_of(info);
+        if (params != null && params.outer_lifetimes != null) {
+            IdList* outer = params.outer_lifetimes;
+            for (mut i32 i = 0; i < outer.length; i = i + 1) {
+                set = this.lifetime(set, outer.get(i), BorrowOrigin.SLOT + i, 0);
+            }
+            return set;
+        }
+        if (!Types.is_pointer(type) || this.types.holds_borrow(Types.element(type))) {
+            set = this.lifetime(set, 0u, BorrowOrigin.ANY, 0);
+        }
+        return set;
+    }
+
+    // The entry of a written lifetime, or of the parameter itself when none is written (atom 0) or it is "'_".
+    unsafe BorrowSet* lifetime(BorrowSet* set, u32 atom, i32 slot, i32 index) {
+        if (atom == Lifetimes.static_atom()) {
+            return set;
+        }
+        if (atom == 0u || Lifetimes.is_reserved(atom)) {
+            return this.origin(set, BorrowOrigin.PARAMETER, slot, (LocalVariable*)0, 0u, index);
+        }
+        return this.origin(set, BorrowOrigin.NAMED, slot, (LocalVariable*)0, atom, 0);
+    }
+
+    unsafe BorrowSet* parameter_borrows(TypeRef* written, u32 type, i32 index) {
+        mut BorrowSet* set = (BorrowSet*)0;
+        if (!this.types.holds_borrow(type)) {
+            return set;
+        }
+        if (written == null) {
+            return this.lifetime(set, 0u, BorrowOrigin.ANY, index);
+        }
+        IdList* lifetimes = written.lifetimes;
+        if (Types.is_pointer(type) && written.kind == TypeKind.POINTER) {
+            set = this.lifetime(set, lifetimes == null ? 0u : lifetimes.get(0), BorrowOrigin.OUTER, index);
+            return BorrowSet.join(set, this.behind_pointer(this.parameter_borrows(written.element, Types.element(type), index)));
+        }
+        bool view = this.types.is_view(type);
+        if (lifetimes == null) {
+            set = this.lifetime(set, 0u, view ? BorrowOrigin.OUTER : BorrowOrigin.ANY, index);
+        } else {
+            for (mut i32 i = 0; i < lifetimes.length; i = i + 1) {
+                set = this.lifetime(set, lifetimes.get(i), view ? BorrowOrigin.OUTER : BorrowOrigin.SLOT + i, index);
+            }
+        }
+        if (written.args == null) {
+            return set;
+        }
+        for (mut i32 i = 0; i < written.args.length; i = i + 1) {
+            IdList* nested = IdList.create();
+            BorrowSignature.collect((TypeRef*)written.args.get(i), nested);
+            if (nested.length == 0) {
+                nested.push(0u);
+            }
+            for (mut i32 n = 0; n < nested.length; n = n + 1) {
+                set = this.lifetime(set, nested.get(n), BorrowOrigin.ANY, index);
+            }
+        }
+        return set;
+    }
+
+    unsafe void check_returned_lifetimes(Node* value, BorrowSet* set) {
+        FunctionInfo* info = this.function;
+        if (set == null || info.is_lambda || info.is_async) {
+            return;
+        }
+        TypeRef* written = info.node.type();
+        IdList* names = IdList.create();
+        BorrowSignature.collect(written, names);
+        if (names.length == 0 && (info.is_unsafe || BorrowSignature.is_type_parameter(info, written))) {
+            return;
+        }
+        GenericParams* params = BorrowSignature.params_of(info);
+        i32 source = this.elided_source(info);
+        if (names.length == 0 && source < 0) {
+            return;
+        }
+        for (mut i32 i = 0; i < this.origins.length; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins.get(i);
+            if (!BorrowSet.has(set, i) || entry.is_local()) {
+                continue;
+            }
+            bool fits = names.length == 0 ? this.fits_elided(entry, source, info) : BorrowFlow.fits_named(entry, names, params);
+            if (!fits) {
+                this.report_mismatch(value, entry, info);
+                return;
+            }
+        }
+    }
+
+    unsafe bool fits_elided(BorrowOrigin* entry, i32 source, FunctionInfo* info) {
+        if (entry.kind == BorrowOrigin.PARAMETER) {
+            return entry.index == source;
+        }
+        GenericParams* params = BorrowSignature.params_of(info);
+        if (info.is_instance) {
+            return params != null && Lifetimes.index_in(params.outer_lifetimes, entry.atom) >= 0;
+        }
+        return BorrowSignature.holds_inside(this.written_parameter(info, source), entry.atom);
+    }
+
+    static unsafe bool fits_named(BorrowOrigin* entry, IdList* names, GenericParams* params) {
+        if (entry.kind == BorrowOrigin.PARAMETER) {
+            return false;
+        }
+        i32 place = entry.slot - BorrowOrigin.SLOT;
+        if (place >= 0 && place < names.length) {
+            return BorrowSignature.outlives(params, entry.atom, names.get(place), 0);
+        }
+        for (mut i32 i = 0; i < names.length; i = i + 1) {
+            if (BorrowSignature.outlives(params, entry.atom, names.get(i), 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void report_mismatch(Node* value, BorrowOrigin* entry, FunctionInfo* info) {
+        AtomTable* atoms = Atoms.get();
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("the returned value borrows ");
+        if (entry.kind == BorrowOrigin.NAMED) {
+            message.append("for ");
+            message.append(atoms.text(entry.atom));
+        } else {
+            i32 at = info.is_instance ? entry.index - 1 : entry.index;
+            message.append("'");
+            if (at < 0) {
+                message.append("this");
+            } else {
+                message.append(info.node.child(at).text());
+            }
+            message.append("'");
+        }
+        message.append(", and the lifetime of the result does not allow it");
+        this.error(value, DiagnosticErrors.LIFETIME_MISMATCH, message.cstr());
+    }
+}
