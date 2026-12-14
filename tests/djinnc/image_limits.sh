@@ -2,7 +2,7 @@
 # The runtime's image decoders on hostile input: a PNG whose chunk declares more bytes than the file has is refused
 # before stb_image allocates what the chunk claims (#300: 66 bytes asked for 512 MB; #314: the same from a
 # header in the last 11 bytes), a JPEG far larger than its bytes can cover or with endless scans is refused (#316,
-# #317, #318: 136 bytes, 80M pixels), and valid pictures still decode.
+# #317, #318: 136 bytes, 80M pixels; #329: the same arithmetic coded), and valid pictures still decode.
 # Every allocation of the runtime is measured through the linker's --wrap, so this runs on Linux.
 set -eu
 compiler="${1:?usage: image_limits.sh <djinnc> <runtime lib> [runtime dir]}"
@@ -84,6 +84,17 @@ static size_t grey_jpeg(uint8_t* out, int side, int scans, size_t data)
     return n;
 }
 
+// 64000 x 1267 grey, progressive and arithmetic coded: the frame of another decoder than the Huffman one below, with the
+// same price for the missing blocks (found by the image_decode fuzzer, #329)
+static const uint8_t claims_81m_pixels_arithmetic[] = {
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00, 0x48, 0x48, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x24, 0x80, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x24, 0x80, 0x24, 0x80, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, 0x49, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xca, 0x00, 0x0b, 0x08, 0x04, 0xf3, 0xfa, 0x00, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xda,
+    0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x56, 0x50, 0x34, 0x4c, 0x31, 0x10};
+
 static int jpeg_limits(void)
 {
     static uint8_t file[16384];
@@ -95,6 +106,13 @@ static int jpeg_limits(void)
         || djinn_image_decode(file, size, 64, 64, &width, &height) != NULL || largest > ((size_t)1 << 20)) {
         puts("the JPEG far larger than its bytes was accepted");
         return 8;
+    }
+    largest = 0;
+    if (djinn_image_probe(claims_81m_pixels_arithmetic, sizeof claims_81m_pixels_arithmetic, &width, &height, &orientation) != DJINN_IMAGE_UNKNOWN
+        || djinn_image_decode(claims_81m_pixels_arithmetic, sizeof claims_81m_pixels_arithmetic, 64, 64, &width, &height) != NULL
+        || largest > ((size_t)1 << 20)) {
+        puts("the arithmetic coded JPEG far larger than its bytes was accepted");
+        return 12;
     }
     // 2048 x 2048 (over the size any file may claim) with its 65536 blocks in 8192 bytes
     size = grey_jpeg(file, 2048, 1, 8192);
