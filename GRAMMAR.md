@@ -318,6 +318,24 @@ what it can show: an operation written in the function, or one that every call o
 proof that the promise holds (aliases kept in locals, function values, interface calls and code of libraries are not
 followed).
 
+### Lint warnings and hints
+
+Code that compiles and is probably not what was meant. They report on the program's own files (not the core library,
+dependencies or code a macro produced) and never change what is generated. A hint is about how the code is written; its
+JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; the rules here are adapted to Djinn.
+
+| Code | Reports | Not reported |
+|---|---|---|
+| [`E6015`](https://codeql.github.com/codeql-query-help/csharp/cs-comparison-of-identical-expressions/) | `==`, `!=`, `<`, ... between an expression and itself | `x != x` on a float (the NaN test); calls and properties |
+| [`E6016`](https://codeql.github.com/codeql-query-help/csharp/cs-equality-on-floats/) | `==` or `!=` on floating point values | against `null` |
+| [`E6017`](https://codeql.github.com/codeql-query-help/csharp/cs-local-shadows-member/) | a local or parameter named like a field, constant or property of the method's struct | a method that also writes `this.name`; constructor parameters |
+| [`E6018`](https://codeql.github.com/codeql-query-help/csharp/cs-dereferenced-value-is-always-null/) | a local pointer dereferenced where it is `null` on every path (`p == null && p!.x > 0`) | a pointer that may have been assigned, or whose address is taken |
+| [`E6019`](https://codeql.github.com/codeql-query-help/csharp/cs-index-out-of-bounds/) | `i <= xs.length` (or `.count`) guarding `xs[i]` | when `i` is also compared another way, or changed before the access |
+| [`E6020`](https://codeql.github.com/codeql-query-help/csharp/cs-non-short-circuit/) | `&` or <code>&#124;</code> between booleans whose right side reads a member or element, or calls | `a &= f()`; a right side that takes an address |
+| [`E6021`](https://codeql.github.com/codeql-query-help/csharp/cs-loss-of-precision/) | an integer `/` or `*` cast to a float: `(f64)(a / b)` | constants with an exact result; `*` with an overflow suffix |
+| [`E6022`](https://codeql.github.com/codeql-query-help/csharp/cs-complex-condition/) (hint) | a condition with more than three groups of `&&` and <code>&#124;&#124;</code> (a run of one counts once) | |
+| [`E6023`](https://codeql.github.com/codeql-query-help/csharp/cs-string-concatenation-in-loop/) (hint) | a `string` that is appended to itself in a loop | a string declared inside that loop |
+
 ### Native errors (`[NativeError]`)
 
 `[NativeError(detect = <condition on result>, capture = errno | last_error | return_code)]` on an `extern "C"` function

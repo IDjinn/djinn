@@ -20,6 +20,14 @@
 // A larger image is refused before any pixel memory is allocated (about 400 MB of RGBA).
 #define DJINN_IMAGE_MAX_PIXELS ((int64_t)100000000)
 
+// libjpeg fills the blocks a file is missing with grey, so a 136 byte header that claims 80M pixels costs as much as a
+// real photo of that size. A Huffman coded file spends at least a bit on every 8 x 8 block: above this many pixels a JPEG
+// with less than that is refused (a smaller one still decodes truncated, which a partial download can use).
+#define DJINN_IMAGE_JPEG_ANY_SIZE_PIXELS ((int64_t)4000000)
+
+// A progressive file takes about ten scans; each one walks every block again, and a scan can be a few bytes long.
+#define DJINN_IMAGE_JPEG_MAX_SCANS 100
+
 static int is_png(const uint8_t* d, size_t n)
 {
     static const uint8_t magic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
@@ -27,15 +35,15 @@ static int is_png(const uint8_t* d, size_t n)
 }
 
 // stb_image sizes its IDAT buffer from the length a chunk declares before it reads the chunk, so 68 bytes that claim a
-// 512 MB chunk cost 512 MB. Every chunk up to IEND has to fit in the bytes that are there (a truncated file fails in stb
-// all the same).
+// 512 MB chunk cost 512 MB. The data of every chunk header up to IEND has to be there, the last one too: 8 bytes of
+// length and type are all stb needs to believe it (a truncated file fails in stb all the same).
 static int png_chunks_fit(const uint8_t* d, size_t n)
 {
     size_t at = 8;
-    while (n - at >= 12) {
+    while (n - at >= 8) {
         uint32_t length = ((uint32_t)d[at] << 24) | ((uint32_t)d[at + 1] << 16) | ((uint32_t)d[at + 2] << 8) | d[at + 3];
-        if (length > n - at - 12) return 0;
-        if (memcmp(d + at + 4, "IEND", 4) == 0) return 1;
+        if (length > n - at - 8) return 0;
+        if (memcmp(d + at + 4, "IEND", 4) == 0 || n - at - 8 - length < 4) return 1; // the end, or a cut off CRC
         at += 12 + (size_t)length;
     }
     return 1;
@@ -86,6 +94,18 @@ static void jpeg_fail(j_common_ptr cinfo) { longjmp(((jpeg_failure*)cinfo->err)-
 
 static void jpeg_quiet(j_common_ptr cinfo, int level) { (void)cinfo; (void)level; }
 
+static void jpeg_limit_scans(j_common_ptr cinfo)
+{
+    if (((j_decompress_ptr)cinfo)->input_scan_number > DJINN_IMAGE_JPEG_MAX_SCANS) jpeg_fail(cinfo);
+}
+
+static int jpeg_data_covers(size_t size, int w, int h)
+{
+    if ((int64_t)w * h <= DJINN_IMAGE_JPEG_ANY_SIZE_PIXELS) return 1;
+    int64_t blocks = (int64_t)((w + 7) / 8) * ((h + 7) / 8);
+    return (uint64_t)size >= (uint64_t)(blocks / 8);
+}
+
 static int probe_jpeg(const uint8_t* data, size_t size, int* width, int* height, int* orientation)
 {
     struct jpeg_decompress_struct cinfo;
@@ -122,7 +142,7 @@ int djinn_image_probe(const uint8_t* data, size_t size, int* width, int* height,
         int comp;
         if (png_chunks_fit(data, size) && stbi_info_from_memory(data, (int)size, &w, &h, &comp)) format = DJINN_IMAGE_PNG;
     } else if (is_jpeg(data, size)) {
-        if (probe_jpeg(data, size, &w, &h, &o)) format = DJINN_IMAGE_JPEG;
+        if (probe_jpeg(data, size, &w, &h, &o) && jpeg_data_covers(size, w, h)) format = DJINN_IMAGE_JPEG;
     } else if (is_webp(data, size)) {
         if (WebPGetInfo(data, size, &w, &h)) format = DJINN_IMAGE_WEBP;
     }
@@ -188,6 +208,8 @@ static uint8_t* decode_jpeg(const uint8_t* data, size_t size, int max_w, int max
         return NULL;
     }
     jpeg_create_decompress(&cinfo);
+    struct jpeg_progress_mgr progress = {.progress_monitor = jpeg_limit_scans};
+    cinfo.progress = &progress;
     jpeg_mem_src(&cinfo, data, (unsigned long)size);
     jpeg_read_header(&cinfo, TRUE);
     if (cinfo.data_precision != 8) jpeg_fail((j_common_ptr)&cinfo);

@@ -2,10 +2,33 @@
 
 ## [Unreleased]
 
+### Added
+
+- Lint warnings, on the program's own files: a comparison of an expression with itself (`E6015`), `==`/`!=` on floats
+  (`E6016`), a local hiding a member (`E6017`), a pointer that is always `null` where it is dereferenced (`E6018`),
+  `i <= xs.length` guarding `xs[i]` (`E6019`), `&`/`|` on booleans that should short-circuit (`E6020`) and integer
+  `/` or `*` cast to a float (`E6021`). See "Lint warnings and hints" in `GRAMMAR.md`.
+- A `hint` severity, shown by `djinn-lsp`, for two of them: a condition with more than three groups of `&&`/`||`
+  (`E6022`) and a `string` concatenated in a loop (`E6023`).
+- `fuzz/`: targets `html` (the `libs/ui` HTML writer over hostile tags, attributes, texts and island props) and
+  `image_url` (the placeholder sent as a `data:` URL, through the image loader).
+
 ## [0.13.2] - 2026-12-14
 
 ### Fixed
 
+- `djinnc`: moving a value inside a loop, where the next iteration would move it again, is now error `E5001`. It was
+  accepted, so a value was disposed twice; passing a `fn` parameter on from a `for` in a recursive function crashed in
+  `__djinn_closure_drop` when the closure had captures. A move followed by `return`, `throw`, `break` or an assignment
+  to the variable is still accepted. Code that moved the same value in every iteration no longer compiles.
+- `libs/ui`: the URL filter accepted any `data:` URL that started like a raster image type, so `data:image/png+xml`,
+  which a browser reads as XML, reached `href` and `src`. The type now has to end at `;` or `,` (`html` fuzzer).
+- `libs/ui`: parsing a stylesheet leaked the tokens of every selector and each repeated `@layer` name.
+- `runtime/image`: a PNG ending in a chunk header in its last 8 to 11 bytes passed the check on declared lengths, so
+  94 bytes could make `stb_image` allocate 1 GB (`http_upload` fuzzer, #314).
+- `runtime/image`: a 136 byte JPEG claiming 80 million pixels took seconds to decode, as libjpeg fills the missing
+  blocks with grey. A JPEG over 4 million pixels with less than a bit per 8 x 8 block, or with more than 100 scans, is
+  refused (`image_decode` fuzzer, #316, #317, #318).
 - `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create
   lazily, so an input after one that dropped a declaration read freed arena memory. A false positive: `djinnc` itself
   compiles once per process. `Target` now frees the triple LLVM returns, which LeakSanitizer reported there.

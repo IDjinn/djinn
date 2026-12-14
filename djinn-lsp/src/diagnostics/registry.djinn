@@ -1,21 +1,94 @@
 namespace djinnc;
 
-// Every diagnostic rule lives in its own file under src/diagnostics/rules and is a struct with
-// `static unsafe void check(DiagContext* context)`.
+// Every diagnostic rule lives in its own file under src/diagnostics/rules. A rule says what it looks at, a node kind,
+// a word of the code or the whole file, and the one loop below calls it, in the shape of the compiler's lint visitor.
 //
 // To add a diagnostic:
 //   1. create src/diagnostics/rules/<name>.djinn (copy rules/unclosed_bracket.djinn)
-//   2. add its `check` call to `Diagnostics.run` below
-// Each rule should check `context.expired()` in its loops (the budget is 250 ms for all of them).
+//   2. add it to `Diagnostics.rules` below
+// A rule with a loop of its own should check `context.expired()` in it (the budget is 250 ms for all of them).
 // Nothing else changes: the publisher, the server and the `lint-disable` handling see only the findings.
+struct DiagRule {
+    i32 shape;
+    i32 kind;
+    ptr<i8> word;
+    fn(DiagContext*, AstNode*) -> void node_check;
+    fn(DiagContext*, i32) -> void word_check;
+    fn(DiagContext*) -> void file_check;
+
+    static const i32 NODES = 0;
+    static const i32 WORDS = 1;
+    static const i32 FILE = 2;
+
+    static unsafe DiagRule* create(i32 shape) {
+        DiagRule* rule = (DiagRule*)Memory.zalloc(sizeof(DiagRule));
+        rule.shape = shape;
+        return rule;
+    }
+
+    // Called for every node of the kind.
+    public static unsafe DiagRule* on(i32 kind, fn(DiagContext*, AstNode*) -> void check) {
+        DiagRule* rule = DiagRule.create(DiagRule.NODES);
+        rule.kind = kind;
+        rule.node_check = check;
+        return rule;
+    }
+
+    // Called with the code token index of every use of the word.
+    public static unsafe DiagRule* on_word(ptr<i8> word, fn(DiagContext*, i32) -> void check) {
+        DiagRule* rule = DiagRule.create(DiagRule.WORDS);
+        rule.word = word;
+        rule.word_check = check;
+        return rule;
+    }
+
+    // Called once.
+    public static unsafe DiagRule* on_file(fn(DiagContext*) -> void check) {
+        DiagRule* rule = DiagRule.create(DiagRule.FILE);
+        rule.file_check = check;
+        return rule;
+    }
+
+    unsafe void run(DiagContext* context) {
+        if (this.shape == DiagRule.NODES) {
+            PointerList* nodes = context.ast.of_kind(this.kind);
+            for (mut i32 i = 0; i < nodes.length && !context.expired(); i = i + 1) {
+                this.node_check(context, (AstNode*)nodes.get(i));
+            }
+        } else if (this.shape == DiagRule.WORDS) {
+            Unit* u = context.unit;
+            for (mut i32 c = 0; c < u.code_count && !context.expired(); c = c + 1) {
+                if (u.is_word(c, this.word)) {
+                    this.word_check(context, c);
+                }
+            }
+        } else {
+            this.file_check(context);
+        }
+    }
+}
+
 struct Diagnostics {
+    // The rules, in the order they report.
+    static unsafe TypedList<DiagRule*> rules() {
+        TypedList<DiagRule*> rules = { .items = PointerList.create() };
+        rules.add(DiagRule.on(AstKind.UNTERMINATED, (context, node) => UnterminatedLiteralRule.check(context, node)));
+        rules.add(DiagRule.on(AstKind.UNCLOSED_BRACKET, (context, node) => UnclosedBracketRule.check(context, node)));
+        rules.add(DiagRule.on(AstKind.UNMATCHED_BRACKET, (context, node) => UnmatchedBracketRule.check(context, node)));
+        rules.add(DiagRule.on_file((context) => EmbeddedLanguageRule.check(context)));
+        rules.add(DiagRule.on_word("return", (context, c) => ComparisonChainRule.check(context, c)));
+        rules.add(DiagRule.on_file((context) => DocumentationRule.check(context)));
+        return rules;
+    }
+
     static unsafe void run(DiagContext* context) {
-        if (Diagnostics.go(context)) { UnterminatedLiteralRule.check(context); }
-        if (Diagnostics.go(context)) { UnclosedBracketRule.check(context); }
-        if (Diagnostics.go(context)) { UnmatchedBracketRule.check(context); }
-        if (Diagnostics.go(context)) { EmbeddedLanguageRule.check(context); }
-        if (Diagnostics.go(context)) { ComparisonChainRule.check(context); }
-        if (Diagnostics.go(context)) { DocumentationRule.check(context); }
+        TypedList<DiagRule*> rules = Diagnostics.rules();
+        for (mut i32 i = 0; i < rules.count(); i = i + 1) {
+            if (Diagnostics.go(context)) {
+                DiagRule* rule = rules.at(i);
+                rule.run(context);
+            }
+        }
     }
 
     // The rules share a time budget so that a slow or looping one cannot freeze the server: past the deadline the

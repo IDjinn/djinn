@@ -1,0 +1,312 @@
+namespace djinnc;
+
+// W6018: dereferencing a pointer that is null on every path that reaches the place. Only local pointers whose address
+// is never taken are followed; whatever is not understood makes a pointer unknown, never null.
+struct LintNull {
+    LintWarnings* lint;
+    // names of the pointers whose address is taken somewhere in the function
+    U32Map* escaped;
+
+    static unsafe bool is_pointer_local(Node* node) {
+        if (node == null || node.kind() != NodeKind::IDENTIFIER || node.symbol_kind() != SymbolKind.LOCAL || node.value_type() == 0) {
+            return false;
+        }
+        return Types.is_pointer(node.value_type()) && LintWarnings.is_variable(node);
+    }
+
+    static unsafe void find_escapes(Node* node, U32Map* escaped) {
+        if (node.kind() == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND) {
+            Node* operand = node.first();
+            if (operand.kind() == NodeKind::IDENTIFIER) {
+                escaped.put(operand.name(), 1);
+            }
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            LintNull.find_escapes((Node*)found.get(i), escaped);
+        }
+    }
+
+    public static unsafe void run(LintWarnings* lint, Node* declaration) {
+        LintNull* analysis = (LintNull*)Memory.zalloc(sizeof(LintNull));
+        analysis.lint = lint;
+        analysis.escaped = U32Map.create(Memory.arena(), 8);
+        LintNull.find_escapes(declaration.first(), analysis.escaped);
+        NullState* state = NullState.create();
+        analysis.statement(declaration.first(), state);
+    }
+
+    unsafe void set(NullState* state, u32 name, bool is_null) {
+        U32Map* escaped = this.escaped;
+        if (is_null && !escaped.contains(name)) {
+            state.add(name);
+        } else {
+            state.remove(name);
+        }
+    }
+
+    // Everything 'node' may write becomes unknown.
+    unsafe void forget_writes(Node* node, NullState* state) {
+        if (node.kind() == NodeKind::ASSIGN || node.kind() == NodeKind::VAR_DECL) {
+            if (node.kind() == NodeKind::VAR_DECL) {
+                state.remove(node.name());
+            } else if (node.first().kind() == NodeKind::IDENTIFIER) {
+                state.remove(node.first().name());
+            }
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            this.forget_writes((Node*)found.get(i), state);
+        }
+    }
+
+    static unsafe bool is_null(Node* node) {
+        if (node.kind() == NodeKind::CAST) {
+            return LintNull.is_null(node.first());
+        }
+        return node.kind() == NodeKind::NULL_LITERAL;
+    }
+
+    // What holds when 'condition' came out as 'truth'.
+    unsafe void assume(NullState* state, Node* condition, bool truth) {
+        if (condition.kind() == NodeKind::UNARY && condition.op_kind() == TokenKind::BANG) {
+            this.assume(state, condition.first(), !truth);
+            return;
+        }
+        if (condition.kind() != NodeKind::BINARY) {
+            return;
+        }
+        TokenKind op = condition.op_kind();
+        if ((op == TokenKind::AND_AND && truth) || (op == TokenKind::OR_OR && !truth)) {
+            this.assume(state, condition.first(), truth);
+            this.assume(state, condition.second(), truth);
+            return;
+        }
+        if (op != TokenKind::EQUAL_EQUAL && op != TokenKind::BANG_EQUAL) {
+            return;
+        }
+        mut Node* pointer = condition.first();
+        mut Node* other = condition.second();
+        if (LintNull.is_null(pointer)) {
+            pointer = condition.second();
+            other = condition.first();
+        }
+        if (LintNull.is_null(other) && LintNull.is_pointer_local(pointer)) {
+            this.set(state, pointer.name(), (op == TokenKind::EQUAL_EQUAL) == truth);
+        }
+    }
+
+    unsafe void dereference(Node* pointer, NullState* state) {
+        if (!LintNull.is_pointer_local(pointer) || !state.contains(pointer.name())) {
+            return;
+        }
+        LintWarnings* lint = this.lint;
+        lint.report(pointer, DiagnosticWarnings.ALWAYS_NULL_DEREFERENCE,
+            LintWarnings.named_message("'", pointer.text(), "' is always null here, so this dereference always fails"));
+        // one report is enough for this path
+        state.remove(pointer.name());
+    }
+
+    unsafe void expression(Node* node, NullState* state) {
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA) {
+            return;
+        }
+        if (kind == NodeKind::BINARY && (node.op_kind() == TokenKind::AND_AND || node.op_kind() == TokenKind::OR_OR)) {
+            this.expression(node.first(), state);
+            NullState* right = state.copy();
+            this.assume(right, node.first(), node.op_kind() == TokenKind::AND_AND);
+            this.expression(node.second(), right);
+            this.forget_writes(node.second(), state);
+            return;
+        }
+        if (kind == NodeKind::COND_EXPR) {
+            this.expression(node.first(), state);
+            NullState* when_true = state.copy();
+            this.assume(when_true, node.first(), true);
+            this.expression(node.second(), when_true);
+            NullState* when_false = state.copy();
+            this.assume(when_false, node.first(), false);
+            this.expression(node.third(), when_false);
+            this.forget_writes(node.second(), state);
+            this.forget_writes(node.third(), state);
+            return;
+        }
+        if (kind == NodeKind::ASSIGN) {
+            Node* target = node.first();
+            this.expression(node.second(), state);
+            if (LintNull.is_pointer_local(target)) {
+                this.set(state, target.name(), LintNull.is_null(node.second()));
+            } else {
+                this.expression(target, state);
+            }
+            return;
+        }
+        // 'p?.m' is the access that is safe on null
+        if (kind == NodeKind::UNARY && node.op_kind() == TokenKind::QUESTION_DOT) {
+            Node* chain = node.first();
+            if (chain.kind() == NodeKind::CALL) {
+                for (mut i32 i = 0; i < chain.count(); i = i + 1) {
+                    this.expression(chain.child(i), state);
+                }
+            }
+            return;
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            this.expression((Node*)found.get(i), state);
+        }
+        if (kind == NodeKind::FIELD_ACCESS || kind == NodeKind::INDEX
+            || (kind == NodeKind::UNARY && (node.op_kind() == TokenKind::STAR || node.op_kind() == TokenKind::BANG_DOT))) {
+            this.dereference(node.first(), state);
+        }
+    }
+
+    unsafe void statement(Node* node, NullState* state) {
+        if (node == null || state.dead) {
+            return;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::BLOCK) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.statement(node.child(i), state);
+            }
+            // a name declared here means something else outside
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                Node* child = node.child(i);
+                if (child.kind() == NodeKind::VAR_DECL) {
+                    state.remove(child.name());
+                }
+            }
+        } else if (kind == NodeKind::VAR_DECL) {
+            Node* initial = node.first();
+            state.remove(node.name());
+            if (initial != null) {
+                this.expression(initial, state);
+                this.set(state, node.name(), LintNull.is_null(initial));
+            }
+        } else if (kind == NodeKind::EXPR_STMT) {
+            this.expression(node.first(), state);
+        } else if (kind == NodeKind::RETURN || kind == NodeKind::THROW_STMT) {
+            if (node.first() != null) {
+                this.expression(node.first(), state);
+            }
+            state.dead = true;
+        } else if (kind == NodeKind::BREAK || kind == NodeKind::CONTINUE) {
+            state.dead = true;
+        } else if (kind == NodeKind::IF) {
+            this.expression(node.first(), state);
+            NullState* when_true = state.copy();
+            this.assume(when_true, node.first(), true);
+            this.statement(node.second(), when_true);
+            NullState* when_false = state.copy();
+            this.assume(when_false, node.first(), false);
+            this.statement(node.third(), when_false);
+            when_true.join(when_false);
+            state.take(when_true);
+        } else if (LintVisitor.is_loop(kind)) {
+            if (kind == NodeKind::FOR) {
+                this.statement(node.first(), state);
+            }
+            // what a later turn may have written is unknown on every turn
+            this.forget_writes(node, state);
+            NullState* inside = state.copy();
+            Node* condition = kind == NodeKind::FOR ? node.second() : node.first();
+            Node* body = kind == NodeKind::FOR ? node.fourth() : node.second();
+            if (condition != null && kind != NodeKind::DO_WHILE) {
+                this.expression(condition, inside);
+                this.assume(inside, condition, true);
+            }
+            this.statement(body, inside);
+        } else if (kind == NodeKind::SWITCH || kind == NodeKind::ATOMIC_STMT) {
+            this.forget_writes(node, state);
+        } else {
+            // an initializer written as an expression, and anything else that is not a statement above
+            this.expression(node, state);
+        }
+    }
+}
+
+// The pointers known to be null at one point. A dead state is one no path reaches.
+struct NullState {
+    ptr<u32> names;
+    i32 count;
+    i32 capacity;
+    bool dead;
+
+    public static unsafe NullState* create() {
+        return (NullState*)Memory.zalloc(sizeof(NullState));
+    }
+
+    public unsafe bool contains(u32 name) {
+        for (mut i32 i = 0; i < this.count; i = i + 1) {
+            if (this.names[i] == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public unsafe void add(u32 name) {
+        if (this.contains(name)) {
+            return;
+        }
+        if (this.count == this.capacity) {
+            i32 capacity = this.capacity * 2 + 4;
+            ptr<u32> names = (ptr<u32>)Memory.zalloc((u64)capacity * 4);
+            for (mut i32 i = 0; i < this.count; i = i + 1) {
+                names[i] = this.names[i];
+            }
+            this.names = names;
+            this.capacity = capacity;
+        }
+        this.names[this.count] = name;
+        this.count = this.count + 1;
+    }
+
+    public unsafe void remove(u32 name) {
+        for (mut i32 i = 0; i < this.count; i = i + 1) {
+            if (this.names[i] == name) {
+                this.count = this.count - 1;
+                this.names[i] = this.names[this.count];
+                return;
+            }
+        }
+    }
+
+    public unsafe NullState* copy() {
+        NullState* clone = NullState.create();
+        clone.dead = this.dead;
+        for (mut i32 i = 0; i < this.count; i = i + 1) {
+            clone.add(this.names[i]);
+        }
+        return clone;
+    }
+
+    public unsafe void take(NullState* other) {
+        this.count = 0;
+        this.dead = other.dead;
+        for (mut i32 i = 0; i < other.count; i = i + 1) {
+            this.add(other.names[i]);
+        }
+    }
+
+    // Where two paths meet, a pointer is null only if it is null on both.
+    public unsafe void join(NullState* other) {
+        if (other.dead) {
+            return;
+        }
+        if (this.dead) {
+            this.take(other);
+            return;
+        }
+        mut i32 i = 0;
+        while (i < this.count) {
+            if (other.contains(this.names[i])) {
+                i = i + 1;
+            } else {
+                this.remove(this.names[i]);
+            }
+        }
+    }
+}
