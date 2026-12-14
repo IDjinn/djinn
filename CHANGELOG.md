@@ -10,9 +10,14 @@
   `/` or `*` cast to a float (`E6021`). See "Lint warnings and hints" in `GRAMMAR.md`.
 - A `hint` severity, shown by `djinn-lsp`, for two of them: a condition with more than three groups of `&&`/`||`
   (`E6022`) and a `string` concatenated in a loop (`E6023`).
+- `fuzz/`: targets `html` (the `libs/ui` HTML writer over hostile tags, attributes, texts and island props) and
+  `image_url` (the placeholder sent as a `data:` URL, through the image loader).
 
 ### Fixed
 
+- `libs/ui`: the URL filter accepted any `data:` URL that started like a raster image type, so `data:image/png+xml`,
+  which a browser reads as XML, reached `href` and `src`. The type now has to end at `;` or `,` (`html` fuzzer).
+- `libs/ui`: parsing a stylesheet leaked the tokens of every selector and each repeated `@layer` name.
 - `runtime/image`: a PNG ending in a chunk header in its last 8 to 11 bytes passed the check on declared lengths, so
   94 bytes could make `stb_image` allocate 1 GB (`http_upload` fuzzer, #314).
 - `fuzz/targets/djinnc_parser`: the harness did not put back the globals `[Platform]` and the float settings create
