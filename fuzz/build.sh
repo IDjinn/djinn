@@ -57,6 +57,13 @@ reuse "$work/libs/std.djlib" || bash tools/build_std.sh "$djinnc" "$work/libs/st
     || { tail -40 "$work/std.log"; exit 1; }
 
 common=(--runtime-dir runtime --runtime-lib "$runtime_lib" --sanitize="$sanitize" -O1 --lib-dir "$work/libs")
+# libs/ui for the html target. Its macros run inside the compiler, so they and the runtime the compiler loads them with
+# are built without the sanitizers
+step "ui with $sanitize"
+ui_flags=(--runtime-dir runtime --runtime-lib "$work/runtime/libdjinn_runtime.a")
+reuse "$work/libs/ui.djlib" || { "$djinnc" libs/ui_macros -o "$work/libs/ui_macros.djlib" "${ui_flags[@]}" --lib-dir "$work/libs" \
+    && "$djinnc" libs/ui -o "$work/libs/ui.djlib" "${ui_flags[@]}" --lib-dir "$work/libs" --sanitize="$sanitize" -O1; } \
+    > "$work/ui.log" 2>&1 || { tail -40 "$work/ui.log"; exit 1; }
 failed=()
 for name in $(python3 -c 'import json,sys; print(" ".join(t["name"] for t in json.load(open(sys.argv[1]))["targets"]))' fuzz/targets.json); do
     wanted "$name" || continue
