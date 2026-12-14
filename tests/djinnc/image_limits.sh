@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The runtime's image decoders on hostile input: a PNG whose chunk declares more bytes than the file has is refused
 # before stb_image allocates what the chunk claims (#300: 66 bytes asked for 512 MB; #314: the same from a
-# header in the last 11 bytes), and a valid PNG still decodes.
+# header in the last 11 bytes), a JPEG far larger than its bytes can cover or with endless scans is refused (#316,
+# #317, #318: 136 bytes, 80M pixels), and valid pictures still decode.
 # Every allocation of the runtime is measured through the linker's --wrap, so this runs on Linux.
 set -eu
 compiler="${1:?usage: image_limits.sh <djinnc> <runtime lib> [runtime dir]}"
@@ -25,6 +26,7 @@ cat > "$out/main.c" <<'C'
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "djinn_image.h"
 
 void* __real_malloc(size_t size);
@@ -58,8 +60,70 @@ static const uint8_t valid[] = {
     0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x04, 0x01, 0x10, 0xf8, 0x03, 0xfd, 0x4e, 0x95, 0xc1, 0x6f, 0x00,
     0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
+// A grey progressive JPEG of side x side whose DC scan carries 'data' bytes (a bit per block: the least a Huffman coded
+// file can spend), repeated 'scans' times.
+static size_t grey_jpeg(uint8_t* out, int side, int scans, size_t data)
+{
+    static const uint8_t table[] = {0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00};
+    static const uint8_t frame[] = {0xff, 0xc2, 0x00, 0x0b, 0x08};
+    static const uint8_t huffman[] = {0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01};
+    static const uint8_t scan[] = {0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00};
+    size_t n = 0;
+    memcpy(out, table, sizeof table); n += sizeof table;
+    memset(out + n, 1, 64); n += 64;
+    memcpy(out + n, frame, sizeof frame); n += sizeof frame;
+    for (int i = 0; i < 2; i++) { out[n++] = (uint8_t)(side >> 8); out[n++] = (uint8_t)side; }
+    memcpy(out + n, huffman, sizeof huffman); n += sizeof huffman;
+    memset(out + n, 0, 16); n += 16; // no longer codes, and the one symbol: a zero difference
+    for (int i = 0; i < scans; i++) {
+        memcpy(out + n, scan, sizeof scan); n += sizeof scan;
+        memset(out + n, 0, data); n += data;
+    }
+    out[n++] = 0xff;
+    out[n++] = 0xd9;
+    return n;
+}
+
+static int jpeg_limits(void)
+{
+    static uint8_t file[16384];
+    int width = 0, height = 0, orientation = 0;
+    // 8192 x 8192 in a file of a few bytes
+    size_t size = grey_jpeg(file, 8192, 1, 1);
+    largest = 0;
+    if (djinn_image_probe(file, size, &width, &height, &orientation) != DJINN_IMAGE_UNKNOWN
+        || djinn_image_decode(file, size, 64, 64, &width, &height) != NULL || largest > ((size_t)1 << 20)) {
+        puts("the JPEG far larger than its bytes was accepted");
+        return 8;
+    }
+    // 2048 x 2048 (over the size any file may claim) with its 65536 blocks in 8192 bytes
+    size = grey_jpeg(file, 2048, 1, 8192);
+    uint8_t* pixels = djinn_image_decode(file, size, 0, 0, &width, &height);
+    if (pixels == NULL || width != 2048 || height != 2048) {
+        puts("the complete 2048 x 2048 JPEG did not decode");
+        return 9;
+    }
+    djinn_image_free(pixels);
+    size = grey_jpeg(file, 8, 10, 1);
+    pixels = djinn_image_decode(file, size, 0, 0, &width, &height);
+    if (pixels == NULL) {
+        puts("the JPEG of 10 scans did not decode");
+        return 10;
+    }
+    djinn_image_free(pixels);
+    size = grey_jpeg(file, 8, 101, 1);
+    if (djinn_image_decode(file, size, 0, 0, &width, &height) != NULL) {
+        puts("the JPEG of 101 scans decoded");
+        return 11;
+    }
+    return 0;
+}
+
 int main(void)
 {
+    int jpeg = jpeg_limits();
+    if (jpeg != 0) return jpeg;
+    largest = 0;
     int width = 0, height = 0, orientation = 0;
     if (djinn_image_probe(claims_512_mb, sizeof claims_512_mb, &width, &height, &orientation) != DJINN_IMAGE_UNKNOWN) {
         puts("the PNG whose IDAT is longer than the file was accepted by the probe");
