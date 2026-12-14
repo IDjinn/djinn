@@ -27,6 +27,7 @@ INTERP_STRING        = { "$" } ( '"' | '"""' ) { text | brace_group } ( '"' | '"
 brace_group          = "{" expression [ ":" format ] "}" ;
 format               = [ "-" ] [ "0" ] [ width ] [ "." precision ] ;    (* {n:6} {n:-6} {n:06} {x:.2} {s:.3}; width <= 4096, precision <= 99 *)
 IDENTIFIER           = LETTER { LETTER | DIGIT | "_" } ;
+LIFETIME             = "'" IDENTIFIER ;                               (* 'a, 'static, '_ ; 'a' with a closing quote is a char *)
 DIGIT_SEQ            = DIGIT { DIGIT | "_" | "'" } ;
 EXPONENT             = ( "e" | "E" ) [ "+" | "-" ] DIGITS ;
 ```
@@ -417,13 +418,14 @@ inspect_decl         = "$" "inspect" qualified_name "{" { "generate" "{" { membe
 ### Generics
 
 ```ebnf
-generic_params       = "<" generic_param { "," generic_param } ">" ;
+generic_params       = "<" ( lifetime_param | generic_param ) { "," ( lifetime_param | generic_param ) } ">" ;   (* lifetimes first *)
+lifetime_param       = LIFETIME [ ":" LIFETIME ] ;                     (* "'a : 'b": 'a lives at least as long as 'b *)
 generic_param        = [ type ] IDENTIFIER ;                           (* "i32 N": a constant parameter *)
-generic_args         = "<" generic_arg { "," generic_arg } ">" ;
+generic_args         = "<" ( LIFETIME | generic_arg ) { "," ( LIFETIME | generic_arg ) } ">" ;
 generic_arg          = type | constant_arg ;
 constant_arg         = INTEGER_LITERAL | "-" INTEGER_LITERAL | CHAR_LITERAL | "true" | "false" | "(" expression ")" ;
 where_clause         = "where" constraint { ";" "where" constraint } ;
-constraint           = IDENTIFIER ":" bound { "," bound } ;
+constraint           = IDENTIFIER ":" bound { "," bound } | LIFETIME ":" LIFETIME ;
 bound                = type | "new" "(" [ type { "," type } ] ")" ;
 ```
 
@@ -470,10 +472,42 @@ array, function, copyable, disposable, opaque, refined; `E3083` for another name
 generic code can have one branch per kind of type. A template that instantiates itself without end stops at 256
 levels (`E3084`).
 
+### Lifetimes
+
+A `T*`, a `str`, an `arr<T>` and a `slice<T>` borrow: they point at memory something else owns. With the `lifetimes`
+feature (on from language 0.15) the compiler follows each borrow through variables, fields, casts, branches, loops and
+calls, and refuses one that outlives what it points at (`E5006`). Older sources get warning `E6024` for the same cases.
+Nothing is moved to the heap to make a borrow valid, and `ptr<T>` and `void*` are not followed.
+
+```djinn
+str<'a> longest<'a>(str<'a> x, str<'a> y) { return x.length > y.length ? x : y; }   // borrows from both
+str<'a> pick<'a>(str<'a> text, str key) { return text; }                            // never from 'key'
+i32*'a first<'a>(i32*'a p, i32* q) { return p; }
+
+struct Token<'a> { str<'a> text; }
+struct Lexer<'a> { str<'a> source; }
+Token<'s> next<'s>(Lexer<'s>* lexer) { return { .text = lexer.source }; }           // from the text, not the lexer
+```
+
+The syntax is Rust's, with the lifetime after the `*` (`&'a T` is `T*'a`). A view takes one lifetime, a struct the ones it
+declares, always before its types (`slice<'a, T>`). They are erased: they change no layout, overload or symbol.
+
+- **Left out**, the lifetime of a result is the one of `this` in an instance method, or of the only parameter that
+  borrows; with none it is `'static`. With several, a safe function must say which (`E5011`) and an `unsafe` one is
+  read: the compiler looks at what its body returns. `'_` writes a lifetime that is left out.
+- A struct with a `T*` or a `str` field needs no lifetime: everything in it is followed as one borrow. Naming them tells
+  the parts apart.
+- `E5012`: the body returns a borrow of another lifetime than the signature says. `where 'a : 'b` (or `<'a : 'b, 'b>`)
+  lets an `'a` go where a `'b` is expected. `E5013`: a lifetime that is not declared, or the wrong number of them.
+- A value stored in a container (`list.push(s)`) is borrowed by the container, and a pointer or a view field of a
+  `Disposable` struct lasts as long as the struct (`list.as_slice()`).
+- In `unsafe` code the same rules hold. A pointer that is known to live longer is taken out of them with a cast through
+  `void*`: `(i8*)(void*)text.data`.
+
 ### Types
 
 ```ebnf
-type                 = [ "mut" ] base_type { "*" | "?" | "[" [ array_size ] "]" } ;
+type                 = [ "mut" ] base_type { "*" [ LIFETIME ] | "?" | "[" [ array_size ] "]" } ;
 array_size           = constant_arg | qualified_name ;    (* T[N]: an inline array; T[] is arr<T> *)
 base_type            = primitive_type | anonymous_struct | qualified_name [ generic_args ] | "void" | "auto" | "var" | "ptr" [ "<" type ">" ] | fn_type ;
 anonymous_struct     = "{" type IDENTIFIER { "," type IDENTIFIER } [ "," ] "}" ;  (* a struct declared in place; equal field lists are the same type *)
@@ -503,12 +537,16 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
 - A method of a struct must be called on a whole, aligned object: the optimizer assumes `this` is never null and all of it
   can be read, so calling a method through a null or too short pointer made in `unsafe` code is undefined behavior, even
   when the method reads no field. `async` methods carry no such assumption.
+- `arr<T>` and `slice<T>` (`std::collections`) are views: a pointer and a length over memory of the stack or of the heap,
+  which they never free. Each converts to the other, and a `T[N]` that stays in memory (a variable, a field, an element)
+  converts to both without a copy; one returned by a call has to be kept in a variable first (`E3054`). An array literal
+  lives on the stack when its variable does not leave the function, and on the heap otherwise.
 - `T[N]` in a declaration (field, local, parameter, template argument) is an inline array: N elements held in the value
   itself, copied with it, sized by a positive constant (`E3081` otherwise). Indexing is bounds checked: at compile time
   for a constant index (`E3057`), at run time otherwise (R10010); writing an element needs a `mut` holder. It is built
   with `{}` (zeros) or an array literal of exactly N elements, `.length` is not needed (N is known), and its elements must
   be trivially copyable (`E3081` for `string[4]`). It is copied as a whole, so one type holds at most 4096 values in
-  inline arrays (`E3081`); larger buffers belong in `arr<T>` or `List<T>`. Neither an inline array nor a struct casts to a
+  inline arrays (`E3081`); larger buffers belong in `arr<T>` or `array<T>`. Neither an inline array nor a struct casts to a
   pointer or a number (`E3073`): take the address of an element (`&a[0]`) or of the value (`&s`).
 - Overflow suffix: `w` wrapped, `t` trapped (panic), `c` checked (throws `Overflow`), `s` saturating. Without one
   the project decides (`overflow:` in `djinn.proj`, `--overflow=wrap|checked`): by default it **wraps**; with `checked` it is
