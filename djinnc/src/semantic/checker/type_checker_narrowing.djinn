@@ -1,0 +1,226 @@
+namespace djinnc;
+
+// A local 'T*?' that a condition showed not to be null is a 'T*' on the paths where the condition decided it:
+// 'if (p != null) { use(p); }', 'if (p == null) { return; } use(p);', 'p != null && use(p)', 'p?.flag', a loop that tests it.
+// Only locals and parameters whose address is never taken are followed, and an assignment, or anything a loop or a
+// switch may assign, makes the local unknown again.
+impl TypeChecker {
+    unsafe bool is_narrowable(Node* node) {
+        if (node == null || node.kind() != NodeKind::IDENTIFIER || node.symbol_kind() != SymbolKind.LOCAL) {
+            return false;
+        }
+        if (this.pointer_type_inside_nullable_type(node.value_type()) == 0) {
+            return false;
+        }
+        return !this.address_taken_name(node.name());
+    }
+
+    unsafe bool address_taken_name(u32 name) {
+        IdList* taken = this.address_taken;
+        for (mut i32 i = 0; i < taken.length; i = i + 1) {
+            if (taken.get(i) == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void find_address_taken(Node* node) {
+        if (node.kind() == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND) {
+            Node* operand = node.first();
+            if (operand != null && operand.kind() == NodeKind::IDENTIFIER) {
+                IdList* taken = this.address_taken;
+                taken.push(operand.name());
+            }
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            this.find_address_taken((Node*)found.get(i));
+        }
+    }
+
+    // Starts the facts of a function body.
+    unsafe void begin_narrowing(Node* body) {
+        this.nonnull = PointerList.create();
+        this.address_taken = IdList.create();
+        if (body != null) {
+            this.find_address_taken(body);
+        }
+    }
+
+    unsafe bool is_known_not_null(Node* value) {
+        if (value == null || value.kind() != NodeKind::IDENTIFIER || value.symbol_kind() != SymbolKind.LOCAL) {
+            return false;
+        }
+        PointerList* known = this.nonnull;
+        return known.contains(value.symbol());
+    }
+
+    // The locals that 'condition' proves not null when it is 'when_true' (or false).
+    unsafe void narrowing_facts(Node* condition, bool when_true, PointerList* into) {
+        NodeKind kind = condition.kind();
+        if (kind == NodeKind::UNARY) {
+            TokenKind unary = condition.op_kind();
+            if (unary == TokenKind::BANG) {
+                this.narrowing_facts(condition.first(), !when_true, into);
+            } else if (unary == TokenKind::QUESTION_DOT && when_true) {
+                this.narrowing_conditional(condition, into);
+            }
+            return;
+        }
+        if (kind != NodeKind::BINARY) {
+            return;
+        }
+        TokenKind op = condition.op_kind();
+        if ((op == TokenKind::AND_AND && when_true) || (op == TokenKind::OR_OR && !when_true)) {
+            this.narrowing_facts(condition.first(), when_true, into);
+            this.narrowing_facts(condition.second(), when_true, into);
+            return;
+        }
+        bool differs = op == TokenKind::BANG_EQUAL && when_true;
+        bool equals_false = op == TokenKind::EQUAL_EQUAL && !when_true;
+        if (!differs && !equals_false) {
+            return;
+        }
+        Node* left = condition.first();
+        Node* right = condition.second();
+        if (right.kind() == NodeKind::NULL_LITERAL && this.is_narrowable(left)) {
+            into.push(left.symbol());
+        } else if (left.kind() == NodeKind::NULL_LITERAL && this.is_narrowable(right)) {
+            into.push(right.symbol());
+        }
+    }
+
+    // 'p?.member' has a value only when 'p' is not null.
+    unsafe void narrowing_conditional(Node* conditional, PointerList* into) {
+        Node* access = this.conditional_access_of(conditional);
+        mut Node* base = access.first();
+        if (base != null && base.kind() == NodeKind::UNARY && base.op_kind() == TokenKind::BANG_DOT) {
+            base = base.first();
+        }
+        if (base == null) {
+            return;
+        }
+        if (this.is_narrowable(base)) {
+            into.push(base.symbol());
+        } else if (base.kind() == NodeKind::UNARY && base.op_kind() == TokenKind::QUESTION_DOT) {
+            this.narrowing_conditional(base, into);
+        }
+    }
+
+    unsafe void forget_not_null(LocalVariable* variable) {
+        PointerList* known = this.nonnull;
+        PointerList* kept = PointerList.create();
+        for (mut i32 i = 0; i < known.length; i = i + 1) {
+            if (known.get(i) != (ptr)variable) {
+                kept.push(known.get(i));
+            }
+        }
+        this.nonnull = kept;
+    }
+
+    // The local was given 'value': not null when the value is a 'T*'.
+    unsafe void note_assigned_pointer(LocalVariable* variable, Node* value, u32 given) {
+        this.forget_not_null(variable);
+        if (this.pointer_type_inside_nullable_type(variable.type) == 0 || value == null || value.kind() == NodeKind::NULL_LITERAL) {
+            return;
+        }
+        bool plain = Types.is_safe_pointer(given) && !Types.is_nullable_pointer(given);
+        if (plain || this.is_known_not_null(value)) {
+            PointerList* known = this.nonnull;
+            known.push((ptr)variable);
+        }
+    }
+
+    static unsafe PointerList* intersect_known(PointerList* a, PointerList* b) {
+        PointerList* both = PointerList.create();
+        for (mut i32 i = 0; i < a.length; i = i + 1) {
+            if (b.contains(a.get(i))) {
+                both.push(a.get(i));
+            }
+        }
+        return both;
+    }
+
+    static unsafe PointerList* union_known(PointerList* a, PointerList* b) {
+        PointerList* all = MoveFlow.copy(a);
+        MoveFlow.join(all, b);
+        return all;
+    }
+
+    // Whether control never goes on past 'statement'.
+    unsafe bool always_exits(Node* statement) {
+        if (statement == null) {
+            return false;
+        }
+        NodeKind kind = statement.kind();
+        if (kind == NodeKind::RETURN || kind == NodeKind::THROW_STMT || kind == NodeKind::BREAK || kind == NodeKind::CONTINUE) {
+            return true;
+        }
+        if (kind == NodeKind::BLOCK) {
+            for (mut i32 i = 0; i < statement.count(); i = i + 1) {
+                if (this.always_exits(statement.child(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (kind == NodeKind::IF && statement.op() == 0) {
+            return statement.third() != null && this.always_exits(statement.second()) && this.always_exits(statement.third());
+        }
+        return false;
+    }
+
+    // The names assigned somewhere under 'node', which is not checked yet: the symbols are not resolved.
+    unsafe void collect_assigned(Node* node, IdList* into) {
+        if (node.kind() == NodeKind::ASSIGN) {
+            Node* target = node.first();
+            if (target != null && target.kind() == NodeKind::IDENTIFIER) {
+                into.push(target.name());
+            }
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            this.collect_assigned((Node*)found.get(i), into);
+        }
+    }
+
+    // What a loop or a switch may assign is unknown when it starts and after it.
+    unsafe void forget_assigned_under(Node* node) {
+        IdList* assigned = IdList.create();
+        this.collect_assigned(node, assigned);
+        PointerList* known = this.nonnull;
+        PointerList* kept = PointerList.create();
+        for (mut i32 i = 0; i < known.length; i = i + 1) {
+            LocalVariable* variable = (LocalVariable*)known.get(i);
+            mut bool assigned_here = false;
+            for (mut i32 n = 0; n < assigned.length; n = n + 1) {
+                if (assigned.get(n) == variable.name_atom) {
+                    assigned_here = true;
+                }
+            }
+            if (!assigned_here) {
+                kept.push((ptr)variable);
+            }
+        }
+        this.nonnull = kept;
+    }
+
+    // A loop reaches its test and its body again, so what any part of it assigns is unknown from the start. Gives the
+    // facts that hold outside.
+    unsafe PointerList* forget_loop_assigned(Node* condition, Node* step, Node* body, Node* trailing) {
+        if (condition != null) {
+            this.forget_assigned_under(condition);
+        }
+        if (step != null) {
+            this.forget_assigned_under(step);
+        }
+        if (body != null) {
+            this.forget_assigned_under(body);
+        }
+        if (trailing != null) {
+            this.forget_assigned_under(trailing);
+        }
+        return MoveFlow.copy(this.nonnull);
+    }
+}
