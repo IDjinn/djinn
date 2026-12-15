@@ -1,0 +1,380 @@
+namespace djinnc;
+
+// Calls: what the arguments lend to the result, and which of them stay in the receiver.
+impl BorrowFlow {
+    unsafe BorrowSet* call(Node* node) {
+        Node* callee = node.first();
+        i32 kind = callee.symbol_kind();
+        if (node.symbol_kind() == SymbolKind.CLOSURE_CALL) {
+            BorrowSet* environment = this.project(this.value(callee), BorrowFlow.EVERY, BorrowOrigin.ANY);
+            BorrowSet* given = this.arguments(node);
+            // Nothing says what is behind a function value, and 'unsafe' code answers for it.
+            return this.function.is_unsafe ? environment : BorrowSet.join(environment, given);
+        }
+        if (kind == SymbolKind.CONSTRUCTOR) {
+            return this.construct(node, callee);
+        }
+        bool named = kind == SymbolKind.FUNCTION || kind == SymbolKind.STATIC_METHOD || kind == SymbolKind.INSTANCE_METHOD;
+        if (!named || callee.symbol() == null) {
+            if (callee.kind() == NodeKind::FIELD_ACCESS && kind != SymbolKind.CONSTANT) {
+                this.value(callee.first());
+            }
+            return this.arguments(node);
+        }
+        FunctionInfo* info = (FunctionInfo*)callee.symbol();
+        PointerList* sets = PointerList.create();
+        if (kind == SymbolKind.INSTANCE_METHOD) {
+            sets.push((ptr)this.receiver_of(callee.first(), info, node.value_type()));
+        }
+        this.argument_sets(node, info, sets);
+        this.keep_arguments(node, info, sets);
+        return this.result_of(info, sets, node.value_type());
+    }
+
+    unsafe void argument_sets(Node* node, FunctionInfo* info, PointerList* sets) {
+        IdList* wanted = info == null ? (IdList*)0 : info.param_types;
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* argument = node.child(i);
+            i32 at = sets.length;
+            if (wanted != null && at < wanted.length) {
+                sets.push((ptr)this.converted(argument, wanted.get(at)));
+            } else {
+                sets.push((ptr)this.value(argument));
+            }
+        }
+    }
+
+    unsafe BorrowSet* join_sets(PointerList* sets, i32 only) {
+        mut BorrowSet* all = (BorrowSet*)0;
+        for (mut i32 i = 0; i < sets.length; i = i + 1) {
+            if (only < 0 || only == i) {
+                all = BorrowSet.join(all, (BorrowSet*)sets.get(i));
+            }
+        }
+        return this.project(all, BorrowFlow.EVERY, BorrowOrigin.ANY);
+    }
+
+    unsafe BorrowSet* arguments(Node* node) {
+        PointerList* sets = PointerList.create();
+        this.argument_sets(node, (FunctionInfo*)0, sets);
+        return this.join_sets(sets, -1);
+    }
+
+    // What a method gets as 'this'. A method of a copied value that gives a view can only give what the value views, not
+    // the value itself; one that gives a pointer may point into it.
+    unsafe BorrowSet* receiver_of(Node* base, FunctionInfo* info, u32 result) {
+        BorrowSet* held = this.value(base);
+        IdList* wanted = info.param_types;
+        if (Types.is_pointer(base.value_type()) || wanted.length == 0 || !Types.is_pointer(wanted.get(0))) {
+            return held;
+        }
+        BorrowSet* inside = this.behind_pointer(held);
+        BorrowSet* lent = this.storage(base);
+        if (Ownership.is_copy(this.symbols, base.value_type()) && !BorrowTypes.is_reference(result)) {
+            return inside;
+        }
+        return BorrowSet.join(lent, inside);
+    }
+
+    unsafe BorrowSet* construct(Node* node, Node* callee) {
+        FunctionInfo* info = (FunctionInfo*)callee.symbol();
+        PointerList* sets = PointerList.create();
+        if (info != null) {
+            sets.push((ptr)0);
+        }
+        this.argument_sets(node, info, sets);
+        GenericParams* params = info == null ? (GenericParams*)0 : BorrowSignature.params_of(info);
+        if (params == null || params.outer_lifetimes == null) {
+            return this.join_sets(sets, -1);
+        }
+        mut BorrowSet* made = (BorrowSet*)0;
+        IdList* outer = params.outer_lifetimes;
+        for (mut i32 i = 0; i < outer.length; i = i + 1) {
+            made = BorrowSet.join(made, this.project(this.entries_of(info, sets, outer.get(i)), BorrowFlow.EVERY, BorrowOrigin.SLOT + i));
+        }
+        return made;
+    }
+
+    unsafe TypeRef* written_parameter(FunctionInfo* info, i32 index) {
+        i32 at = info.is_instance ? index - 1 : index;
+        Node* declaration = info.node;
+        if (declaration == null || at < 0 || !declaration.has_items() || at >= declaration.count()) {
+            return (TypeRef*)0;
+        }
+        Node* parameter = declaration.child(at);
+        return parameter.kind() == NodeKind::PARAMETER ? parameter.type() : (TypeRef*)0;
+    }
+
+    // What the arguments give for a lifetime of the callee.
+    unsafe BorrowSet* entries_of(FunctionInfo* info, PointerList* sets, u32 atom) {
+        mut BorrowSet* found = (BorrowSet*)0;
+        GenericParams* params = BorrowSignature.params_of(info);
+        for (mut i32 i = 0; i < sets.length; i = i + 1) {
+            BorrowSet* given = (BorrowSet*)sets.get(i);
+            if (i == 0 && info.is_instance) {
+                i32 slot = params == null ? -1 : Lifetimes.index_in(params.outer_lifetimes, atom);
+                if (slot >= 0) {
+                    found = BorrowSet.join(found, this.project(given, BorrowOrigin.SLOT + slot, BorrowOrigin.ANY));
+                }
+                continue;
+            }
+            found = BorrowSet.join(found, this.matching(this.written_parameter(info, i), given, atom, 0));
+        }
+        return found;
+    }
+
+    unsafe BorrowSet* matching(TypeRef* written, BorrowSet* given, u32 atom, i32 depth) {
+        mut BorrowSet* found = (BorrowSet*)0;
+        if (written == null || given == null) {
+            return found;
+        }
+        i32 index = Lifetimes.index_in(written.lifetimes, atom);
+        bool pointer = written.kind == TypeKind.POINTER;
+        if (index >= 0) {
+            mut i32 slot = depth == 0 ? BorrowOrigin.OUTER : BorrowFlow.INSIDE;
+            if (!pointer && !BorrowTypes.is_view_name(written.name_atom)) {
+                slot = BorrowOrigin.SLOT + index;
+            }
+            found = this.project(given, slot, BorrowOrigin.ANY);
+        }
+        if (pointer) {
+            return BorrowSet.join(found, this.matching(written.element, given, atom, depth + 1));
+        }
+        if (written.args != null) {
+            for (mut i32 i = 0; i < written.args.length; i = i + 1) {
+                if (BorrowSignature.holds_inside((TypeRef*)written.args.get(i), atom)) {
+                    found = BorrowSet.join(found, this.project(given, BorrowFlow.INSIDE, BorrowOrigin.ANY));
+                }
+            }
+        }
+        return found;
+    }
+
+    unsafe BorrowSet* result_of(FunctionInfo* info, PointerList* sets, u32 result) {
+        if (!this.types.holds_borrow(result) || (info.is_extern && !info.from_library)) {
+            return (BorrowSet*)0;
+        }
+        TypeRef* written = info.node == null ? (TypeRef*)0 : info.node.type();
+        return BorrowSet.join(this.lent_result(info, sets, written), this.generic_result(info, sets, written));
+    }
+
+    // A result that mentions a type parameter ('slice<T>') may hold what the arguments of that type hold.
+    unsafe BorrowSet* generic_result(FunctionInfo* info, PointerList* sets, TypeRef* written) {
+        mut BorrowSet* found = (BorrowSet*)0;
+        GenericParams* params = BorrowSignature.params_of(info);
+        if (params == null || BorrowSignature.is_type_parameter(info, written)) {
+            return found;
+        }
+        IdList* names = params.names;
+        for (mut i32 i = 0; i < names.length; i = i + 1) {
+            if (BorrowSignature.mentions(written, names.get(i))) {
+                found = BorrowSet.join(found, this.parameter_result(info, sets, names.get(i)));
+            }
+        }
+        return found;
+    }
+
+    unsafe BorrowSet* lent_result(FunctionInfo* info, PointerList* sets, TypeRef* written) {
+        if (BorrowSignature.has_lifetimes(written)) {
+            return this.named_result(info, sets, written);
+        }
+        if (info.is_async) {
+            return this.join_sets(sets, -1);
+        }
+        if (BorrowSignature.is_type_parameter(info, written)) {
+            return this.parameter_result(info, sets, written.name_atom);
+        }
+        if (BorrowFlow.infers(info) && this.depth < BorrowFlow.DEEPEST) {
+            return this.inferred_result(info, sets);
+        }
+        if (Effects.library_lends_nothing(info)) {
+            return (BorrowSet*)0;
+        }
+        return this.join_sets(sets, this.elided_source(info));
+    }
+
+    // 'T' comes out of the arguments that hold a 'T': from inside them, never their own storage.
+    unsafe BorrowSet* parameter_result(FunctionInfo* info, PointerList* sets, u32 atom) {
+        mut BorrowSet* found = (BorrowSet*)0;
+        for (mut i32 i = 0; i < sets.length; i = i + 1) {
+            BorrowSet* given = (BorrowSet*)sets.get(i);
+            if (i == 0 && info.is_instance) {
+                if (BorrowSignature.owner_parameter(info, atom)) {
+                    found = BorrowSet.join(found, this.project(given, BorrowFlow.INSIDE, BorrowOrigin.ANY));
+                }
+                continue;
+            }
+            TypeRef* written = this.written_parameter(info, i);
+            if (!BorrowSignature.mentions(written, atom)) {
+                continue;
+            }
+            bool bare = written.kind == TypeKind.NAMED && written.name_atom == atom;
+            found = BorrowSet.join(found, this.project(given, bare ? BorrowFlow.EVERY : BorrowFlow.INSIDE, BorrowOrigin.ANY));
+        }
+        return found;
+    }
+
+    unsafe BorrowSet* named_result(FunctionInfo* info, PointerList* sets, TypeRef* written) {
+        mut BorrowSet* result = (BorrowSet*)0;
+        mut i32 outermost = BorrowOrigin.OUTER;
+        mut TypeRef* at = written;
+        while (at.kind == TypeKind.POINTER) {
+            result = BorrowSet.join(result, this.lifetimes_at(info, sets, at.lifetimes, outermost, false));
+            outermost = BorrowOrigin.ANY;
+            at = at.element;
+        }
+        bool view = at.kind == TypeKind.NAMED && BorrowTypes.is_view_name(at.name_atom);
+        result = BorrowSet.join(result, this.lifetimes_at(info, sets, at.lifetimes, view ? outermost : BorrowOrigin.SLOT, !view));
+        if (at.args != null) {
+            IdList* nested = IdList.create();
+            for (mut i32 i = 0; i < at.args.length; i = i + 1) {
+                BorrowSignature.collect((TypeRef*)at.args.get(i), nested);
+            }
+            result = BorrowSet.join(result, this.lifetimes_at(info, sets, nested, BorrowOrigin.ANY, false));
+        }
+        return result;
+    }
+
+    unsafe BorrowSet* lifetimes_at(FunctionInfo* info, PointerList* sets, IdList* lifetimes, i32 slot, bool counted) {
+        mut BorrowSet* result = (BorrowSet*)0;
+        if (lifetimes == null) {
+            return result;
+        }
+        for (mut i32 i = 0; i < lifetimes.length; i = i + 1) {
+            u32 atom = lifetimes.get(i);
+            if (atom == Lifetimes.static_atom()) {
+                continue;
+            }
+            BorrowSet* entries = Lifetimes.is_reserved(atom) ? this.join_sets(sets, this.elided_source(info)) : this.entries_of(info, sets, atom);
+            result = BorrowSet.join(result, this.project(entries, BorrowFlow.EVERY, counted ? slot + i : slot));
+        }
+        return result;
+    }
+
+    // The parameter an elided lifetime of the result stands for: 'this', or the only one that borrows; -1 when several do.
+    unsafe i32 elided_source(FunctionInfo* info) {
+        if (info.is_instance) {
+            return 0;
+        }
+        mut i32 source = -1;
+        IdList* types = info.param_types;
+        for (mut i32 i = 0; i < types.length; i = i + 1) {
+            if (!this.types.lends(info, this.written_parameter(info, i), types.get(i))) {
+                continue;
+            }
+            if (source >= 0) {
+                return -1;
+            }
+            source = i;
+        }
+        return source;
+    }
+
+    // 'list.push(s)' stores 's' in the list, so the list borrows what 's' borrows: an argument for a 'T' of the struct that
+    // the body keeps, or one whose lifetime is also written inside another parameter.
+    unsafe void keep_arguments(Node* node, FunctionInfo* info, PointerList* sets) {
+        GenericParams* params = BorrowSignature.params_of(info);
+        i32 offset = info.is_instance ? 1 : 0;
+        for (mut i32 i = offset; i < sets.length; i = i + 1) {
+            BorrowSet* given = (BorrowSet*)sets.get(i);
+            TypeRef* written = this.written_parameter(info, i);
+            if (given == null || written == null) {
+                continue;
+            }
+            if (offset == 1 && written.kind == TypeKind.NAMED && BorrowSignature.owner_parameter(info, written.name_atom) && this.keeps(info, i)) {
+                this.store_in_receiver(node.first().first(), given);
+                continue;
+            }
+            IdList* names = IdList.create();
+            BorrowSignature.collect(written, names);
+            for (mut i32 n = 0; n < names.length; n = n + 1) {
+                u32 atom = names.get(n);
+                if (Lifetimes.is_reserved(atom)) {
+                    continue;
+                }
+                if (offset == 1 && params != null && Lifetimes.index_in(params.outer_lifetimes, atom) >= 0) {
+                    this.store_in_receiver(node.first().first(), given);
+                }
+                for (mut i32 other = offset; other < sets.length; other = other + 1) {
+                    TypeRef* holder = this.written_parameter(info, other);
+                    if (other != i && holder != null && holder.kind == TypeKind.POINTER && BorrowSignature.holds_inside(holder.element, atom)) {
+                        this.store_behind(node.child(other - offset), (BorrowSet*)sets.get(other), given);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe void store_in_receiver(Node* base, BorrowSet* set) {
+        if (Types.is_pointer(base.value_type())) {
+            this.store_behind(base, this.value(base), set);
+            return;
+        }
+        this.store(base, set);
+    }
+
+    const i32 KEPT_COMPUTED = 63;
+
+    // Whether the body of a method stores a parameter somewhere, directly or through another method that does.
+    unsafe bool keeps(FunctionInfo* info, i32 index) {
+        if (index >= BorrowFlow.KEPT_COMPUTED) {
+            return false;
+        }
+        u64 computed = (u64)1 << (u64)BorrowFlow.KEPT_COMPUTED;
+        if ((info.kept_parameters & computed) == 0) {
+            info.kept_parameters = computed;
+            Node* declaration = info.node;
+            if (declaration != null && declaration.kind() == NodeKind::FUNCTION && declaration.first() != null) {
+                this.scan_kept(declaration.first(), info);
+            }
+        }
+        return ((info.kept_parameters >> (u64)index) & (u64)1) != 0;
+    }
+
+    unsafe void scan_kept(Node* node, FunctionInfo* info) {
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::ASSIGN && !(node.first().kind() == NodeKind::IDENTIFIER && node.first().symbol_kind() == SymbolKind.LOCAL)) {
+            this.note_kept(node.second(), info);
+        }
+        if (kind == NodeKind::CALL && node.first().symbol_kind() == SymbolKind.INSTANCE_METHOD && node.first().symbol() != null) {
+            FunctionInfo* callee = (FunctionInfo*)node.first().symbol();
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (this.keeps(callee, i + 1)) {
+                    this.note_kept(node.child(i), info);
+                }
+            }
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0u) {
+                this.scan_kept(Ast.at((i32)stored), info);
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.scan_kept(node.child(i), info);
+            }
+        }
+    }
+
+    unsafe void note_kept(Node* value, FunctionInfo* info) {
+        if (value.kind() == NodeKind::STRUCT_INIT) {
+            for (mut i32 i = 0; i < value.count(); i = i + 1) {
+                if (value.child(i).kind() == NodeKind::FIELD_INIT) {
+                    this.note_kept(value.child(i).first(), info);
+                }
+            }
+            return;
+        }
+        if (value.kind() != NodeKind::IDENTIFIER || value.symbol_kind() != SymbolKind.LOCAL) {
+            return;
+        }
+        Node* declaration = info.node;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            i32 index = info.is_instance ? i + 1 : i;
+            if (declaration.child(i).symbol() == value.symbol() && index < BorrowFlow.KEPT_COMPUTED) {
+                info.kept_parameters = info.kept_parameters | ((u64)1 << (u64)index);
+            }
+        }
+    }
+}

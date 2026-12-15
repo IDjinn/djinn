@@ -1,0 +1,148 @@
+namespace djinnc;
+
+// Which types hold a borrow, and where their lifetimes are. A 'str', 'arr<T>' or 'slice<T>' is a view with one lifetime;
+// 'ptr<T>' and 'void*' are raw and not followed.
+struct BorrowTypes {
+    SymbolTable* symbols;
+    // by type: 1 under way, 2 no, 3 yes
+    U32Map* known;
+
+    public static unsafe BorrowTypes* create(SymbolTable* symbols) {
+        BorrowTypes* types = (BorrowTypes*)Memory.zalloc(sizeof(BorrowTypes));
+        types.symbols = symbols;
+        types.known = U32Map.create(Memory.arena(), 256);
+        return types;
+    }
+
+    public static bool is_view_name(u32 atom) {
+        return atom == Ast.intern_base_name("str", 3) || atom == Ast.intern_base_name("arr", 3) || atom == Ast.intern_base_name("slice", 5);
+    }
+
+    public unsafe StructInfo* struct_of(u32 type) {
+        SymbolTable* symbols = this.symbols;
+        if (!Types.is_struct(type)) {
+            return symbols.enum_of_type(type);
+        }
+        return symbols.struct_at(Types.struct_index(type));
+    }
+
+    static unsafe StructInfo* declaration_of(StructInfo* info) {
+        if (info.origin != null) {
+            return info.origin;
+        }
+        return info;
+    }
+
+    public unsafe bool is_view(u32 type) {
+        StructInfo* info = this.struct_of(type);
+        if (info == null) {
+            return false;
+        }
+        StructInfo* declared = BorrowTypes.declaration_of(info);
+        return BorrowTypes.is_view_name(declared.name_atom);
+    }
+
+    public static bool is_reference(u32 type) {
+        return Types.is_pointer(type) && !Types.is_raw_pointer(type) && !Types.is_void(Types.element(type));
+    }
+
+    public unsafe bool holds_borrow(u32 type) {
+        if (type == 0 || Types.is_void(type)) {
+            return false;
+        }
+        if (Types.is_pointer(type)) {
+            return BorrowTypes.is_reference(type);
+        }
+        if (Types.is_array(type)) {
+            return this.holds_borrow(Types.element(type));
+        }
+        StructInfo* info = this.struct_of(type);
+        if (info == null) {
+            return false;
+        }
+        U32Map* known = this.known;
+        i64 found = known.find(type);
+        if (found > 0) {
+            return found == 3;
+        }
+        known.put(type, 1);
+        bool answer = this.struct_holds_borrow(type, info);
+        known.put(type, answer ? 3u : 2u);
+        return answer;
+    }
+
+    // Whether a parameter is one a result without a lifetime may borrow from. What a 'T' holds is part of the 'T', so
+    // 'T' and 'list<T>' are not, whatever 'T' is in this instance.
+    public unsafe bool lends(FunctionInfo* info, TypeRef* written, u32 type) {
+        if (!this.holds_borrow(type)) {
+            return false;
+        }
+        if (written == null || written.kind != TypeKind.NAMED || BorrowSignature.names_borrow(written)) {
+            return true;
+        }
+        if (written.args == null) {
+            return !BorrowSignature.is_type_parameter(info, written);
+        }
+        StructInfo* named = this.struct_of(type);
+        return named == null || BorrowTypes.lifetimes_of(BorrowTypes.declaration_of(named)) != null;
+    }
+
+    unsafe bool struct_holds_borrow(u32 type, StructInfo* info) {
+        StructInfo* declared = BorrowTypes.declaration_of(info);
+        ptr<i8> name = declared.name;
+        if (BorrowTypes.is_view_name(declared.name_atom) || Strings.starts_with(name, 0, strlen(name), "__closure")
+            || declared.name_atom == Ast.intern_base_name("task", 4)) {
+            return true;
+        }
+        IdList* lifetimes = BorrowTypes.lifetimes_of(declared);
+        if (lifetimes != null && lifetimes.length > 0) {
+            return true;
+        }
+        if (info.type_args != null) {
+            IdList* arguments = info.type_args;
+            for (mut i32 i = 0; i < arguments.length; i = i + 1) {
+                if (!Types.is_value(arguments.get(i)) && this.holds_borrow(arguments.get(i))) {
+                    return true;
+                }
+            }
+        }
+        // The pointers inside a type that frees them are its own memory, not borrows.
+        if (Ownership.needs_dispose(this.symbols, type)) {
+            return false;
+        }
+        if (info.fields != null) {
+            PointerList* fields = info.fields;
+            for (mut i32 i = 0; i < fields.length; i = i + 1) {
+                FieldInfo* field = (FieldInfo*)fields.get(i);
+                if (this.holds_borrow(field.type)) {
+                    return true;
+                }
+            }
+        }
+        if (info.is_enum && info.has_payload && info.constants != null) {
+            PointerList* constants = info.constants;
+            for (mut i32 c = 0; c < constants.length; c = c + 1) {
+                Node* variant = (Node*)constants.get(c);
+                for (mut i32 p = 0; p < variant.payload_count(); p = p + 1) {
+                    if (this.holds_borrow(variant.child(p).value_type())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // The lifetimes a struct declares, or null.
+    public static unsafe IdList* lifetimes_of(StructInfo* info) {
+        Node* declaration = info.node;
+        if (declaration == null || (declaration.kind() != NodeKind::STRUCT_DECL && declaration.kind() != NodeKind::INTERFACE_DECL)) {
+            return (IdList*)0;
+        }
+        GenericParams* params = declaration.declared_params();
+        if (params == null) {
+            return (IdList*)0;
+        }
+        return params.lifetimes;
+    }
+}

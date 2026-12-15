@@ -1,0 +1,439 @@
+namespace djinnc;
+
+// Follows every borrow inside a function: which locals and parameters each variable may point at, through variables,
+// fields, calls, branches and loops. A borrow that leaves the scope of its local is BORROW_OUTLIVES_VALUE, and one that
+// does not fit the lifetimes of the signature is LIFETIME_MISMATCH. It runs over the typed AST, after the type checker
+// accepted the program. 'ptr<T>', 'void*' and what 'unsafe' code makes out of them are not followed.
+struct BorrowFlow {
+    SymbolTable* symbols;
+    Diagnostics* diagnostics;
+    BorrowTypes* types;
+    FunctionInfo* function;
+    // whether the source of the function has the 'lifetimes' feature
+    bool strict;
+    // the number of this run, of all the ones so far
+    i32 run;
+    i32 runs;
+    // how many functions are being checked because the one before calls them
+    i32 depth;
+    i32 slots;
+    PointerList* origins;
+    // the locals whose scope is open, in order
+    PointerList* open;
+    BorrowState* state;
+    BorrowLoop* loop;
+    // what was reported already, as pairs of a token and a code: loops and instances are visited more than once
+    PointerList* reported;
+
+    public static unsafe void check(SymbolTable* symbols, Diagnostics* diagnostics) {
+        BorrowFlow* flow = (BorrowFlow*)Memory.zalloc(sizeof(BorrowFlow));
+        flow.symbols = symbols;
+        flow.diagnostics = diagnostics;
+        flow.types = BorrowTypes.create(symbols);
+        flow.reported = PointerList.create();
+        if (!LifetimeDeclarations.check(symbols, diagnostics, flow.types)) {
+            return;
+        }
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            if (BorrowFlow.has_body(info)) {
+                flow.summarize(info);
+            }
+        }
+    }
+
+    static unsafe bool has_body(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (info.is_extern || info.is_template || info.is_disabled || info.is_refused || info.check_state != 2 || declaration == null) {
+            return false;
+        }
+        if (declaration.kind() != NodeKind::FUNCTION && declaration.kind() != NodeKind::LAMBDA) {
+            return false;
+        }
+        return declaration.first() != null && !declaration.is_library_interface();
+    }
+
+    unsafe void check_function(FunctionInfo* info) {
+        Node* declaration = info.node;
+        this.function = info;
+        this.strict = declaration.has_feature(LanguageFeature.LIFETIMES);
+        this.runs = this.runs + 1;
+        this.run = this.runs;
+        this.slots = 0;
+        this.origins = PointerList.create();
+        this.open = PointerList.create();
+        this.state = BorrowState.create();
+        this.loop = (BorrowLoop*)0;
+        this.declare_parameters(info);
+        this.statement(declaration.first());
+    }
+
+    unsafe void declare_parameters(FunctionInfo* info) {
+        Node* declaration = info.node;
+        if (info.is_instance && info.this_variable != null && !info.is_lambda) {
+            this.declare(info.this_variable);
+            this.hold(info.this_variable, this.receiver_borrows(info));
+        }
+        i32 offset = info.is_instance ? 1 : 0;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* parameter = declaration.child(i);
+            if (parameter.symbol_kind() != SymbolKind.LOCAL) {
+                continue;
+            }
+            LocalVariable* variable = (LocalVariable*)parameter.symbol();
+            this.declare(variable);
+            this.hold(variable, this.parameter_borrows(parameter.type(), variable.type, i + offset));
+        }
+    }
+
+    unsafe void error(Node* at, i32 code, ptr<i8> message) {
+        for (mut i32 i = 0; i < this.reported.length; i = i + 2) {
+            if (this.reported.get(i) == (ptr)(u64)at.token && this.reported.get(i + 1) == (ptr)(u64)code) {
+                return;
+            }
+        }
+        this.reported.push((ptr)(u64)at.token);
+        this.reported.push((ptr)(u64)code);
+        Diagnostics* diagnostics = this.diagnostics;
+        if (this.strict) {
+            diagnostics.error_span(code, at.file_name(), at.line(), at.column(), at.length(), message);
+        } else if (code == DiagnosticErrors.BORROW_OUTLIVES_VALUE) {
+            diagnostics.warning_fix(DiagnosticWarnings.DANGLING_BORROW, at.file_name(), at.line(), at.column(), at.length(), message, null);
+        }
+    }
+
+    // --- locals
+
+    unsafe bool owns(LocalVariable* variable) {
+        return variable.flow_run == this.run;
+    }
+
+    unsafe void declare(LocalVariable* variable) {
+        if (!this.owns(variable)) {
+            variable.flow_run = this.run;
+            variable.flow_slot = this.slots;
+            this.slots = this.slots + 1;
+        }
+        BorrowState* state = this.state;
+        state.put(variable.flow_slot, (BorrowSet*)0);
+        PointerList* open = this.open;
+        open.push((ptr)variable);
+    }
+
+    unsafe void hold(LocalVariable* variable, BorrowSet* set) {
+        if (this.owns(variable)) {
+            BorrowState* state = this.state;
+            state.put(variable.flow_slot, set);
+        }
+    }
+
+    unsafe void hold_more(LocalVariable* variable, BorrowSet* set) {
+        if (this.owns(variable) && set != null) {
+            BorrowState* state = this.state;
+            state.put(variable.flow_slot, BorrowSet.join(state.get(variable.flow_slot), set));
+        }
+    }
+
+    unsafe BorrowSet* held_by(LocalVariable* variable) {
+        if (!this.owns(variable)) {
+            return (BorrowSet*)0;
+        }
+        BorrowState* state = this.state;
+        return state.get(variable.flow_slot);
+    }
+
+    // --- origins
+
+    unsafe BorrowSet* origin(BorrowSet* set, i32 kind, i32 slot, LocalVariable* variable, u32 atom, i32 index) {
+        mut BorrowOrigin wanted = {};
+        wanted.kind = kind;
+        wanted.slot = slot;
+        wanted.variable = variable;
+        wanted.atom = atom;
+        wanted.index = index;
+        PointerList* origins = this.origins;
+        for (mut i32 i = 0; i < origins.length; i = i + 1) {
+            BorrowOrigin* known = (BorrowOrigin*)origins.get(i);
+            if (known.same(&wanted)) {
+                return BorrowSet.with(set, i);
+            }
+        }
+        BorrowOrigin* added = (BorrowOrigin*)Memory.zalloc(sizeof(BorrowOrigin));
+        added.kind = kind;
+        added.slot = slot;
+        added.variable = variable;
+        added.atom = atom;
+        added.index = index;
+        origins.push((ptr)added);
+        return BorrowSet.with(set, origins.length - 1);
+    }
+
+    unsafe BorrowSet* storage_of(LocalVariable* variable) {
+        if (!this.owns(variable)) {
+            return (BorrowSet*)0;
+        }
+        variable.is_lent = true;
+        return this.origin((BorrowSet*)0, BorrowOrigin.LOCAL, BorrowOrigin.OUTER, variable, 0u, 0);
+    }
+
+    // The entries of a set at 'slot' (and those anywhere), placed at 'wanted'. A negative 'slot' takes every entry, and
+    // one of -2 every entry but the outer ones: what a value holds behind its pointer.
+    const i32 EVERY = -1;
+    const i32 INSIDE = -2;
+
+    unsafe BorrowSet* project(BorrowSet* set, i32 slot, i32 wanted) {
+        mut BorrowSet* result = (BorrowSet*)0;
+        if (set == null) {
+            return result;
+        }
+        i32 total = this.origins.length;
+        for (mut i32 i = 0; i < total; i = i + 1) {
+            if (!BorrowSet.has(set, i)) {
+                continue;
+            }
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins.get(i);
+            bool taken = slot == BorrowFlow.EVERY || (slot == BorrowFlow.INSIDE && entry.slot != BorrowOrigin.OUTER) || entry.slot == slot
+                || (slot >= 0 && entry.slot == BorrowOrigin.ANY);
+            if (!taken) {
+                continue;
+            }
+            i32 placed = wanted < 0 ? entry.slot : wanted;
+            result = this.origin(result, entry.kind, placed, entry.variable, entry.atom, entry.index);
+        }
+        return result;
+    }
+
+    unsafe BorrowOrigin* first_local(BorrowSet* set) {
+        if (set == null) {
+            return (BorrowOrigin*)0;
+        }
+        for (mut i32 i = 0; i < this.origins.length; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins.get(i);
+            if (BorrowSet.has(set, i) && entry.is_local()) {
+                return entry;
+            }
+        }
+        return (BorrowOrigin*)0;
+    }
+
+    // --- scopes
+
+    // The locals opened after 'mark' end: what still points at them points at nothing.
+    unsafe void end_locals(BorrowState* state, i32 mark) {
+        PointerList* open = this.open;
+        i32 known = this.origins.length;
+        for (mut i32 i = 0; i < known; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins.get(i);
+            if (entry.kind != BorrowOrigin.LOCAL || !BorrowFlow.opened_after(open, mark, entry.variable)) {
+                continue;
+            }
+            PointerList* held = state.held;
+            for (mut i32 h = 0; h < held.length; h = h + 1) {
+                if (BorrowSet.has((BorrowSet*)held.get(h), i)) {
+                    state.put(h, this.origin((BorrowSet*)held.get(h), BorrowOrigin.DEAD, entry.slot, entry.variable, 0u, 0));
+                }
+            }
+        }
+    }
+
+    static unsafe bool opened_after(PointerList* open, i32 mark, LocalVariable* variable) {
+        for (mut i32 i = mark; i < open.length; i = i + 1) {
+            if (open.get(i) == (ptr)variable) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void leave_scope(i32 mark) {
+        if (this.open.length == mark) {
+            return;
+        }
+        this.end_locals(this.state, mark);
+        this.open.truncate(mark);
+    }
+
+    // --- statements
+
+    unsafe void block(Node* node) {
+        i32 mark = this.open.length;
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            this.statement(node.child(i));
+        }
+        this.leave_scope(mark);
+    }
+
+    unsafe void statement(Node* node) {
+        if (node == null) {
+            return;
+        }
+        switch (node.kind()) {
+            case BLOCK: this.block(node);
+            case VAR_DECL: this.variable(node);
+            case RETURN: this.returned(node);
+            case IF: this.branch(node);
+            case WHILE: this.repeat(node.first(), (Node*)0, node.second(), (Node*)0);
+            case DO_WHILE: this.repeat((Node*)0, (Node*)0, node.second(), node.first());
+            case FOR:
+                i32 mark = this.open.length;
+                this.statement(node.first());
+                this.repeat(node.second(), node.third(), node.fourth(), (Node*)0);
+                this.leave_scope(mark);
+            case SWITCH: this.choose(node);
+            case BREAK:
+                if (this.loop != null) {
+                    this.jump(this.loop.breaks, this.loop.break_mark);
+                }
+            case CONTINUE:
+                if (this.loop != null && this.loop.continues != null) {
+                    this.jump(this.loop.continues, this.loop.continue_mark);
+                }
+            case ATOMIC_STMT:
+                this.value(node.second());
+                this.statement(node.first());
+                this.statement(node.third());
+            default: this.value(node);
+        }
+    }
+
+    unsafe void jump(BorrowState* destination, i32 mark) {
+        if (!this.state.ended) {
+            BorrowState* leaving = BorrowState.copy(this.state);
+            this.end_locals(leaving, mark);
+            destination.join(leaving);
+        }
+        this.end_path();
+    }
+
+    void end_path() {
+        unsafe {
+            this.state = BorrowState.ended_path();
+        }
+    }
+
+    unsafe void variable(Node* node) {
+        mut BorrowSet* initial = (BorrowSet*)0;
+        if (node.first() != null) {
+            initial = this.converted(node.first(), node.value_type());
+        }
+        if (node.symbol_kind() != SymbolKind.LOCAL) {
+            return;
+        }
+        LocalVariable* variable = (LocalVariable*)node.symbol();
+        this.declare(variable);
+        this.hold(variable, initial);
+    }
+
+    unsafe void branch(Node* node) {
+        if (node.op() == 2) {
+            this.statement(node.second());
+            return;
+        }
+        if (node.op() == 3) {
+            this.statement(node.third());
+            return;
+        }
+        this.value(node.first());
+        BorrowState* before = BorrowState.copy(this.state);
+        this.statement(node.second());
+        BorrowState* taken = this.state;
+        this.state = before;
+        this.statement(node.third());
+        this.state.join(taken);
+    }
+
+    unsafe void repeat(Node* condition, Node* step, Node* body, Node* trailing) {
+        BorrowLoop* outer = this.loop;
+        BorrowState* entry = BorrowState.copy(this.state);
+        BorrowLoop* loop = (BorrowLoop*)Memory.zalloc(sizeof(BorrowLoop));
+        loop.breaks = BorrowState.ended_path();
+        loop.break_mark = this.open.length;
+        loop.continue_mark = this.open.length;
+        i32 mark = this.open.length;
+        mut BorrowState* exit = (BorrowState*)0;
+        mut bool changed = true;
+        while (changed) {
+            this.loop = loop;
+            loop.continues = BorrowState.ended_path();
+            this.state = BorrowState.copy(entry);
+            if (condition != null) {
+                this.value(condition);
+                exit = BorrowState.copy(this.state);
+            }
+            this.statement(body);
+            this.leave_scope(mark);
+            this.state.join(loop.continues);
+            if (step != null) {
+                this.value(step);
+            }
+            if (trailing != null) {
+                this.value(trailing);
+                exit = BorrowState.copy(this.state);
+            }
+            changed = entry.join(this.state);
+        }
+        this.loop = outer;
+        this.open.truncate(mark);
+        this.state = exit == null ? BorrowState.ended_path() : exit;
+        this.end_locals(this.state, mark);
+        this.state.join(loop.breaks);
+    }
+
+    // An arm starts from the state before the switch and a 'break' in it leaves the switch.
+    unsafe void choose(Node* node) {
+        this.value(node.first());
+        BorrowLoop* outer = this.loop;
+        BorrowLoop* inner = (BorrowLoop*)Memory.zalloc(sizeof(BorrowLoop));
+        inner.breaks = BorrowState.ended_path();
+        inner.break_mark = this.open.length;
+        if (outer != null) {
+            inner.continues = outer.continues;
+            inner.continue_mark = outer.continue_mark;
+        }
+        this.loop = inner;
+        BorrowState* before = this.state;
+        BorrowState* after = BorrowState.copy(before);
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* arm = node.child(i);
+            this.state = BorrowState.copy(before);
+            i32 mark = this.open.length;
+            for (mut i32 s = 0; s < arm.count(); s = s + 1) {
+                this.statement(arm.child(s));
+            }
+            this.leave_scope(mark);
+            after.join(this.state);
+        }
+        after.join(inner.breaks);
+        this.loop = outer;
+        this.state = after;
+    }
+
+    unsafe void returned(Node* node) {
+        Node* value = node.first();
+        if (value != null) {
+            BorrowSet* set = this.converted(value, this.function.return_type);
+            if (!this.state.ended && this.types.holds_borrow(this.function.return_type)) {
+                this.note_lent(set);
+                this.check_returned(value, set);
+            }
+        }
+        this.end_path();
+    }
+
+    unsafe void check_returned(Node* value, BorrowSet* set) {
+        BorrowOrigin* local = this.first_local(set);
+        if (local != null) {
+            ByteBuffer* message = ByteBuffer.create();
+            message.append(Types.is_pointer(this.function.return_type) ? "cannot return a pointer to a local variable" : "cannot return a view of a local variable");
+            message.append(": '");
+            message.append(local.variable.name);
+            message.append("' ends with the function");
+            this.error(value, DiagnosticErrors.BORROW_OUTLIVES_VALUE, message.cstr());
+            return;
+        }
+        if (this.strict) {
+            this.check_returned_lifetimes(value, set);
+        }
+    }
+}

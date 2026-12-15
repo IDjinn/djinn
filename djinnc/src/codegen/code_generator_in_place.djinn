@@ -1,0 +1,210 @@
+namespace djinnc;
+
+// Return value optimization. A function that returns a large value gets a second form, 'name.into', that takes where the
+// result goes and builds it there; the function itself only calls it, so its signature never changes for function values,
+// libraries and C. A call that initializes a variable, is returned, or is assigned to a variable that nothing borrows
+// (BorrowFlow says so) calls the second form with the final destination, and the value is never copied.
+impl CodeGenerator {
+    // A value up to this many bytes travels in registers.
+    const u64 IN_REGISTERS = 32;
+
+    unsafe bool returns_in_place(FunctionInfo* info) {
+        if (!this.range_opt || this.library_mode || this.foreign_output || info.is_extern || info.is_lambda || info.is_async) {
+            return false;
+        }
+        Node* declaration = info.node;
+        if (info.has_throws || info.is_variadic || declaration == null || declaration.kind() != NodeKind::FUNCTION || declaration.first() == null
+            || declaration.is_library_interface()) {
+            return false;
+        }
+        u32 type = info.return_type;
+        if (!Types.is_struct(type) && !Types.is_array(type)) {
+            return false;
+        }
+        if (Attributes.has(declaration, "NoReturn") || Attributes.has(declaration, "Simd") || this.simd_lanes_of(type) != 0) {
+            return false;
+        }
+        return LLVMABISizeOfType(this.layout_data, this.llvm_type(type)) > CodeGenerator.IN_REGISTERS;
+    }
+
+    unsafe void declare_in_place(FunctionInfo* info) {
+        if (!this.returns_in_place(info)) {
+            return;
+        }
+        IdList* param_types = info.param_types;
+        i32 count = param_types.length;
+        ptr<ptr> params = CodeGenerator.array_of(count + 1);
+        params[0] = LLVMPointerTypeInContext(this.context, 0);
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            params[i + 1] = this.llvm_type(param_types.get(i));
+        }
+        info.in_place_type = LLVMFunctionType(LLVMVoidTypeInContext(this.context), params, (u32)(count + 1), 0);
+        ByteBuffer* name = ByteBuffer.create();
+        name.append(info.name);
+        name.append(".into");
+        info.in_place = LLVMAddFunction(this.module, name.cstr(), info.in_place_type);
+        LLVMSetLinkage(info.in_place, LlvmConst.LINKAGE_INTERNAL);
+
+        ptr result = this.llvm_type(info.return_type);
+        this.add_attribute(info.in_place, 1, "noalias", 0);
+        this.add_attribute(info.in_place, 1, "nonnull", 0);
+        this.add_attribute(info.in_place, 1, "noundef", 0);
+        this.add_attribute(info.in_place, 1, "dereferenceable", LLVMABISizeOfType(this.layout_data, result));
+        this.add_attribute(info.in_place, 1, "align", (u64)LLVMABIAlignmentOfType(this.layout_data, result));
+        // what the function promises about memory says nothing about the destination
+        this.copy_attributes(info, AttributeIndex.FUNCTION, AttributeIndex.FUNCTION);
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            this.copy_attributes(info, (u32)(i + 1), (u32)(i + 2));
+        }
+    }
+
+    unsafe void copy_attributes(FunctionInfo* info, u32 from, u32 to) {
+        u32 count = LLVMGetAttributeCountAtIndex(info.function, from);
+        if (count == 0) {
+            return;
+        }
+        u32 memory = LLVMGetEnumAttributeKindForName("memory", 6);
+        ptr<ptr> attributes = CodeGenerator.array_of((i32)count);
+        LLVMGetAttributesAtIndex(info.function, from, attributes);
+        for (mut i32 i = 0; i < (i32)count; i = i + 1) {
+            if (LLVMIsEnumAttribute(attributes[i]) == 0 || LLVMGetEnumAttributeKind(attributes[i]) != memory) {
+                LLVMAddAttributeAtIndex(info.in_place, to, attributes[i]);
+            }
+        }
+    }
+
+    // The LLVM function that holds the body of a function.
+    static unsafe ptr body_of(FunctionInfo* info) {
+        return info.in_place != null ? info.in_place : info.function;
+    }
+
+    unsafe ptr body_parameter(FunctionInfo* info, i32 index) {
+        return LLVMGetParam(CodeGenerator.body_of(info), (u32)(info.in_place != null ? index + 1 : index));
+    }
+
+    // The function as everyone else sees it: it calls its second form on a local and returns the value.
+    unsafe void define_by_value(FunctionInfo* info) {
+        if (info.in_place == null) {
+            return;
+        }
+        LLVMSetCurrentDebugLocation2(this.builder, (ptr)0);
+        LLVMPositionBuilderAtEnd(this.builder, LLVMAppendBasicBlockInContext(this.context, info.function, "entry"));
+        ptr type = this.llvm_type(info.return_type);
+        ptr slot = LLVMBuildAlloca(this.builder, type, "result");
+        this.align_slot(slot, info.return_type);
+        i32 count = info.param_types.length;
+        ptr<ptr> args = CodeGenerator.array_of(count + 1);
+        args[0] = slot;
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            args[i + 1] = LLVMGetParam(info.function, (u32)i);
+        }
+        LLVMBuildCall2(this.builder, info.in_place_type, info.in_place, args, (u32)(count + 1), "");
+        LLVMBuildRet(this.builder, LLVMBuildLoad2(this.builder, type, slot, "result.value"));
+    }
+
+    // Generates a call with its result at 'destination', when the callee has a form for that. The destination is new
+    // memory or a variable no one borrows: the callee cannot see it through its arguments.
+    unsafe bool call_into(Node* node, u32 wanted, ptr destination) {
+        if (node.kind() != NodeKind::CALL || node.symbol_kind() == SymbolKind.CLOSURE_CALL || node.value_type() != wanted) {
+            return false;
+        }
+        i32 kind = node.first().symbol_kind();
+        if (kind != SymbolKind.FUNCTION && kind != SymbolKind.STATIC_METHOD && kind != SymbolKind.INSTANCE_METHOD) {
+            return false;
+        }
+        FunctionInfo* callee = (FunctionInfo*)node.first().symbol();
+        if (callee == null || callee.in_place == null || callee.return_type != wanted) {
+            return false;
+        }
+        this.destination = destination;
+        this.gen_expression(node);
+        return true;
+    }
+
+    unsafe Value* build_into(FunctionInfo* info, ptr<ptr> args, i32 given, ptr destination) {
+        ptr<ptr> shifted = CodeGenerator.array_of(given + 1);
+        shifted[0] = destination;
+        for (mut i32 i = 0; i < given; i = i + 1) {
+            shifted[i + 1] = args[i];
+        }
+        LLVMBuildCall2(this.builder, info.in_place_type, info.in_place, shifted, (u32)(given + 1), "");
+        return Value.create(LLVMGetUndef(this.llvm_type(info.return_type)), info.return_type);
+    }
+
+    // Stores what a 'return' gives where the caller asked for it.
+    unsafe void return_in_place(Node* value, FunctionInfo* info) {
+        ptr destination = LLVMGetParam(info.in_place, 0);
+        FunctionContext* function_context = this.function_context;
+        bool is_there = value.kind() == NodeKind::IDENTIFIER && value.symbol() == (ptr)function_context.result_variable && value.symbol() != null;
+        if (!is_there && !this.call_into(value, info.return_type, destination)) {
+            Value* returned = this.gen_expression(value);
+            LLVMBuildStore(this.builder, this.coerce(returned, info.return_type), destination);
+        }
+        this.release_moved(value);
+        this.emit_commits(0);
+        this.emit_drops(0);
+        this.emit_frame_pop();
+        LLVMBuildRetVoid(this.builder);
+    }
+
+    // 'x = f(...)' may build the new value over the old one: 'f' cannot read 'x' when nothing borrows it.
+    unsafe bool assign_in_place(Node* node, ptr address) {
+        Node* target = node.first();
+        if (target.kind() != NodeKind::IDENTIFIER || target.symbol_kind() != SymbolKind.LOCAL || this.current_function().is_lambda) {
+            return false;
+        }
+        LocalVariable* variable = (LocalVariable*)target.symbol();
+        if (variable.flow_run == 0 || variable.is_lent || variable.is_volatile || variable.type != node.value_type()
+            || Ownership.needs_dispose(this.symbols, variable.type)) {
+            return false;
+        }
+        return this.call_into(node.second(), variable.type, address);
+    }
+
+    // The local every 'return' of the body gives back, which can live in the result from its declaration.
+    unsafe LocalVariable* returned_variable(FunctionInfo* info) {
+        if (info.in_place == null) {
+            return (LocalVariable*)0;
+        }
+        mut ptr found = (ptr)0;
+        if (!this.same_returned(info.node.first(), &found) || found == null) {
+            return (LocalVariable*)0;
+        }
+        LocalVariable* variable = (LocalVariable*)found;
+        Node* declaration = variable.node;
+        bool declared_here = declaration != null && declaration.kind() == NodeKind::VAR_DECL && declaration.symbol() == found;
+        return declared_here && variable.type == info.return_type && !variable.is_volatile ? variable : (LocalVariable*)0;
+    }
+
+    unsafe bool same_returned(Node* node, ptr* found) {
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::LAMBDA) {
+            return true;
+        }
+        if (kind == NodeKind::RETURN) {
+            Node* value = node.first();
+            if (value == null || value.kind() != NodeKind::IDENTIFIER || value.symbol_kind() != SymbolKind.LOCAL) {
+                return false;
+            }
+            if (*found != null && *found != value.symbol()) {
+                return false;
+            }
+            *found = value.symbol();
+            return true;
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0u && !this.same_returned(Ast.at((i32)stored), found)) {
+                return false;
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (!this.same_returned(node.child(i), found)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}

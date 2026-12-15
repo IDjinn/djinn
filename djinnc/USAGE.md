@@ -110,6 +110,7 @@ compiler:
 | Feature | On from | What changes |
 |---|---|---|
 | `namespace-externs` | 0.8 | Reserved for the visibility of `extern` declarations without `public`; it changes nothing yet. |
+| `lifetimes` | 0.15 | A borrow that outlives what it points at is error `E5006` (a warning, `E6024`, without the feature), and a safe function whose result may borrow from several parameters says which with a lifetime (`E5011`). See "Lifetimes" in `GRAMMAR.md`. |
 
 ## Options
 

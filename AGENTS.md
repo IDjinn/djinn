@@ -15,7 +15,7 @@ with parser changes), `djinnc/USAGE.md` (options), `djinnc/LIBRARY.md`, `example
 implemented): `djinnc/GUARANTEES.md`, `djinnc/WEB_API.md` (the `std::web` API framework).
 
 - **Types**: `i8`–`i64`, `u8`–`u64`, `f32`/`f64`, `nint`, `bool`, `str` (trivial view), `string` (owned
-  heap text), `arr<T>`, `slice<T>`, pointers (`T*`, `ptr<T>`), `T?` nullable with `??`, `object`, `auto`. Integer overflow
+  heap text), `arr<T>` and `slice<T>` (views of stack or heap memory, converting to each other), pointers (`T*`, `ptr<T>`), `T?` nullable with `??`, `object`, `auto`. Integer overflow
   modes via literal suffix or type: `w`rapped / `t`rapped / `c`hecked / `s`aturating. Without a suffix the file's
   default applies: wrap, or checked under `overflow: "checked"` / `--overflow=checked` (`ast/node/overflow_default.djinn`,
   `Node.runtime_mode()`). The std, the libraries and djinnc itself are written for `checked` and set it in `djinn.proj`. The
@@ -64,8 +64,20 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
 - **Borrow checker**: `T* p = &x;` (safe pointer to a local) borrows `x` until `p` leaves scope. While live, assigning,
   `x++` or moving `x` is an error, and a second `&x` is an error when `x` is `mut` (exclusive); borrows of immutable `x`
   are shared. Diagnostic `BORROW_CONFLICT`. Limits: only a declaration initialized directly with `&x` is tracked (not
-  borrows passed to calls or stored in fields), reads are not checked, there is no flow analysis (the borrow lasts the
-  whole scope), and `return &local;` is an error.
+  borrows passed to calls or stored in fields), reads are not checked, and the borrow lasts the whole scope.
+- **Lifetimes** (feature `lifetimes`, language 0.15; see "Lifetimes" in `GRAMMAR.md`): `BorrowFlow`
+  (`semantic/borrow/`) runs over the typed AST of the whole program after the type checker and follows which locals and
+  parameters each variable may point at (`BorrowSet`, a set of `BorrowOrigin`), joining branches and repeating loops.
+  `E5006` a borrow outlives its value, `E5011`/`E5012`/`E5013` about the signatures (`LifetimeDeclarations`); sources
+  without the feature get only warning `E6024`. A function without lifetimes that is `unsafe` or older than the feature
+  is summarized from its body (`FunctionInfo.lent_parameters`), and a library records the ones that lend nothing
+  (`Effects.LENDS_NOTHING`). Lifetimes live in `TypeRef.lifetimes` and `GenericParams.lifetimes`, apart from the type
+  arguments: `Node.generics()` is null for a declaration that has only lifetimes, `Node.declared_params()` is not.
+  The source of `djinnc` cannot write `'a` until the release it is built with can parse it.
+- **Results built in place** (`codegen/code_generator_in_place.djinn`, optimized programs only): a function that returns
+  more than 32 bytes gets a second form `name.into` that takes the destination. A declaration, a `return` and an
+  assignment to a local nothing borrows (`LocalVariable.is_lent`, set by `BorrowFlow`) call it directly, and a local
+  every `return` gives back lives in the destination from its declaration.
 - **Pointers across a suspend** (`POINTER_ACROSS_SUSPEND`, E5010): a local or parameter of type `T*`/`ptr<T>` declared before an `await` cannot be used after it (a resume may happen on another thread; atomic pointer access is not implemented, issue #54). Assigning it again re-arms it. Exempt: `void*` handles, `this`, and uses inside `unsafe`. Not tracked: `.sync`, loops that carry the pointer into the next iteration, `str`/`arr`/`slice` views.
 - Heap ownership types live in `std/memory`: `owner<T>` (single owner, frees on dispose), `shared<T>` (atomic refcount),
   plus `arena`, `pool` and `allocator`.

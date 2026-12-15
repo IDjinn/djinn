@@ -1,0 +1,574 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// Borrows that outlive what they point at, and the lifetimes that say what a result borrows from (issue 327).
+struct LifetimeTests {
+    void is_dangling(str source, i32 line, i32 column) {
+        Verify.source(source).with_flag("--lang=0.15").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE).at(line, column));
+    }
+
+    void is_rejected(str source, i32 code) {
+        Verify.source(source).with_flag("--lang=0.15").diagnostics(Expected.error(code));
+    }
+
+    void runs(str source, i32 exit) {
+        Verify.source(source).with_flag("--lang=0.15").runs(Expected.exit(exit));
+    }
+
+    void runs_with_std(str source, i32 exit) {
+        Verify.source(source).with_std().with_flag("--lang=0.15").runs(Expected.exit(exit));
+    }
+
+    // --- a pointer to a local, through something else
+
+    [Test]
+    void through_a_variable() {
+        this.is_dangling("""
+i32* f() {
+    i32 x = 7;
+    i32* p = &x;
+    return p;
+}
+i32 main() { return *f(); }
+""", 4, 12);
+    }
+
+    [Test]
+    void through_a_cast() {
+        this.is_dangling("""
+i32* f() {
+    i32 x = 7;
+    return (i32*)&x;
+}
+i32 main() { return *f(); }
+""", 3, 12);
+    }
+
+    [Test]
+    void through_a_field() {
+        this.is_dangling("""
+struct P { i32 v; }
+i32* f() {
+    P s = { .v = 7 };
+    return &s.v;
+}
+i32 main() { return *f(); }
+""", 4, 12);
+    }
+
+    [Test]
+    void inside_a_struct() {
+        this.is_dangling("""
+struct Holder { i32* p; }
+Holder f() {
+    i32 x = 7;
+    return { .p = &x };
+}
+i32 main() { return *f().p; }
+""", 4, 12);
+    }
+
+    [Test]
+    void an_element_of_an_inline_array() {
+        this.is_dangling("""
+i32* f() {
+    i32[3] a = [5, 6, 7];
+    return &a[0];
+}
+i32 main() { return *f(); }
+""", 3, 12);
+    }
+
+    [Test]
+    void an_element_of_an_array_literal() {
+        this.is_dangling("""
+i32* f() {
+    arr<i32> a = [7, 8];
+    return &a[0];
+}
+i32 main() { return *f(); }
+""", 3, 12);
+    }
+
+    [Test]
+    void a_view_of_a_string() {
+        this.is_dangling("""
+str f(i32 n) {
+    string s = $"value {n}";
+    str v = s;
+    return v;
+}
+i32 main() { return (i32)f(1).length; }
+""", 4, 12);
+    }
+
+    [Test]
+    void through_a_call() {
+        this.is_dangling("""
+i32* identity(i32* p) { return p; }
+i32* f() {
+    i32 x = 7;
+    return identity(&x);
+}
+i32 main() { return *f(); }
+""", 4, 20);
+    }
+
+    [Test]
+    void through_a_branch() {
+        this.is_dangling("""
+i32* f(i32* other, bool own) {
+    i32 x = 7;
+    mut i32* p = other;
+    if (own) {
+        p = &x;
+    }
+    return p;
+}
+i32 main() { return 0; }
+""", 7, 12);
+    }
+
+    [Test]
+    void captured_by_a_lambda() {
+        this.is_dangling("""
+fn() -> i32 f() {
+    i32 x = 3;
+    i32* p = &x;
+    return () => *p;
+}
+i32 main() { return 0; }
+""", 4, 12);
+    }
+
+    [Test]
+    void a_view_of_an_inline_array() {
+        Verify.source("""
+import std::types;
+import std::collections;
+slice<i32> f() {
+    i32[3] a = [5, 6, 7];
+    slice<i32> view = a;
+    return view;
+}
+i32 main() { return 0; }
+""").with_std().with_flag("--lang=0.15").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE).at(6, 12));
+    }
+
+    [Test]
+    void stored_through_a_parameter() {
+        this.is_rejected("""
+struct Holder { i32* p; }
+void f(Holder* out) {
+    i32 x = 7;
+    out.p = &x;
+}
+i32 main() { return 0; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void read_after_the_scope_of_the_owner() {
+        this.is_dangling("""
+i32 main() {
+    i32 first = 1;
+    mut i32* p = &first;
+    {
+        i32 inner = 2;
+        p = &inner;
+    }
+    return *p;
+}
+""", 8, 13);
+    }
+
+    [Test]
+    void read_in_the_next_turn_of_a_loop() {
+        this.is_rejected("""
+i32 main() {
+    i32 first = 0;
+    mut i32* p = &first;
+    mut i32 total = 0;
+    for (i32 i in 0..3) {
+        total = total + *p;
+        i32 own = i;
+        p = &own;
+    }
+    return total;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void kept_by_a_container() {
+        Verify.source("""
+import std::types;
+import std::collections;
+array<str> f() {
+    string s = $"a{1}";
+    unsafe {
+        mut array<str> list = array<str>();
+        list.push(s);
+        return list;
+    }
+}
+i32 main() { return 0; }
+""").with_std().with_flag("--lang=0.15").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE).at(8, 16));
+    }
+
+    // --- what stays valid
+
+    [Test]
+    void values_are_copied_out() {
+        this.runs_with_std("""
+import std::types;
+import std::collections;
+struct P { i32 v; }
+P value() { P s = { .v = 7 }; return s; }
+fn() -> i32 captured() { i32 x = 3; return () => x; }
+object boxed() { i32 x = 5; return x; }
+object element() { arr<object> a = [4, 5]; return a[1]; }
+arr<i32> literal() { arr<i32> a = [1, 2]; return a; }
+slice<i32> viewed() { arr<i32> a = [1, 2]; return a; }
+i32 main() {
+    mut i32 total = value().v + captured()() + (i32)literal().length + (i32)viewed().length;
+    if (boxed() is i32 five) { total = total + five; }
+    if (element() is i32 last) { total = total + last; }
+    return total;
+}
+""", 24);
+    }
+
+    [Test]
+    void a_variable_that_was_assigned_again() {
+        this.runs("""
+i32 main() {
+    i32 first = 5;
+    mut i32* p = &first;
+    {
+        i32 inner = 2;
+        p = &inner;
+        p = &first;
+    }
+    return *p;
+}
+""", 5);
+    }
+
+    [Test]
+    void what_a_container_gives_back() {
+        this.runs_with_std("""
+import std::types;
+import std::collections;
+str f(str text) {
+    unsafe {
+        mut array<str> list = array<str>();
+        list.push(text);
+        return list.get(0u);
+    }
+}
+i32 main() { return (i32)f("abcd").length; }
+""", 4);
+    }
+
+    // --- signatures
+
+    [Test]
+    void a_result_names_the_parameter_it_borrows() {
+        this.runs("""
+str<'a> pick<'a>(str<'a> text, str key) { return text; }
+str<'a> longest<'a>(str<'a> x, str<'a> y) { return x.length > y.length ? x : y; }
+str f(str text) {
+    string key = $"k{1}";
+    return pick(text, key);
+}
+i32 main() { return (i32)(f("abc").length + longest("ab", "abcd").length); }
+""", 7);
+    }
+
+    [Test]
+    void every_parameter_with_the_lifetime_counts() {
+        this.is_dangling("""
+str<'a> longest<'a>(str<'a> x, str<'a> y) { return x.length > y.length ? x : y; }
+str f(str text) {
+    string key = $"k{1}";
+    return longest(text, key);
+}
+i32 main() { return 0; }
+""", 4, 19);
+    }
+
+    [Test]
+    void a_struct_carries_a_lifetime() {
+        this.runs("""
+struct Token<'a> { str<'a> text; }
+struct Lexer<'a> {
+    str<'a> source;
+    public Token<'a> whole() { return { .text = this.source }; }
+}
+Token<'s> next<'s>(Lexer<'s>* lexer) { return { .text = lexer.source }; }
+str f(str text) {
+    Lexer lexer = { .source = text };
+    Token token = next(&lexer);
+    return token.text;
+}
+str g(str text) {
+    Lexer lexer = { .source = text };
+    return lexer.whole().text;
+}
+i32 main() { return (i32)(f("abc").length + g("ab").length); }
+""", 5);
+    }
+
+    [Test]
+    void a_lifetime_outlives_another() {
+        this.runs("""
+str<'b> shorten<'a, 'b>(str<'a> x, str<'b> y) where 'a : 'b { return x.length < y.length ? x : y; }
+i32* 'b nearer<'a : 'b, 'b>(i32*'a x, i32*'b y) { return x; }
+i32 main() {
+    i32 a = 4;
+    i32 b = 5;
+    return (i32)shorten("ab", "abc").length + *nearer(&a, &b);
+}
+""", 6);
+    }
+
+    [Test]
+    void static_and_the_unnamed_lifetime() {
+        this.runs("""
+str<'static> name(str a, str b) { return "name"; }
+str<'_> same(str<'_> a) { return a; }
+i32 main() { return (i32)(name("a", "b").length + same("abc").length); }
+""", 7);
+    }
+
+    [Test]
+    void generic_parameters_follow_the_lifetimes() {
+        this.runs_with_std("""
+import std::types;
+import std::collections;
+slice<'a, T> rest<'a, T>(slice<'a, T> items) {
+    unsafe { return items.sub(1u, items.length - 1u); }
+}
+i32 main() { arr<i32> a = [4, 5, 6]; return rest(a)[0u]; }
+""", 5);
+    }
+
+    [Test]
+    void a_type_parameter_is_no_source() {
+        this.runs_with_std("""
+import std::types;
+import std::collections;
+slice<T> keep<T>(slice<T> items, T extra) { return items; }
+i32 main() { arr<str> a = ["a", "b"]; return (i32)keep(a, "c").length; }
+""", 2);
+        Verify.source("""
+import std::types;
+import std::collections;
+slice<T> keep<T>(slice<T> items, T extra) { return items; }
+slice<str> f(slice<str> items) {
+    string s = $"a{1}";
+    str view = s;
+    return keep(items, view);
+}
+i32 main() { return 0; }
+""").with_std().with_flag("--lang=0.15").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE).at(7, 16));
+    }
+
+    [Test]
+    void a_char_is_not_a_lifetime() {
+        this.runs("""
+i32 main() { char c = 'a'; return c == 'a' ? 1 : 0; }
+""", 1);
+    }
+
+    [Test]
+    void a_missing_lifetime() {
+        this.is_rejected("""
+str first(str a, str b) { return a; }
+i32 main() { return 0; }
+""", DiagnosticErrors.MISSING_LIFETIME);
+    }
+
+    [Test]
+    void the_wrong_lifetime() {
+        this.is_rejected("""
+str<'a> f<'a>(str<'a> a, str b) { return b; }
+i32 main() { return 0; }
+""", DiagnosticErrors.LIFETIME_MISMATCH);
+        this.is_rejected("""
+str<'b> f<'a, 'b>(str<'a> a, str<'b> b) { return a; }
+i32 main() { return 0; }
+""", DiagnosticErrors.LIFETIME_MISMATCH);
+        this.is_rejected("""
+str<'static> f(str a) { return a; }
+i32 main() { return 0; }
+""", DiagnosticErrors.LIFETIME_MISMATCH);
+        this.is_rejected("""
+struct Names {
+    str first;
+    public str other(str x) { return x; }
+}
+i32 main() { return 0; }
+""", DiagnosticErrors.LIFETIME_MISMATCH);
+    }
+
+    [Test]
+    void an_unknown_lifetime() {
+        this.is_rejected("""
+str<'b> f<'a>(str<'a> a) { return a; }
+i32 main() { return 0; }
+""", DiagnosticErrors.INVALID_LIFETIME);
+        this.is_rejected("""
+struct Token<'a> { str<'a> text; }
+i32 f<'a, 'b>(Token<'a, 'b> token) { return 0; }
+i32 main() { return 0; }
+""", DiagnosticErrors.INVALID_LIFETIME);
+    }
+
+    // --- sources before the feature
+
+    [Test]
+    void an_older_source_gets_a_warning() {
+        Verify.source("""
+i32* f() {
+    i32 x = 7;
+    i32* p = &x;
+    return p;
+}
+str first(str a, str b) { return a; }
+i32 main() { return (i32)first("abc", "d").length; }
+""").runs(Expected.exit(3).and_warning(DiagnosticWarnings.DANGLING_BORROW).at(4, 12));
+    }
+
+    [Test]
+    void the_feature_alone_turns_it_on() {
+        Verify.source("""
+i32* f() {
+    i32 x = 7;
+    i32* p = &x;
+    return p;
+}
+i32 main() { return 0; }
+""").with_flag("--lang-feature=lifetimes").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE));
+    }
+}
+
+// 'arr<T>' and 'slice<T>' are views, of the stack or of the heap, and an inline array converts to them in place.
+struct ArrayViewTests {
+    [Test]
+    void views_convert_both_ways() {
+        Verify.source("""
+import std::types;
+import std::collections;
+i32 sum(slice<i32> items) { mut i32 t = 0; for (i32 x in items) { t = t + x; } return t; }
+i32 sum_arr(arr<i32> items) { mut i32 t = 0; for (i32 x in items) { t = t + x; } return t; }
+struct Box { i32[3] a; }
+i32 main() {
+    i32[3] inline = [1, 2, 3];
+    arr<i32> literal = [4, 5];
+    slice<i32> view = literal;
+    arr<i32> back = view;
+    mut Box box = { .a = [1, 1, 1] };
+    slice<i32> seen = box.a;
+    box.a[0] = 5;
+    return sum(inline) + sum_arr(inline) + sum_arr(back) + sum(seen);
+}
+""").with_std().runs(Expected.exit(28));
+    }
+
+    [Test]
+    void a_view_needs_memory() {
+        Verify.source("""
+import std::types;
+import std::collections;
+i32[2] pair() { return [1, 2]; }
+i32 sum(slice<i32> items) { return 0; }
+i32 main() { return sum(pair()); }
+""").with_std().diagnostics(Expected.error(DiagnosticErrors.IMPLICIT_CONVERSION));
+    }
+}
+
+// A large result is built where the caller keeps it. The observable behaviour never changes.
+struct InPlaceResultTests {
+    static str program() {
+        return """
+struct Big {
+    i64[8] data;
+    i64 tag;
+    public Big with_tag(i64 tag) {
+        mut Big copy = { .tag = tag };
+        copy.data[0] = this.tag;
+        return copy;
+    }
+    public i64 sum() { return this.data[0] * 100 + this.tag; }
+}
+Big of(i64 tag) { return { .tag = tag }; }
+Big next(Big b) {
+    mut Big r = { .tag = b.tag + 1 };
+    r.data[0] = b.tag;
+    return r;
+}
+Big choose(bool first, i64 a) {
+    Big x = of(a);
+    Big y = of(a * 2);
+    if (first) { return x; }
+    return y;
+}
+Big read_back(Big* old) {
+    mut Big r = { .tag = 5 };
+    r.data[0] = old.tag;
+    return r;
+}
+i32 main() {
+    mut Big a = of(1);
+    a = next(a);
+    if (a.sum() != 102) { return 1; }
+    a = a.with_tag(7);
+    if (a.sum() != 207) { return 2; }
+    if (choose(true, 4).tag != 4 || choose(false, 4).tag != 8) { return 3; }
+    mut Big c = of(3);
+    c = read_back(&c);
+    if (c.sum() != 305) { return 4; }
+    fn(i64) -> Big indirect = of;
+    if (indirect(12).tag != 12) { return 5; }
+    return 42;
+}
+""";
+    }
+
+    [Test]
+    void results_are_the_same_with_and_without_it() {
+        Verify.source(InPlaceResultTests.program()).runs(Expected.exit(42));
+        Verify.source(InPlaceResultTests.program()).optimized(2).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void owners_are_dropped_once() {
+        Verify.source("""
+import std::types;
+unsafe static mut i32 drops = 0;
+struct Holder : Disposable {
+    i64[8] data;
+    i64 id;
+    public void disposable() { unsafe { drops = drops + 1; } }
+}
+Holder make(i64 id) { Holder h = { .id = id }; return h; }
+Holder pick(i64 id) {
+    Holder other = make(99);
+    Holder h = make(id);
+    return h;
+}
+unsafe i32 main() {
+    {
+        Holder h = pick(1);
+        if (h.id != 1 || drops != 1) { return 1; }
+    }
+    return drops;
+}
+""").with_std().optimized(2).runs(Expected.exit(2));
+    }
+}

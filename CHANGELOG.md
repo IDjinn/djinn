@@ -2,8 +2,19 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-14
+
 ### Added
 
+- Lifetimes, with Rust's syntax: `str<'a> pick<'a>(str<'a> text, str key)`, `i32*'a`, `struct Token<'a>`, `'static`, `'_` and
+  `where 'a : 'b` (#327). From language 0.15 (`language: "0.15"`, or the feature `lifetimes`) the compiler follows borrows
+  through variables, casts, fields, elements, structs, containers, lambdas and calls: one that outlives its value is
+  `E5006`, a result that may borrow from several parameters needs a lifetime (`E5011`), and `E5012`/`E5013` report
+  signatures that do not hold. Sources in an older language compile as before, with warning `E6024` where a borrow
+  dangles. See "Lifetimes" in `GRAMMAR.md`.
+- `arr<T>` and `slice<T>` convert to each other, and an inline array `T[N]` converts to both, as a view of the same memory.
+- Return value optimization: in an optimized build a result of more than 32 bytes is built directly in the variable that
+  receives it, without copies.
 - Lint warnings, on the program's own files: a comparison of an expression with itself (`E6015`), `==`/`!=` on floats
   (`E6016`), a local hiding a member (`E6017`), a pointer that is always `null` where it is dereferenced (`E6018`),
   `i <= xs.length` guarding `xs[i]` (`E6019`), `&`/`|` on booleans that should short-circuit (`E6020`) and integer
