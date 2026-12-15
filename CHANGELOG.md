@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-15
+
 ### Added
 
 - A `T*?` local or parameter that a null check decided is a `T*` there (`if (p != null) take(p);`, `if (p == null) return;`, `p != null && take(p)`, loops, `?:`), `p!` (null-forgiving, stops on null and narrows `p`), `p?[i]` and `p?.flag` on a `bool` member (false when `p` is null). In the std's `T*?` the conversion to `T*` no longer produces invalid IR.
