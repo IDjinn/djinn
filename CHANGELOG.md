@@ -13,6 +13,11 @@
 - `fuzz/`: targets `html` (the `libs/ui` HTML writer over hostile tags, attributes, texts and island props) and
   `image_url` (the placeholder sent as a `data:` URL, through the image loader).
 
+### Fixed
+
+- `fuzz/`: the `html` target read 31 characters of a URL where the writer reads 32, so `data:image/png` followed by 17
+  spaces and a `,` was reported as a non-raster `data:` URL (#331). It now reads 63; the writer was right.
+
 ## [0.14.0] - 2026-12-14
 
 ### Fixed
