@@ -9,3 +9,5 @@ tar -C "$root/djinnc" --exclude='*_test.djinn' --exclude=build -cf - djinn.proj 
 mkdir -p "$dest/shared"
 cp "$root/std/sys/spectre_progress.djinn" "$dest/shared/"
 sed -i 's|\.\./std/sys/|shared/|' "$dest/djinn.proj"
+# the seed only has to read the source: its borrow checker is older, the verification starts with stage1
+sed -i '/^ *language-features:/d' "$dest/djinn.proj"

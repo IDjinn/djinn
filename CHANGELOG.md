@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `djinnc` is checked by its own borrow checker (`language-features: ['lifetimes']`); `tools/seed_source.sh` drops the feature from the copy the seed builds, so the seed only has to read the `'a` syntax.
+
+### Fixed
+
+- `E5012` on a function that returns what a `S*'a` parameter points at when `S` holds pointers itself (`Node*'a f<'a>(Node*'a n) { return n; }`).
+
 ## [0.15.0] - 2026-12-14
 
 ### Added
