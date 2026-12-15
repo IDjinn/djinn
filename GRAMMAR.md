@@ -631,7 +631,7 @@ unary                = ( "!" | "-" | "~" | "*" | "&" | "++" | "--" ) unary | cas
 cast                 = "(" type [ "!" ] ")" unary ;                  (* "!": the checked value of a refinement type *)
 await_expr           = "await" unary ;
 blocking_wait        = postfix "." "sync" ;   (* not followed by "(" or "<"; same node as await_expr, blocking *)
-postfix              = primary { "." IDENTIFIER [ generic_args ] | "?." IDENTIFIER | "!." IDENTIFIER | "[" expression "]"   (* primary may be Name<args> before "." *)
+postfix              = primary { "." IDENTIFIER [ generic_args ] | "?." IDENTIFIER | "!." IDENTIFIER | "?[" expression "]" | "!" | "[" expression "]"   (* primary may be Name<args> before "." *)
                      | "(" [ arg_list ] ")" | "++" | "--" | value_switch } ;
 
 primary              = INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | INTERP_STRING | CHAR_LITERAL | "true" | "false" | "null"
@@ -658,8 +658,16 @@ lambda_param         = [ "mut" ] [ type ] IDENTIFIER ;
 argument             = [ IDENTIFIER ":" ] expression ;
 ```
 
-- `p?.m` yields a nullable pointer (null when `p` is null); `p!.m` unwraps (error on a value that is not nullable); `a ?? b`
-  falls back when `a` is null; `a ??= b` assigns when null.
+- `p?.m` yields a nullable pointer (null when `p` is null) when `m` is a pointer, and a `bool` that is false when `p` is
+  null (`if (p?.ready)`); any other member has no value to stand for null (`E3041`). `p?[i]` is the same for an index
+  (written together: `c ? [1] : x` is a conditional). `p!.m` and `p!` unwrap and stop the program when `p` is null (error
+  on a value that is not nullable); `a ?? b` falls back when `a` is null; `a ??= b` assigns when null. `p!` is written
+  before `)`, `]`, `}`, `;`, `,`, `:`, `?`, `??`, `==`, `!=`, `&&`, `||`, `[` or `?.`.
+- A local or parameter `T*?` whose address is never taken is a `T*` where a null check decided it: in the branch of
+  `if (p != null)` / `p == null`, after an `if` whose other branch always leaves (`return`, `throw`, `break`,
+  `continue`), in the right side of `&&` / `||` and in the arms of `?:`, in the body of a loop that tests it, after
+  `p!`, after `p?.m` is true, and after it is assigned a `T*`. An assignment to it, or to it anywhere in a loop or
+  `switch`, makes it unknown again. A field or an element is never followed: copy it into a local.
 - `&function` is the address of a plain, non-generic function as `ptr`. `[Abi(C)]` on a function (also `Stdcall`,
   `Fastcall`, `SysV`, `Win64`) makes it safe to hand that pointer to C code (a window procedure, a `qsort` comparator):
   the function keeps the named calling convention and stays in the binary, and its signature may only use integers,

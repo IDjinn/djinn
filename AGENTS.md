@@ -73,7 +73,7 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
   is summarized from its body (`FunctionInfo.lent_parameters`), and a library records the ones that lend nothing
   (`Effects.LENDS_NOTHING`). Lifetimes live in `TypeRef.lifetimes` and `GenericParams.lifetimes`, apart from the type
   arguments: `Node.generics()` is null for a declaration that has only lifetimes, `Node.declared_params()` is not.
-  The source of `djinnc` cannot write `'a` until the release it is built with can parse it.
+  `djinnc` itself is checked with the feature on and writes `'a` where it needs it; `tools/seed_source.sh` drops the feature for the seed (an older checker), and the seed must be 0.15 or later to read `'a`.
 - **Results built in place** (`codegen/code_generator_in_place.djinn`, optimized programs only): a function that returns
   more than 32 bytes gets a second form `name.into` that takes the destination. A declaration, a `return` and an
   assignment to a local nothing borrows (`LocalVariable.is_lent`, set by `BorrowFlow`) call it directly, and a local

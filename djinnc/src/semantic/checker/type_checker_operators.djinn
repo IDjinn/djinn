@@ -13,7 +13,7 @@ impl TypeChecker {
         return candidate;
     }
 
-    Node* conditional_access_of(Node* conditional) {
+    Node*'a conditional_access_of<'a>(Node*'a conditional) {
         Node* chain = conditional.first();
         if (chain.kind() == NodeKind::CALL) {
             return chain.first();
@@ -21,10 +21,18 @@ impl TypeChecker {
         return chain;
     }
 
+    // 'p?.m' and 'p?[i]': null when 'p' is, else the member. A pointer member gives a nullable pointer and a 'bool' gives
+    // false for null; any other member has no value to stand for null.
     unsafe u32 check_conditional_member_access(Node* node) {
         Node* chain = node.first();
         Node* access = this.conditional_access_of(node);
+        Node* outer_parent = this.conditional_parent;
+        this.conditional_parent = access;
+        if (access.kind() == NodeKind::INDEX) {
+            this.unwrap_index_base(access);
+        }
         u32 chain_type = this.check_expression(chain, 0);
+        this.conditional_parent = outer_parent;
         Node* checked_base = access.first();
         bool base_was_unwrapped = checked_base.kind() == NodeKind::UNARY && checked_base.op_kind() == TokenKind::BANG_DOT;
         if (!base_was_unwrapped) {
@@ -32,14 +40,32 @@ impl TypeChecker {
             return chain_type;
         }
         SymbolTable* symbols = this.symbols;
+        if (chain_type == Types.bool_type()) {
+            return chain_type;
+        }
         if (Types.is_pointer(chain_type) && Types.is_safe_pointer(chain_type)) {
             return symbols.nullable_of_pointer(chain_type, this.scope);
         }
         if (this.pointer_type_inside_nullable_type(chain_type) != 0) {
             return chain_type;
         }
-        this.error_code(node, DiagnosticErrors.INVALID_OPERATOR_OPERAND, "'?.' needs a member of pointer type, because its result is a nullable pointer");
+        this.error_code(node, DiagnosticErrors.INVALID_OPERATOR_OPERAND, "'?.' gives a pointer member or a 'bool', because null has no other value to stand for: write 'p != null ? p.m : fallback'");
         return chain_type;
+    }
+
+    // The base of 'p?[i]' is checked here, since the access that unwraps it is an index.
+    unsafe void unwrap_index_base(Node* index) {
+        Node* base = index.first();
+        u32 type = this.check_expression(base, 0);
+        u32 unwrapped = this.payload_inside_nullable_type(type);
+        if (unwrapped == 0) {
+            return;
+        }
+        Node* unwrap = Node.create(NodeKind::UNARY, base.token);
+        unwrap.set_op_kind(TokenKind::BANG_DOT);
+        unwrap.set_first(base);
+        unwrap.set_value_type(unwrapped);
+        index.set_first(unwrap);
     }
 
     u32 check_unary(Node* node, u32 expected) {
@@ -78,6 +104,10 @@ impl TypeChecker {
                 if (target == 0) {
                     this.error_code(node, DiagnosticErrors.INVALID_OPERATOR_OPERAND, "the operand of '!.' must be a nullable type");
                     return nullable;
+                }
+                if (this.is_narrowable(node.first())) {
+                    PointerList* known = this.nonnull;
+                    known.push(node.first().symbol());
                 }
                 return target;
         }
@@ -630,7 +660,12 @@ impl TypeChecker {
                 return this.check_operator(node, op, first, second);
             }
             this.require_condition(node.first(), first);
+            PointerList* before = MoveFlow.copy(this.nonnull);
+            PointerList* facts = PointerList.create();
+            this.narrowing_facts(node.first(), op == TokenKind::AND_AND, facts);
+            this.nonnull = TypeChecker.union_known(before, facts);
             u32 other = this.check_expression(node.second(), 0);
+            this.nonnull = TypeChecker.intersect_known(before, this.nonnull);
             this.require_condition(node.second(), other);
             return Types.bool_type();
         }
@@ -788,6 +823,7 @@ impl TypeChecker {
             LocalVariable* reinitialized = (LocalVariable*)target.symbol();
             reinitialized.moved = false;
             this.forget_loop_moves(reinitialized);
+            this.note_assigned_pointer(reinitialized, node.second(), assigned);
         }
         return type;
     }
