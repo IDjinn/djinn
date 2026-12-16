@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- A member of a `T*?` that no null check covers is an error (`p.v`, `p.get()`), in the core library and in the std. Check it first, or use `?.`, `!` or `??`. After the check the member is read with no second test.
+- Feature `non-null-pointers` (on from language 0.16, or by name): `(T*)0` is an error, even in `unsafe`, because a `T*` is never null. Write `T*?` and `null`, or a raw `ptr` for an address that may be null.
+
 ## [0.15.1] - 2026-12-15
 
 ### Added
