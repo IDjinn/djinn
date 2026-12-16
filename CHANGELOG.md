@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- A member of a `T*?` that no null check covers is an error (`p.v`, `p.get()`), in the core library and in the std. Check it first, or use `?.`, `!` or `??`. After the check the member is read with no second test.
+- `x ?: y` (together) is `x ?? y`, and the right side may be `return`, `break`, `continue` or `throw` when the whole is the value of a declaration or the right side of an assignment: `N* n = p ?: return false;`.
+- Hint `E6025`: `?.` on a pointer that a null check already decided is not null.
+- Feature `non-null-pointers` (on from language 0.16, or by name): `(T*)0` is an error, even in `unsafe`, because a `T*` is never null. A raw `ptr`, `ptr<T>`, `void*` or integer cast to a `T*` is tested and stops the program (`R10014`) when it is null; `(T*?)x` keeps the null.
+
 ## [0.15.1] - 2026-12-15
 
 ### Added
