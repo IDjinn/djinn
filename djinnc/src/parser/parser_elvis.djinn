@@ -1,0 +1,109 @@
+namespace djinnc;
+
+// 'T v = x ?: return false;' and 'v = x ?: continue;': the right side of '??' (or '?:', written without a space) may leave
+// the block instead of giving a value. It is lowered to a temporary and a test, so that nothing after the parser knows it:
+//
+//     auto __elvis1 = x;
+//     if (__elvis1 == null) { return false; }
+//     T v = __elvis1!;
+//
+// The test narrows '__elvis1', and '!' reads what the test proved.
+impl Parser {
+    // 'return', 'break', 'continue' and 'throw' after '??', up to but not including the ';'
+    unsafe Node* parse_elvis_jump() {
+        i32 token = this.advance();
+        TokenKind kind = this.kind_of(token);
+        if (kind == TokenKind::RETURN) {
+            Node* ret = Node.create(NodeKind::RETURN, token);
+            if (!this.check(TokenKind::SEMICOLON)) {
+                ret.set_first(this.parse_expression());
+            }
+            return ret;
+        }
+        if (kind == TokenKind::THROW) {
+            Node* thrown = Node.create(NodeKind::THROW_STMT, token);
+            thrown.set_first(this.parse_expression());
+            return thrown;
+        }
+        if (kind == TokenKind::BREAK) {
+            return Node.create(NodeKind::BREAK, token);
+        }
+        return Node.create(NodeKind::CONTINUE, token);
+    }
+
+    bool at_elvis_jump() {
+        TokenKind kind = this.kind_of(this.current());
+        return kind == TokenKind::RETURN || kind == TokenKind::THROW || kind == TokenKind::BREAK || kind == TokenKind::CONTINUE;
+    }
+
+    static bool is_elvis_jump(Node* node) {
+        if (node.kind() != NodeKind::BINARY || node.op_kind() != TokenKind::QUESTION_QUESTION) {
+            return false;
+        }
+        NodeKind jump = node.second().kind();
+        return jump == NodeKind::RETURN || jump == NodeKind::THROW_STMT || jump == NodeKind::BREAK || jump == NodeKind::CONTINUE;
+    }
+
+    // The statement that holds an 'x ?: jump' as its whole value, or as the whole right side of an assignment, is
+    // returned as the declaration of the temporary, and the rest follows it through the queued statements.
+    unsafe Node* lower_elvis_jump(Node* statement) {
+        NodeKind kind = statement.kind();
+        mut Node* value = statement;
+        mut Node* assignment = statement;
+        if (kind == NodeKind::VAR_DECL) {
+            value = statement.first();
+        } else if (kind == NodeKind::EXPR_STMT) {
+            Node* expression = statement.first();
+            if (expression.kind() == NodeKind::ASSIGN) {
+                assignment = expression;
+                value = expression.second();
+            } else {
+                value = expression;
+            }
+        } else {
+            return statement;
+        }
+        if (value == null || !Parser.is_elvis_jump(value)) {
+            return statement;
+        }
+        i32 at = value.token;
+        this.hidden_count = this.hidden_count + 1;
+        ByteBuffer* name = ByteBuffer.create();
+        name.append("__elvis");
+        name.append_int((i64)this.hidden_count);
+
+        Node* holder = Node.create(NodeKind::VAR_DECL, at);
+        holder.set_type(TypeRef.create(TypeKind.AUTO));
+        holder.set_text(name.cstr());
+        holder.set_first(value.first());
+
+        Node* tested = Node.create(NodeKind::IDENTIFIER, at);
+        tested.set_text(name.cstr());
+        Node* missing = this.make_binary(TokenKind::EQUAL_EQUAL, tested, Node.create(NodeKind::NULL_LITERAL, at), at);
+        Node* leave = Node.create_list(NodeKind::BLOCK, at);
+        leave.add(value.second());
+        Node* guard = Node.create(NodeKind::IF, at);
+        guard.set_first(missing);
+        guard.set_second(leave);
+
+        if (this.queued_statements == null) {
+            this.queued_statements = PointerList.create();
+        }
+        PointerList* queued = this.queued_statements;
+        queued.push((ptr)guard);
+        if (kind != NodeKind::EXPR_STMT || assignment != statement) {
+            Node* read = Node.create(NodeKind::IDENTIFIER, at);
+            read.set_text(name.cstr());
+            Node* forgiven = Node.create(NodeKind::UNARY, at);
+            forgiven.set_op_kind(TokenKind::BANG_DOT);
+            forgiven.set_first(read);
+            if (kind == NodeKind::VAR_DECL) {
+                statement.set_first(forgiven);
+            } else {
+                assignment.set_second(forgiven);
+            }
+            queued.push((ptr)statement);
+        }
+        return holder;
+    }
+}
