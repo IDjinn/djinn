@@ -673,7 +673,8 @@ argument             = [ IDENTIFIER ":" ] expression ;
   the whole is the value of a declaration or the right side of an assignment: `N* n = p ?: return false;`. It is the
   same as `auto t = p; if (t == null) { return false; } N* n = t!;`, so `n` is a `T*`. Anywhere else it is `E3041`.
 - A member of a `T*?` that no null check covers (`p.m`, `p.f()`) is `E3053`: check it, or write `p?.m`, `p!.m` or `p ?? q`.
-  With the feature `non-null-pointers` (language 0.16) `(T*)0` is `E3053` too, even in `unsafe`: a `T*` is never null.
+  With the feature `non-null-pointers` (language 0.16) `(T*)0` is `E3053` too, even in `unsafe`: a `T*` is never null, and
+  `(T*)raw` from a `ptr`, `ptr<T>`, `void*` or integer tests it (`R10014` when null); `(T*?)raw` keeps the null.
 - `&function` is the address of a plain, non-generic function as `ptr`. `[Abi(C)]` on a function (also `Stdcall`,
   `Fastcall`, `SysV`, `Win64`) makes it safe to hand that pointer to C code (a window procedure, a `qsort` comparator):
   the function keeps the named calling convention and stays in the binary, and its signature may only use integers,
