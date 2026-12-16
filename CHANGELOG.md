@@ -2,12 +2,19 @@
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-16
+
 ### Added
 
 - A member of a `T*?` that no null check covers is an error (`p.v`, `p.get()`), in the core library and in the std. Check it first, or use `?.`, `!` or `??`. After the check the member is read with no second test.
 - `x ?: y` (together) is `x ?? y`, and the right side may be `return`, `break`, `continue` or `throw` when the whole is the value of a declaration or the right side of an assignment: `N* n = p ?: return false;`.
 - Hint `E6025`: `?.` on a pointer that a null check already decided is not null.
-- Feature `non-null-pointers` (on from language 0.16, or by name): `(T*)0` is an error, even in `unsafe`, because a `T*` is never null. A raw `ptr`, `ptr<T>`, `void*` or integer cast to a `T*` is tested and stops the program (`R10014`) when it is null; `(T*?)x` keeps the null.
+- Feature `non-null-pointers` (on from language 0.16, or by name): `(T*)0` is an error, even in `unsafe`, because a `T*` is never null. A raw `ptr`, `ptr<T>`, `void*` or integer cast to a `T*` is tested and stops the program (`R10014`) when it is null; `(T*?)x` keeps the null. With the feature, a `T*` parameter or result is also `nonnull` and `dereferenceable` in the LLVM IR.
+
+### Fixed
+
+- An enum whose payloads are all copy types (the std's `T*?`, `optional<i32>`) is copied, not moved: using it again is no longer `E5001`.
+- A `T*?` of the std that a null check decided, passed to a `ptr` or pointer parameter, no longer produces invalid IR.
 
 ## [0.15.1] - 2026-12-15
 
