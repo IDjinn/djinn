@@ -1,0 +1,166 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// What the code says about null is what the program does, at every optimization level: a null check is never folded
+// away, '??', '?:' and '?.' take their null branch, '!' stops on null, and a narrowed pointer is read without a second test.
+struct NullOptimizationTests {
+    static void with_std_at_every_level(str source, i32 code) {
+        OptimizationTests.exits_in_jit_and_linked(Verify.source(source).with_std(), code);
+        OptimizationTests.exits_in_jit_and_linked(Verify.source(source).with_std().optimized(1), code);
+        OptimizationTests.exits_in_jit_and_linked(Verify.source(source).with_std().optimized(2), code);
+        OptimizationTests.exits_in_jit_and_linked(Verify.source(source).with_std().optimized(3), code);
+    }
+
+    static void both_ways(str source, i32 code) {
+        OptimizationTests.exits_at_every_level(source, code);
+        NullOptimizationTests.with_std_at_every_level(source, code);
+    }
+
+    [Test]
+    void a_null_check_of_a_nullable_parameter_is_kept() {
+        NullOptimizationTests.both_ways("""
+struct N { i32 v; }
+N*? pick(i32 which, N* a) {
+    if (which == 0) { return null; }
+    return a;
+}
+i32 check(N*? p) {
+    if (p == null) { return 1; }
+    return 2;
+}
+i32 main() {
+    N x = { .v = 4 };
+    return check(pick(0, &x)) * 10 + check(pick(1, &x));
+}
+""", 12);
+    }
+
+    [Test]
+    void a_jump_after_the_coalescing_operator_takes_the_null_branch() {
+        NullOptimizationTests.both_ways("""
+struct N { i32 v; }
+N*? pick(i32 which, N* a) {
+    if (which == 0) { return null; }
+    return a;
+}
+i32 value(N*? p) {
+    N* c = p ?: return 7;
+    return c.v;
+}
+i32 main() {
+    N x = { .v = 5 };
+    return value(pick(0, &x)) * 10 + value(pick(1, &x));
+}
+""", 75);
+    }
+
+    [Test]
+    void a_fallback_after_the_coalescing_operator_is_used_on_null() {
+        NullOptimizationTests.both_ways("""
+struct N { i32 v; }
+N*? pick(i32 which, N* a) {
+    if (which == 0) { return null; }
+    return a;
+}
+i32 main() {
+    N x = { .v = 5 };
+    N y = { .v = 9 };
+    N* first = pick(0, &x) ?? &y;
+    N* second = pick(1, &x) ?? &y;
+    return first.v * 10 + second.v;
+}
+""", 95);
+    }
+
+    [Test]
+    void a_conditional_access_to_a_bool_is_false_on_null() {
+        NullOptimizationTests.both_ways("""
+struct N { bool ready; i32 v; }
+N*? pick(i32 which, N* a) {
+    if (which == 0) { return null; }
+    return a;
+}
+i32 main() {
+    N x = { .ready = true, .v = 1 };
+    N*? none = pick(0, &x);
+    N*? some = pick(1, &x);
+    i32 a = none?.ready ? 1 : 2;
+    i32 b = some?.ready ? 10 : 20;
+    return a * 100 + b;
+}
+""", 210);
+    }
+
+    [Test]
+    void a_pointer_the_check_decided_is_read_on_both_paths() {
+        NullOptimizationTests.both_ways("""
+struct N { i32 v; }
+N*? pick(i32 which, N* a) {
+    if (which == 0) { return null; }
+    return a;
+}
+i32 read(N*? p) {
+    if (p == null) { return 100; }
+    return p.v + p.v;
+}
+i32 main() {
+    N x = { .v = 3 };
+    return read(pick(0, &x)) + read(pick(1, &x));
+}
+""", 106);
+    }
+
+    [Test]
+    void a_loop_stops_at_the_first_null() {
+        NullOptimizationTests.both_ways("""
+struct N { i32 v; N*? next; }
+i32 sum(N*? head) {
+    mut i32 total = 0;
+    mut N*? cursor = head;
+    while (cursor != null) {
+        total = total + cursor.v;
+        cursor = cursor.next;
+    }
+    return total;
+}
+i32 main() {
+    N c = { .v = 3, .next = null };
+    N b = { .v = 2, .next = &c };
+    N a = { .v = 1, .next = &b };
+    return sum(&a) * 10 + sum(null);
+}
+""", 60);
+    }
+
+    [Test]
+    void forgiving_a_null_stops_at_every_level() {
+        OptimizationTests.crashes_at_every_level("""
+struct N { i32 v; }
+N*? pick(i32 which, N* a) {
+    if (which == 0) { return null; }
+    return a;
+}
+i32 main() {
+    N x = { .v = 1 };
+    N* p = pick(0, &x)!;
+    return p.v;
+}
+""", "null pointer");
+    }
+
+    [Test]
+    void the_nullable_pointers_carry_no_non_null_attribute() {
+        Verify.source("""
+struct N { i32 v; }
+public i32 check(N*? p) {
+    if (p == null) { return 1; }
+    return 2;
+}
+public i32 first(N*? p) { return p == null ? 0 : p.v; }
+i32 main() { return 0; }
+""").optimized(2).emits_ir(Expected.ir_contains("@check(ptr").and_ir_lacks("@check(ptr nonnull").and_ir_lacks("@check(ptr noundef nonnull").and_ir_lacks("@first(ptr nonnull").and_ir_lacks("@first(ptr noundef nonnull"));
+    }
+}
