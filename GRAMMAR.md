@@ -336,6 +336,7 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | [`E6021`](https://codeql.github.com/codeql-query-help/csharp/cs-loss-of-precision/) | an integer `/` or `*` cast to a float: `(f64)(a / b)` | constants with an exact result; `*` with an overflow suffix |
 | [`E6022`](https://codeql.github.com/codeql-query-help/csharp/cs-complex-condition/) (hint) | a condition with more than three groups of `&&` and <code>&#124;&#124;</code> (a run of one counts once) | |
 | [`E6023`](https://codeql.github.com/codeql-query-help/csharp/cs-string-concatenation-in-loop/) (hint) | a `string` that is appended to itself in a loop | a string declared inside that loop |
+| `E6025` (hint) | `?.` on a pointer that a null check already decided is not null | the same pointer after a check that does not cover it |
 
 ### Native errors (`[NativeError]`)
 
