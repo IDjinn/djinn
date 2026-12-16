@@ -11,6 +11,7 @@ namespace djinnc;
 // W6021: an integer division or multiplication cast to a float, after the fraction or the high bits are gone.
 // H6022: a condition with more than three groups of '&&' and '||'.
 // H6023: a string concatenated to itself in a loop.
+// H6025: '?.' on a pointer that a null check already proved is not null.
 //
 // The rules are registered in 'checks' and 'shadow_checks' and run from the one traversal of lint_visitor.djinn; each
 // rule is a short list of conditions on lint_match.djinn.
@@ -34,7 +35,7 @@ struct LintWarnings {
         lint.loops = PointerList.create();
         lint.rules = LintWarnings.checks();
         lint.shadow_rules = LintWarnings.shadow_checks();
-        StructInfo* text = symbols.find_core_struct(Ast.intern_base_name("string", 6));
+        StructInfo*? text = symbols.find_core_struct(Ast.intern_base_name("string", 6));
         if (text != null) {
             lint.string_type = text.type_id;
         }
@@ -51,18 +52,19 @@ struct LintWarnings {
             lint.function = info;
             PointerList* loops = lint.loops;
             loops.length = 0;
-            LintVisitor.walk(lint, &lint.rules, declaration.first(), (Node*)0);
+            LintVisitor.walk(lint, &lint.rules, declaration.first(), null);
             lint.shadowed_members(info);
             LintNull.run(lint, declaration);
         }
     }
 
     // The rules of the body of a function, in the order they report.
-    public static unsafe TypedList<LintRule*> checks() {
+    public static TypedList<LintRule*> checks() {
         TypedList<LintRule*> rules = { .items = PointerList.create() };
         rules.add(LintRule.on(NodeKind::BINARY, (lint, node, parent) => lint.comparison(node)));
         rules.add(LintRule.on(NodeKind::BINARY, (lint, node, parent) => lint.non_short_circuit(node, parent)));
         rules.add(LintRule.on(NodeKind::BINARY, (lint, node, parent) => lint.complex_condition(node, parent)));
+        rules.add(LintRule.on(NodeKind::UNARY, (lint, node, parent) => lint.redundant_conditional(node)));
         rules.add(LintRule.on(NodeKind::CAST, (lint, node, parent) => lint.precision_loss(node)));
         rules.add(LintRule.on(NodeKind::ASSIGN, (lint, node, parent) => lint.concatenation(node)));
         rules.add(LintRule.on(NodeKind::IF, (lint, node, parent) => LintBounds.check(lint, node)));
@@ -73,14 +75,14 @@ struct LintWarnings {
     }
 
     // The rules that look for locals shadowing a member, run over the body after the other checks.
-    public static unsafe TypedList<LintRule*> shadow_checks() {
+    public static TypedList<LintRule*> shadow_checks() {
         TypedList<LintRule*> rules = { .items = PointerList.create() };
         rules.add(LintRule.on(NodeKind::VAR_DECL, (lint, node, parent) => lint.shadowing(lint.function, node)));
         return rules;
     }
 
     // Code a macro produced is left out: there is nothing in the program to change.
-    public static unsafe bool reported(Node* node) {
+    public static bool reported(Node* node) {
         TokenList* tokens = TokenList.get();
         if (tokens.is_synthetic(node.token) || !node.is_program_source()) {
             return false;
@@ -90,7 +92,7 @@ struct LintWarnings {
     }
 
     // One report per place, also for a generic function compiled for several types.
-    public unsafe void report(Node* at, i32 code, ptr<i8> message) {
+    public void report(Node* at, i32 code, ptr<i8> message) {
         if (!LintWarnings.reported(at)) {
             return;
         }
@@ -108,12 +110,12 @@ struct LintWarnings {
         }
     }
 
-    public static unsafe ptr<i8> named_message(ptr<i8> prefix, ptr<i8> name, ptr<i8> suffix) {
+    public static ptr<i8> named_message(ptr<i8> prefix, ptr<i8> name, ptr<i8> suffix) {
         return TypeChecker.named_message(prefix, name, suffix);
     }
 
     // The children of a node, in the order the parser fills them.
-    public static unsafe PointerList* children(Node* node) {
+    public static PointerList* children(Node* node) {
         PointerList* found = PointerList.create();
         for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
             u32 stored = node.get_field(field);
@@ -154,7 +156,7 @@ struct LintWarnings {
     }
 
     // An expression that gives the same value when it is evaluated a second time.
-    static unsafe bool repeatable(Node* node) {
+    static bool repeatable(Node*? node) {
         if (node == null) {
             return false;
         }
@@ -191,7 +193,7 @@ struct LintWarnings {
     }
 
     // Both written the same way and naming the same things. Only for repeatable expressions.
-    public static unsafe bool same(Node* left, Node* right) {
+    public static unsafe bool same(Node*? left, Node*? right) {
         if (left == null || right == null) {
             return left == right;
         }
@@ -226,18 +228,26 @@ struct LintWarnings {
     }
 
     // A variable read, as a node of its own. A comparison of constants is a fact about the constants, not a mistake.
-    static unsafe bool reads_a_variable(Node* node) {
+    static bool reads_a_variable(Node* node) {
         return node.kind() == NodeKind::IDENTIFIER && LintWarnings.is_variable(node);
     }
 
-    unsafe void comparison(Node* node) {
+    // The checker marks a '?.' whose pointer a null check had already decided.
+    void redundant_conditional(Node* node) {
+        if (node.op_kind() != TokenKind::QUESTION_DOT || !node.flag()) {
+            return;
+        }
+        this.report(node, DiagnosticWarnings.REDUNDANT_NULL_CONDITIONAL, "'?.' is not needed here: the pointer was checked against null before");
+    }
+
+    void comparison(Node* node) {
         LintMatch cmp = LintMatch.on(node).is_kind(NodeKind::BINARY).is_comparison();
         if (!cmp.first().has_value_type().matches() || !cmp.second().has_value_type().matches()) {
             return;
         }
         TokenKind op = node.op_kind();
-        Node* left = node.first();
-        Node* right = node.second();
+        Node* left = node.first()!;
+        Node* right = node.second()!;
         bool equality = op == TokenKind::EQUAL_EQUAL || op == TokenKind::BANG_EQUAL;
         bool floating = Types.is_float(left.value_type()) || Types.is_float(right.value_type());
         if (LintMatch.on(left).repeatable().same_as(right).contains((n) => LintWarnings.reads_a_variable(n)).matches()) {
@@ -254,29 +264,29 @@ struct LintWarnings {
         }
     }
 
-    static unsafe bool is_boolean(Node* node) {
+    static bool is_boolean(Node*? node) {
         return node != null && node.value_type() == Types.bool_type();
     }
 
     // Whether evaluating a node can fail or do something: it reads a member or an element, or calls.
-    static unsafe bool accesses(Node* node) {
+    static bool accesses(Node* node) {
         NodeKind kind = node.kind();
         if (kind == NodeKind::CALL || kind == NodeKind::INDEX) {
             return true;
         }
         if (kind == NodeKind::FIELD_ACCESS && (node.symbol_kind() == SymbolKind.FIELD || node.symbol_kind() == SymbolKind.PROPERTY_GET)) {
-            Node* holder = node.first();
+            Node* holder = node.first()!;
             return holder.kind() != NodeKind::IDENTIFIER || holder.name() != Atoms.THIS_ATOM;
         }
         return false;
     }
 
     // '&x' hands a place to be written, so the side has to run.
-    static unsafe bool takes_address(Node* node) {
+    static bool takes_address(Node* node) {
         return node.kind() == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND;
     }
 
-    unsafe void non_short_circuit(Node* node, Node* parent) {
+    void non_short_circuit(Node* node, Node*? parent) {
         LintMatch bitwise = LintMatch.on(node).is_kind(NodeKind::BINARY).not_symbol(SymbolKind.OPERATOR);
         if (!bitwise.has_op(TokenKind::AMPERSAND).matches() && !bitwise.has_op(TokenKind::PIPE).matches()) {
             return;
@@ -300,7 +310,7 @@ struct LintWarnings {
         }
     }
 
-    static unsafe bool is_logical(Node* node) {
+    static bool is_logical(Node*? node) {
         return node != null && node.kind() == NodeKind::BINARY
             && (node.op_kind() == TokenKind::AND_AND || node.op_kind() == TokenKind::OR_OR);
     }
@@ -321,7 +331,7 @@ struct LintWarnings {
         return groups;
     }
 
-    unsafe void complex_condition(Node* node, Node* parent) {
+    void complex_condition(Node* node, Node* parent) {
         LintMatch logical = LintMatch.on(node).is_logical();
         if (!logical.matches() || LintWarnings.is_logical(parent)) {
             return;
@@ -337,15 +347,15 @@ struct LintWarnings {
         logical.report(this, DiagnosticWarnings.COMPLEX_CONDITION, message.cstr());
     }
 
-    static unsafe bool is_integer_value(Node* node) {
+    static bool is_integer_value(Node* node) {
         u32 type = node.value_type();
         return type != 0 && Types.is_integer(type) && Types.bits(type) > 1;
     }
 
     // Whether the integer arithmetic of constants gives the exact result.
-    static unsafe bool exact_constants(Node* node) {
-        Node* left = node.first();
-        Node* right = node.second();
+    static bool exact_constants(Node* node) {
+        Node* left = node.first()!;
+        Node* right = node.second()!;
         if (left.kind() != NodeKind::INT_LITERAL || right.kind() != NodeKind::INT_LITERAL) {
             return false;
         }
@@ -359,7 +369,7 @@ struct LintWarnings {
     }
 
     // 'node' is turned into a float: look for where an integer result was already lost, also through '+' and '-'.
-    unsafe void lost_before_float(Node* node) {
+    void lost_before_float(Node* node) {
         LintMatch integer = LintMatch.on(node).is_kind(NodeKind::BINARY).not_symbol(SymbolKind.OPERATOR).is_integer_valued();
         if (!integer.matches()) {
             return;
@@ -375,25 +385,25 @@ struct LintWarnings {
                 "this multiplication is done in integers and can overflow before the result becomes a float: cast an operand first");
         }
         if (op == TokenKind::PLUS || op == TokenKind::MINUS || op == TokenKind::STAR) {
-            this.lost_before_float(node.first());
-            this.lost_before_float(node.second());
+            this.lost_before_float(node.first()!);
+            this.lost_before_float(node.second()!);
         }
     }
 
-    unsafe void precision_loss(Node* node) {
+    void precision_loss(Node* node) {
         if (LintMatch.on(node).is_float_valued().first().matches()) {
-            this.lost_before_float(node.first());
+            this.lost_before_float(node.first()!);
         }
     }
 
     // Whether 'target' is one of the pieces 'value' adds up to a string.
-    static unsafe bool appends_to(Node* value, Node* target) {
+    static bool appends_to(Node* value, Node* target) {
         if (value.kind() == NodeKind::BINARY && value.op_kind() == TokenKind::PLUS) {
-            return LintWarnings.appends_to(value.first(), target) || LintWarnings.appends_to(value.second(), target);
+            return LintWarnings.appends_to(value.first()!, target) || LintWarnings.appends_to(value.second()!, target);
         }
         if (value.kind() == NodeKind::INTERPOLATION) {
             for (mut i32 i = 0; i < value.count(); i = i + 1) {
-                if (LintWarnings.appends_to(value.child(i), target)) {
+                if (LintWarnings.appends_to(value.child(i)!, target)) {
                     return true;
                 }
             }
@@ -404,8 +414,8 @@ struct LintWarnings {
 
     unsafe void concatenation(Node* node) {
         PointerList* loops = this.loops;
-        Node* target = node.first();
-        Node* value = node.second();
+        Node* target = node.first()!;
+        Node*? value = node.second();
         LintMatch grows = LintMatch.on(target).is_kind(NodeKind::IDENTIFIER).has_type(this.string_type).is_variable();
         if (loops.length == 0 || value == null || this.string_type == 0 || !grows.matches()) {
             return;
@@ -429,7 +439,7 @@ struct LintWarnings {
     // "field", "property", "constant", or null when the struct has no such member within reach of this method.
     unsafe ptr<i8> member_named(FunctionInfo* info, Node* local) {
         SymbolTable* symbols = this.symbols;
-        StructInfo* owner = info.owner;
+        StructInfo*? owner = info.owner;
         if (symbols.find_constant(owner, local.name()) != null) {
             return "constant";
         }
@@ -446,12 +456,12 @@ struct LintWarnings {
     }
 
     // 'this.name' somewhere under 'node'.
-    static unsafe bool says_this(Node* node, u32 name) {
+    static bool says_this(Node* node, u32 name) {
         return LintVisitor.any(node, (n) => n.kind() == NodeKind::FIELD_ACCESS && n.name() == name
-            && n.first().kind() == NodeKind::IDENTIFIER && n.first().name() == Atoms.THIS_ATOM);
+            && n.first()!.kind() == NodeKind::IDENTIFIER && n.first()!.name() == Atoms.THIS_ATOM);
     }
 
-    unsafe void shadowing(FunctionInfo* info, Node* local) {
+    void shadowing(FunctionInfo* info, Node* local) {
         ptr<i8> name = local.text();
         if (name == null || local.name() == Atoms.THIS_ATOM || Strings.starts_with(name, 0, (i32)strlen(name), "__")) {
             return;
@@ -459,7 +469,7 @@ struct LintWarnings {
         ptr<i8> member = this.member_named(info, local);
         Node* declaration = info.node;
         // 'i32 count = this.count;' names the member too, so the two are not confused
-        if (member == null || LintWarnings.says_this(declaration.first(), local.name())) {
+        if (member == null || LintWarnings.says_this(declaration.first()!, local.name())) {
             return;
         }
         ByteBuffer* message = ByteBuffer.create();
@@ -473,9 +483,9 @@ struct LintWarnings {
         this.report(local, DiagnosticWarnings.LOCAL_SHADOWS_MEMBER, message.cstr());
     }
 
-    unsafe bool is_constructor(FunctionInfo* info) {
+    bool is_constructor(FunctionInfo* info) {
         SymbolTable* symbols = this.symbols;
-        mut FunctionInfo* candidate = symbols.find_method(info.owner, Atoms.CTOR_ATOM);
+        mut FunctionInfo*? candidate = symbols.find_method(info.owner, Atoms.CTOR_ATOM);
         while (candidate != null) {
             if (candidate == info) {
                 return true;
@@ -493,12 +503,12 @@ struct LintWarnings {
         // the parameters of a constructor are meant to be named after the fields they fill
         if (!this.is_constructor(info)) {
             for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
-                Node* parameter = declaration.child(i);
+                Node* parameter = declaration.child(i)!;
                 if (parameter.kind() == NodeKind::PARAMETER) {
                     this.shadowing(info, parameter);
                 }
             }
         }
-        LintVisitor.walk(this, &this.shadow_rules, declaration.first(), (Node*)0);
+        LintVisitor.walk(this, &this.shadow_rules, declaration.first(), null);
     }
 }

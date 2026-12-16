@@ -59,6 +59,11 @@ impl CodeGenerator {
             return LLVMBuildLoad2(this.builder, destination, wrapped, "nullable.load");
         }
 
+        // A pointer a null check narrowed is still held as its 'optional<T*>' wrapper: the payload is the pointer.
+        if (Types.is_pointer(target) && symbols.nullable_payload(from) != 0) {
+            return this.pointer_inside_nullable_value(source);
+        }
+
         bool to_flag = Types.is_integer(target) && Types.bits(target) == 1;
         if (to_flag && (Types.is_float(from) || Types.is_pointer(from) || (Types.is_integer(from) && Types.bits(from) > 1))) {
             return this.to_condition(source);
@@ -126,16 +131,16 @@ impl CodeGenerator {
         return LLVMBuildICmp(this.builder, LlvmConst.INT_NE, ref, zero, "tobool");
     }
 
-    unsafe Value* gen_unary(Node* node) {
+    unsafe Value*? gen_unary(Node* node) {
         TokenKind op = node.op_kind();
 
         if (op == TokenKind::AMPERSAND) {
-            Node* addressed = node.first();
+            Node* addressed = node.first()!;
             if (addressed.kind() == NodeKind::IDENTIFIER && addressed.symbol_kind() == SymbolKind.FUNCTION) {
                 FunctionInfo* addressed_function = (FunctionInfo*)addressed.symbol();
                 return Value.create(addressed_function.address(), node.value_type());
             }
-            return Value.create(this.gen_address(node.first()), node.value_type());
+            return Value.create(this.gen_address(node.first()!), node.value_type());
         }
         if (op == TokenKind::STAR) {
             return this.load_through(this.gen_address(node), node.value_type());
@@ -155,7 +160,7 @@ impl CodeGenerator {
             return this.gen_operator_call(node, false);
         }
 
-        Value* operand = this.gen_expression(node.first());
+        Value* operand = this.gen_expression(node.first()!);
         u32 type = operand.type;
         if (op == TokenKind::MINUS) {
             if (Types.is_float(type)) {
@@ -174,9 +179,9 @@ impl CodeGenerator {
         bool increment = node.op_kind() == TokenKind::PLUS_PLUS;
         u32 type = node.value_type();
         ptr llvm = this.llvm_type(type);
-        ptr address = this.gen_address(node.first());
+        ptr address = this.gen_address(node.first()!);
         ptr before = LLVMBuildLoad2(this.builder, llvm, address, "count.old");
-        this.mark_volatile(before, node.first());
+        this.mark_volatile(before, node.first()!);
         mut ptr after = (ptr)0;
         if (Types.is_pointer(type)) {
             mut i64 step = 1;
@@ -202,7 +207,7 @@ impl CodeGenerator {
             after = this.gen_overflow_arithmetic(node, step_operator, type, before, one).ref;
         }
         ptr count_store = LLVMBuildStore(this.builder, after, address);
-        this.mark_volatile(count_store, node.first());
+        this.mark_volatile(count_store, node.first()!);
         if (node.flag()) {
             return Value.create(before, type);
         }
@@ -210,14 +215,14 @@ impl CodeGenerator {
     }
 
     unsafe Value* gen_assign(Node* node) {
-        Node* target = node.first();
+        Node* target = node.first()!;
         if (target.kind() == NodeKind::IDENTIFIER && target.symbol_kind() == SymbolKind.IMPLICIT_SET) {
             FunctionInfo* implicit_setter = (FunctionInfo*)target.symbol();
             IdList* implicit_parameters = implicit_setter.param_types;
             u32 implicit_held = implicit_parameters.get(1);
             ptr<ptr> implicit_args = CodeGenerator.array_of(2);
             implicit_args[0] = this.implicit_receiver();
-            Value* implicit_assigned = this.gen_expression(node.second());
+            Value* implicit_assigned = this.gen_expression(node.second()!);
             implicit_args[1] = this.coerce(implicit_assigned, implicit_held);
             LLVMBuildCall2(this.builder, implicit_setter.function_type, implicit_setter.function, implicit_args, 2, "");
             return Value.create(implicit_args[1], implicit_held);
@@ -227,8 +232,8 @@ impl CodeGenerator {
             IdList* parameters = setter.param_types;
             u32 held = parameters.get(1);
             ptr<ptr> args = CodeGenerator.array_of(2);
-            args[0] = this.method_receiver(setter.owner, target.first());
-            Value* assigned = this.gen_expression(node.second());
+            args[0] = this.method_receiver(setter.owner!, target.first()!);
+            Value* assigned = this.gen_expression(node.second()!);
             args[1] = this.coerce(assigned, held);
             LLVMBuildCall2(this.builder, setter.function_type, setter.function, args, 2, "");
             return Value.create(args[1], held);
@@ -236,18 +241,18 @@ impl CodeGenerator {
         if (target.kind() == NodeKind::INDEX && target.symbol_kind() == SymbolKind.INDEX_SET) {
             return this.gen_index_set(node);
         }
-        ptr address = this.gen_address(node.first());
+        ptr address = this.gen_address(node.first()!);
         u32 element = node.value_type();
         if (this.assign_in_place(node, address)) {
             return this.load_through(address, element);
         }
-        Value* value = this.gen_expression(node.second());
+        Value* value = this.gen_expression(node.second()!);
         ptr stored = this.coerce(value, element);
-        if (!this.replace_atomic_operand(node.first(), address)) {
-            this.dispose_before_assign(node.first(), address);
+        if (!this.replace_atomic_operand(node.first()!, address)) {
+            this.dispose_before_assign(node.first()!, address);
         }
         ptr store = LLVMBuildStore(this.builder, stored, address);
-        this.mark_volatile(store, node.first());
+        this.mark_volatile(store, node.first()!);
         this.revive_after_assign(node.first(), node.second());
         return Value.create(stored, element);
     }
@@ -255,7 +260,7 @@ impl CodeGenerator {
     unsafe Value* gen_logical(Node* node) {
         bool is_and = node.op_kind() == TokenKind::AND_AND;
         u32 flag = Types.bool_type();
-        ptr left = this.to_condition(this.gen_expression(node.first()));
+        ptr left = this.to_condition(this.gen_expression(node.first()!));
         ptr left_block = LLVMGetInsertBlock(this.builder);
         ptr right_block = this.new_block("logic.rhs");
         ptr end_block = this.new_block("logic.end");
@@ -267,7 +272,7 @@ impl CodeGenerator {
         }
 
         LLVMPositionBuilderAtEnd(this.builder, right_block);
-        ptr right = this.to_condition(this.gen_expression(node.second()));
+        ptr right = this.to_condition(this.gen_expression(node.second()!));
         ptr right_end = LLVMGetInsertBlock(this.builder);
         LLVMBuildBr(this.builder, end_block);
 
@@ -288,7 +293,7 @@ impl CodeGenerator {
     }
 
     unsafe Value* gen_coalesce(Node* node) {
-        Value* left = this.gen_expression(node.first());
+        Value* left = this.gen_expression(node.first()!);
         u32 type = node.value_type();
         ptr present = this.nullable_presence(left);
         mut ptr left_result = this.nullable_content(left);
@@ -301,7 +306,7 @@ impl CodeGenerator {
         LLVMBuildCondBr(this.builder, present, end_block, right_block);
 
         LLVMPositionBuilderAtEnd(this.builder, right_block);
-        ptr right = this.coerce(this.gen_expression(node.second()), type);
+        ptr right = this.coerce(this.gen_expression(node.second()!), type);
         ptr right_end = LLVMGetInsertBlock(this.builder);
         LLVMBuildBr(this.builder, end_block);
 
@@ -317,7 +322,7 @@ impl CodeGenerator {
         return Value.create(merged, type);
     }
 
-    unsafe u32 pointer_type_inside_nullable_type(u32 type) {
+    u32 pointer_type_inside_nullable_type(u32 type) {
         if (Types.is_nullable_pointer(type)) {
             return Types.pointer_to(Types.element(type));
         }
@@ -325,7 +330,7 @@ impl CodeGenerator {
         return symbols.nullable_payload(type);
     }
 
-    unsafe ptr pointer_inside_nullable_value(Value* value) {
+    ptr pointer_inside_nullable_value(Value* value) {
         if (value.type != 0 && !Types.is_pointer(value.type) && this.pointer_type_inside_nullable_type(value.type) != 0) {
             return LLVMBuildExtractValue(this.builder, value.ref, 0, "nullable.pointer");
         }
@@ -333,15 +338,15 @@ impl CodeGenerator {
     }
 
     unsafe Value* gen_conditional_member_access(Node* node) {
-        Node* chain = node.first();
+        Node* chain = node.first()!;
         mut Node* access = chain;
         if (chain.kind() == NodeKind::CALL) {
-            access = chain.first();
+            access = chain.first()!;
         }
-        Node* unwrap = access.first();
+        Node* unwrap = access.first()!;
         u32 result_type = node.value_type();
 
-        Value* nullable_base = this.gen_expression(unwrap.first());
+        Value* nullable_base = this.gen_expression(unwrap.first()!);
         ptr base_pointer = this.pointer_inside_nullable_value(nullable_base);
         ptr present = LLVMBuildICmp(this.builder, LlvmConst.INT_NE, base_pointer, LLVMConstNull(LLVMTypeOf(base_pointer)), "conditional.present");
         ptr base_block = LLVMGetInsertBlock(this.builder);
@@ -353,7 +358,7 @@ impl CodeGenerator {
         this.pre_evaluated_unwrap_node = unwrap;
         this.pre_evaluated_unwrap_pointer = base_pointer;
         Value* member_value = this.gen_expression(chain);
-        this.pre_evaluated_unwrap_node = (Node*)0;
+        this.pre_evaluated_unwrap_node = null;
         ptr member_result = this.coerce(member_value, result_type);
         ptr member_end = LLVMGetInsertBlock(this.builder);
         LLVMBuildBr(this.builder, end_block);
@@ -370,17 +375,19 @@ impl CodeGenerator {
         return Value.create(merged, result_type);
     }
 
-    unsafe Value* gen_null_checked_unwrap(Node* node) {
+    Value* gen_null_checked_unwrap(Node* node) {
         if (node == this.pre_evaluated_unwrap_node) {
             return Value.create(this.pre_evaluated_unwrap_pointer, node.value_type());
         }
-        Value* operand = this.gen_expression(node.first());
-        ptr missing = LLVMBuildNot(this.builder, this.nullable_presence(operand), "unwrap.null");
-        this.stop_when(missing, node, RuntimeErrors.NULL_POINTER_UNWRAP);
+        Value* operand = this.gen_expression(node.first()!);
+        if (!node.flag()) {
+            ptr missing = LLVMBuildNot(this.builder, this.nullable_presence(operand), "unwrap.null");
+            this.stop_when(missing, node, RuntimeErrors.NULL_POINTER_UNWRAP);
+        }
         return Value.create(this.nullable_content(operand), node.value_type());
     }
 
-    Value* gen_binary(Node* node) {
+    Value*? gen_binary(Node* node) {
         TokenKind op = node.op_kind();
         if (op == TokenKind::QUESTION_QUESTION) {
             return this.gen_coalesce(node);
@@ -393,13 +400,13 @@ impl CodeGenerator {
             return this.gen_logical(node);
         }
         u32 view = this.symbols_core_type("str");
-        if (op == TokenKind::PLUS && node.first().value_type() == view && node.second().value_type() == view) {
+        if (op == TokenKind::PLUS && node.first()!.value_type() == view && node.second()!.value_type() == view) {
             this.call_panic(this.string_constant(RuntimeErrors.report(RuntimeErrors.RUNTIME_STR_CONCATENATION)), node);
-            return this.gen_expression(node.first());
+            return this.gen_expression(node.first()!);
         }
 
-        Value* left = this.gen_expression(node.first());
-        Value* right = this.gen_expression(node.second());
+        Value* left = this.gen_expression(node.first()!);
+        Value* right = this.gen_expression(node.second()!);
 
         SymbolTable* nullables = this.symbols;
         bool compares_nullable_value = nullables.nullable_value_payload(left.type) != 0 || nullables.nullable_value_payload(right.type) != 0;
@@ -437,7 +444,7 @@ impl CodeGenerator {
     }
 
     // Pointer arithmetic steps by the size of the element, as in C; a pointer to void (ptr) steps by bytes.
-    unsafe ptr pointee_llvm_type(u32 pointer_type) {
+    ptr pointee_llvm_type(u32 pointer_type) {
         if (Types.is_sized_pointer(pointer_type)) {
             return this.llvm_type(Types.element(pointer_type));
         }
@@ -524,15 +531,15 @@ impl CodeGenerator {
     }
 
     // With --verify-ranges a check that the analysis proved redundant stays and reports a compiler bug if it ever fires.
-    unsafe bool proven(Node* node, u32 common, u32 flag) {
+    bool proven(Node* node, u32 common, u32 flag) {
         return this.range_opt && !this.verify_ranges && (node.proof_for(common) & flag) != 0;
     }
 
-    unsafe bool violated(Node* node, i32 runtime_error) {
+    bool violated(Node* node, i32 runtime_error) {
         return this.range_opt && this.verify_ranges && (node.proof_flags() & RangeProofs.mask_for(runtime_error)) != 0;
     }
 
-    unsafe void stop_when(ptr failed, Node* node, i32 runtime_error) {
+    void stop_when(ptr failed, Node* node, i32 runtime_error) {
         if (LLVMIsConstant(failed) != 0 && LLVMIsNull(failed) != 0) {
             return;
         }
@@ -630,7 +637,7 @@ impl CodeGenerator {
     }
 
     // The comparison is done in 128 bits, where every smaller integer, signed or not, is exact.
-    unsafe Value* gen_saturating_cast(Value* source, u32 target) {
+    Value* gen_saturating_cast(Value* source, u32 target) {
         ptr wide = LLVMIntTypeInContext(this.context, 128);
         mut i32 widen = LlvmConst.OP_ZEXT;
         if (Types.is_signed(source.type)) {
@@ -709,7 +716,7 @@ impl CodeGenerator {
         }
     }
 
-    unsafe void check_division_overflow(Node* node, u32 common, ptr lhs, ptr rhs) {
+    void check_division_overflow(Node* node, u32 common, ptr lhs, ptr rhs) {
         ptr type = LLVMTypeOf(rhs);
         ptr is_minus_one = LLVMBuildICmp(this.builder, LlvmConst.INT_EQ, rhs, LLVMBuildNot(this.builder, LLVMConstNull(type), "minus_one"), "div.minus_one");
         if (LLVMIsConstant(is_minus_one) != 0 && LLVMIsNull(is_minus_one) != 0) {
@@ -756,8 +763,8 @@ impl CodeGenerator {
         return Value.create(LLVMBuildLShr(this.builder, lhs, rhs, "lshr"), common);
     }
 
-    Value* unsupported_arithmetic(Node* node, u32 common, ptr lhs) {
-        this.error_code(node, DiagnosticErrors.CODEGEN_NOT_SUPPORTED, "binary operator is not supported by code generation yet");
+    Value* unsupported_arithmetic(Node*? node, u32 common, ptr lhs) {
+        this.error_code(node!, DiagnosticErrors.CODEGEN_NOT_SUPPORTED, "binary operator is not supported by code generation yet");
         return Value.create(lhs, common);
     }
 

@@ -336,6 +336,7 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | [`E6021`](https://codeql.github.com/codeql-query-help/csharp/cs-loss-of-precision/) | an integer `/` or `*` cast to a float: `(f64)(a / b)` | constants with an exact result; `*` with an overflow suffix |
 | [`E6022`](https://codeql.github.com/codeql-query-help/csharp/cs-complex-condition/) (hint) | a condition with more than three groups of `&&` and <code>&#124;&#124;</code> (a run of one counts once) | |
 | [`E6023`](https://codeql.github.com/codeql-query-help/csharp/cs-string-concatenation-in-loop/) (hint) | a `string` that is appended to itself in a loop | a string declared inside that loop |
+| `E6025` (hint) | `?.` on a pointer that a null check already decided is not null | the same pointer after a check that does not cover it |
 
 ### Native errors (`[NativeError]`)
 
@@ -668,6 +669,12 @@ argument             = [ IDENTIFIER ":" ] expression ;
   `continue`), in the right side of `&&` / `||` and in the arms of `?:`, in the body of a loop that tests it, after
   `p!`, after `p?.m` is true, and after it is assigned a `T*`. An assignment to it, or to it anywhere in a loop or
   `switch`, makes it unknown again. A field or an element is never followed: copy it into a local.
+- `a ?: b` (written together) is `a ?? b`. The right side of either may be `return`, `break`, `continue` or `throw` when
+  the whole is the value of a declaration or the right side of an assignment: `N* n = p ?: return false;`. It is the
+  same as `auto t = p; if (t == null) { return false; } N* n = t!;`, so `n` is a `T*`. Anywhere else it is `E3041`.
+- A member of a `T*?` that no null check covers (`p.m`, `p.f()`) is `E3053`: check it, or write `p?.m`, `p!.m` or `p ?? q`.
+  With the feature `non-null-pointers` (language 0.16) `(T*)0` is `E3053` too, even in `unsafe`: a `T*` is never null, and
+  `(T*)raw` from a `ptr`, `ptr<T>`, `void*` or integer tests it (`R10014` when null); `(T*?)raw` keeps the null.
 - `&function` is the address of a plain, non-generic function as `ptr`. `[Abi(C)]` on a function (also `Stdcall`,
   `Fastcall`, `SysV`, `Win64`) makes it safe to hand that pointer to C code (a window procedure, a `qsort` comparator):
   the function keeps the named calling convention and stays in the binary, and its signature may only use integers,
