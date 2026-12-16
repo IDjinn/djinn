@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `image_decode` fuzzer no longer reports a timeout on a valid lossless WebP of 11M pixels in 93 bytes: pictures over 2M pixels are probed but not decoded there (#337).
+
 ## [0.15.1] - 2026-12-15
 
 ### Added
