@@ -855,6 +855,54 @@ impl TypeChecker {
         return Types.i32_type();
     }
 
+    // 'E.values()' of a payload-less enum is the array literal of its variants, in declaration order: its length and
+    // elements are known at compile time.
+    unsafe u32 check_enum_values(Node* node, StructInfo* owner, u32 expected) {
+        if (node.count() != 0) {
+            this.error_code(node, DiagnosticErrors.WRONG_ARGUMENT_COUNT, "values takes no arguments");
+        }
+        PointerList*? constants = owner.constants;
+        i32 token = node.token;
+        node.become_array();
+        for (mut i32 i = 0; i < constants!.length; i = i + 1) {
+            Node* variant = (Node*)constants!.get(i);
+            ByteBuffer* name = ByteBuffer.create();
+            name.append(owner.name);
+            name.append("::");
+            name.append(variant.text());
+            Node* path = Node.create(NodeKind::IDENTIFIER, token);
+            path.set_text(name.cstr());
+            // what the parser makes of 'E::Variant'
+            Node* item = Node.create_list(NodeKind::CALL, token);
+            item.set_first(path);
+            node.add(item);
+        }
+        this.literal_element_hint = owner.type_id;
+        return this.check_array_literal(node, expected);
+    }
+
+    static bool is_values_call(Node* callee, StructInfo*? owner) {
+        return owner != null && owner.is_enum && !owner.has_payload && !owner.is_template
+            && callee.name() == Ast.intern_base_name("values", 6);
+    }
+
+    // '[...].contains(x)': the type of 'x', when it is a plain name, and 'str' for text literals.
+    unsafe u32 searched_element(Node* literal, Node* value) {
+        NodeKind kind = value.kind();
+        if (kind == NodeKind::IDENTIFIER || kind == NodeKind::FIELD_ACCESS || kind == NodeKind::INDEX) {
+            u32 type = this.check_expression(value, 0);
+            if (type != 0 && type != this.core_type("string")) {
+                return type;
+            }
+        }
+        for (mut i32 i = 0; i < literal.count(); i = i + 1) {
+            if (literal.child(i)!.kind() != NodeKind::STRING_LITERAL) {
+                return 0u;
+            }
+        }
+        return literal.count() > 0 ? this.core_type("str") : 0u;
+    }
+
     unsafe u32 check_call(Node* node, u32 expected) {
         Node* callee = node.first()!;
         SymbolTable* symbols = this.symbols;
@@ -949,6 +997,9 @@ impl TypeChecker {
                     && callee.name() == Ast.intern_base_name("parseValue", 10)) {
                     return this.check_enum_variant_from_value_call(node, callee, owner);
                 }
+                if (info == null && TypeChecker.is_values_call(callee, owner)) {
+                    return this.check_enum_values(node, owner!, expected);
+                }
                 info = this.apply_named_arguments(node, info);
                 if (info != null && info.is_template) {
                     info = this.instantiate_call(node, callee, info);
@@ -968,6 +1019,9 @@ impl TypeChecker {
                 }
                 callee.set_symbol(SymbolKind.STATIC_METHOD, (ptr)info);
             } else {
+                if (base.kind() == NodeKind::ARRAY_LITERAL && node.count() == 1 && callee.name() == Ast.intern_base_name("contains", 8)) {
+                    this.literal_element_hint = this.searched_element(base, node.child(0)!);
+                }
                 StructInfo* owner = this.struct_of_base(callee, base) ?: return Types.i32_type();
                 info = symbols.find_method(owner, callee.name());
                 if (info == null) {
@@ -980,6 +1034,11 @@ impl TypeChecker {
                     && callee.name() == Ast.intern_base_name("getValue", 8)) {
                     callee.set_symbol(SymbolKind.ENUM_VALUE, null);
                     return Types.i32_type();
+                }
+                if (info == null && owner.is_enum && !owner.has_payload && node.count() == 0
+                    && callee.name() == Ast.intern_base_name("hash", 4)) {
+                    callee.set_symbol(SymbolKind.ENUM_VALUE, null);
+                    return Types.integer(64, false);
                 }
                 if (info == null && owner.is_primitive && Types.is_float(owner.type_id)) {
                     i32 builtin = FloatBuiltin.lookup(callee.text());

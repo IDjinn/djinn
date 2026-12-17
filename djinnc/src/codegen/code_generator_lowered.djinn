@@ -1,0 +1,205 @@
+namespace djinnc;
+
+impl CodeGenerator {
+    // 'table.contains(x)' marked MEMBERSHIP: 'x' is compared with the constants of the table, which is never built.
+    unsafe Value* gen_membership(Node* call) {
+        Node* callee = call.first()!;
+        Node* table = LoweringPass.membership_table(callee.first()!)!;
+        Node* argument = call.child(0)!;
+        mut Value* subject = this.gen_expression(argument);
+        if (table.count() > 0) {
+            // the constants have the element type, which the argument may only convert to
+            Node* first = table.child(0)!;
+            subject = Value.create(this.coerce_checked(subject, first.value_type(), argument), first.value_type());
+        }
+        u32 type = Types.bool_type();
+        ptr llvm = this.llvm_type(type);
+        ptr result = this.create_slot(type, "contains.result");
+        LLVMBuildStore(this.builder, this.int_constant(llvm, 0), result);
+        ptr found = this.new_block("contains.found");
+        ptr end = this.new_block("contains.end");
+        u32 subject_type = subject.type;
+        if (subject_type == this.symbols_core_type("str")) {
+            PointerList* labels = PointerList.create();
+            PointerList* blocks = PointerList.create();
+            for (mut i32 i = 0; i < table.count(); i = i + 1) {
+                Node* item = table.child(i)!;
+                if (!CodeGenerator.repeats_text(labels, item)) {
+                    labels.push((ptr)item);
+                    blocks.push(found);
+                }
+            }
+            this.gen_text_decision(subject, labels, blocks, end);
+        } else if (Types.is_float(subject_type)) {
+            for (mut i32 i = 0; i < table.count(); i = i + 1) {
+                ptr item = this.coerce(this.gen_expression(table.child(i)!), subject_type);
+                ptr next = this.new_block("contains.next");
+                LLVMBuildCondBr(this.builder, LLVMBuildFCmp(this.builder, LlvmConst.REAL_OEQ, subject.ref, item, "contains.eq"), found, next);
+                LLVMPositionBuilderAtEnd(this.builder, next);
+            }
+            LLVMBuildBr(this.builder, end);
+        } else {
+            PointerList* taken = PointerList.create();
+            ptr dispatch = LLVMBuildSwitch(this.builder, subject.ref, end, (u32)table.count());
+            for (mut i32 i = 0; i < table.count(); i = i + 1) {
+                ptr item = this.coerce(this.gen_expression(table.child(i)!), subject_type);
+                // LLVM shares one object per constant value, and a 'switch' takes each once
+                mut bool repeated = false;
+                for (mut i32 m = 0; m < taken.length; m = m + 1) {
+                    repeated = repeated || taken.get(m) == item;
+                }
+                if (!repeated) {
+                    taken.push(item);
+                    LLVMAddCase(dispatch, item, found);
+                }
+            }
+        }
+        LLVMPositionBuilderAtEnd(this.builder, found);
+        LLVMBuildStore(this.builder, this.int_constant(llvm, 1), result);
+        LLVMBuildBr(this.builder, end);
+        LLVMPositionBuilderAtEnd(this.builder, end);
+        return Value.create(LLVMBuildLoad2(this.builder, llvm, result, "contains.value"), type);
+    }
+
+    static unsafe bool repeats_text(PointerList* labels, Node* item) {
+        for (mut i32 i = 0; i < labels.length; i = i + 1) {
+            Node* seen = (Node*)labels.get(i);
+            if (seen.constant_text_length() == item.constant_text_length()
+                && memcmp(seen.constant_text(), item.constant_text(), (u64)item.constant_text_length()) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A 'switch' on text whose labels are all constants does not call 'operator ==' label by label.
+    unsafe void gen_constant_text_dispatch(Node* node, Value* subject, PointerList* blocks, ptr default_block) {
+        PointerList* labels = PointerList.create();
+        PointerList* targets = PointerList.create();
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* arm = node.child(i)!;
+            if (arm.first() == null) {
+                continue;
+            }
+            labels.push((ptr)arm.first()!);
+            targets.push(blocks.get(i));
+        }
+        this.gen_text_decision(subject, labels, targets, default_block);
+    }
+
+    // Branches to the target of the label equal to the text: a switch on the length, then on the byte that best tells
+    // the labels of that length apart, then one comparison for each label left.
+    unsafe void gen_text_decision(Value* subject, PointerList* labels, PointerList* targets, ptr otherwise) {
+        ptr i64_type = LLVMIntTypeInContext(this.context, 64);
+        ptr data = LLVMBuildExtractValue(this.builder, subject.ref, 0, "match.data");
+        ptr length = LLVMBuildIntCast2(this.builder, LLVMBuildExtractValue(this.builder, subject.ref, 1, "match.size"), i64_type, 0, "match.length");
+        IdList* lengths = IdList.create();
+        for (mut i32 i = 0; i < labels.length; i = i + 1) {
+            Node* label = (Node*)labels.get(i);
+            u32 wanted = (u32)label.constant_text_length();
+            mut bool seen = false;
+            for (mut i32 m = 0; m < lengths.length; m = m + 1) {
+                seen = seen || lengths.get(m) == wanted;
+            }
+            if (!seen) {
+                lengths.push(wanted);
+            }
+        }
+        ptr by_length = LLVMBuildSwitch(this.builder, length, otherwise, (u32)lengths.length);
+        for (mut i32 m = 0; m < lengths.length; m = m + 1) {
+            i32 wanted = (i32)lengths.get(m);
+            PointerList* group = PointerList.create();
+            PointerList* group_targets = PointerList.create();
+            for (mut i32 i = 0; i < labels.length; i = i + 1) {
+                Node* label = (Node*)labels.get(i);
+                if (label.constant_text_length() == wanted) {
+                    group.push((ptr)label);
+                    group_targets.push(targets.get(i));
+                }
+            }
+            ptr entry = this.new_block("match.length");
+            LLVMAddCase(by_length, LLVMConstInt(i64_type, (u64)wanted, 0), entry);
+            LLVMPositionBuilderAtEnd(this.builder, entry);
+            if (wanted == 0) {
+                LLVMBuildBr(this.builder, group_targets.get(0));
+            } else if (group.length == 1) {
+                this.gen_text_candidates(data, group, group_targets, -1, 0, otherwise);
+            } else {
+                this.gen_text_byte_switch(data, group, group_targets, wanted, otherwise);
+            }
+        }
+    }
+
+    unsafe void gen_text_byte_switch(ptr data, PointerList* group, PointerList* targets, i32 length, ptr otherwise) {
+        mut i32 best = 0;
+        mut i32 distinct = 0;
+        for (mut i32 at = 0; at < length && distinct < group.length; at = at + 1) {
+            mut i32 count = 0;
+            for (mut i32 i = 0; i < group.length; i = i + 1) {
+                if (this.first_with_byte(group, i, at)) {
+                    count = count + 1;
+                }
+            }
+            if (count > distinct) {
+                distinct = count;
+                best = at;
+            }
+        }
+        ptr i64_type = LLVMIntTypeInContext(this.context, 64);
+        ptr byte_type = LLVMIntTypeInContext(this.context, 8);
+        ptr<ptr> indices = CodeGenerator.array_of(1);
+        indices[0] = LLVMConstInt(i64_type, (u64)best, 0);
+        ptr address = LLVMBuildGEP2(this.builder, byte_type, data, indices, 1, "match.at");
+        ptr byte = LLVMBuildLoad2(this.builder, byte_type, address, "match.byte");
+        ptr by_byte = LLVMBuildSwitch(this.builder, byte, otherwise, (u32)distinct);
+        for (mut i32 i = 0; i < group.length; i = i + 1) {
+            if (!this.first_with_byte(group, i, best)) {
+                continue;
+            }
+            Node* first = (Node*)group.get(i);
+            ptr entry = this.new_block("match.candidates");
+            LLVMAddCase(by_byte, LLVMConstInt(byte_type, (u64)((i64)first.constant_text()[best] & 255), 0), entry);
+            LLVMPositionBuilderAtEnd(this.builder, entry);
+            this.gen_text_candidates(data, group, targets, best, first.constant_text()[best], otherwise);
+        }
+    }
+
+    unsafe bool first_with_byte(PointerList* group, i32 index, i32 at) {
+        Node* label = (Node*)group.get(index);
+        for (mut i32 i = 0; i < index; i = i + 1) {
+            Node* earlier = (Node*)group.get(i);
+            if (earlier.constant_text()[at] == label.constant_text()[at]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Compares the text with each label of its length that has 'byte' at 'at' (every label when 'at' is negative).
+    unsafe void gen_text_candidates(ptr data, PointerList* group, PointerList* targets, i32 at, i8 byte, ptr otherwise) {
+        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
+        ptr i64_type = LLVMIntTypeInContext(this.context, 64);
+        ptr pointer_llvm = LLVMPointerTypeInContext(this.context, 0);
+        ptr<ptr> parameters = CodeGenerator.array_of(3);
+        parameters[0] = pointer_llvm;
+        parameters[1] = pointer_llvm;
+        parameters[2] = i64_type;
+        for (mut i32 i = 0; i < group.length; i = i + 1) {
+            Node* label = (Node*)group.get(i);
+            if (at >= 0 && label.constant_text()[at] != byte) {
+                continue;
+            }
+            u64 length = (u64)label.constant_text_length();
+            ptr<ptr> arguments = CodeGenerator.array_of(3);
+            arguments[0] = data;
+            arguments[1] = this.string_constant_n(label.constant_text(), length);
+            arguments[2] = LLVMConstInt(i64_type, length, 0);
+            ptr order = this.call_runtime("memcmp", i32_type, parameters, arguments, 3);
+            ptr equal = LLVMBuildICmp(this.builder, LlvmConst.INT_EQ, order, LLVMConstInt(i32_type, 0, 0), "match.eq");
+            ptr next = this.new_block("match.next");
+            LLVMBuildCondBr(this.builder, equal, targets.get(i), next);
+            LLVMPositionBuilderAtEnd(this.builder, next);
+        }
+        LLVMBuildBr(this.builder, otherwise);
+    }
+}
