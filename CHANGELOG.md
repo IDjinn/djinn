@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hint `E6026`: one value compared with three or more constants in `if`s, where a `switch` says it once. `djinn-lsp` has a quick fix that writes the `switch`.
+- `str` works without the std: `==`, `switch`, indexing with a bounds check, `slice`, `startsWith` and `endsWith`.
+
 ### Changed
 
 - djinnc is built with `non-null-pointers` and uses `?:` in its source; building it needs a seed of 0.15.2 or newer.

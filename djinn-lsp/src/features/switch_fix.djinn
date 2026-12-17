@@ -1,0 +1,376 @@
+namespace djinnc;
+
+// One 'if' of the forms of the compiler's hint E6026, in code token indices.
+struct IfArm {
+    // the labels of its condition, one token range each
+    i32 label_count;
+    // its body: '[body_first, body_last]', the braces included for a block
+    i32 body_first;
+    i32 body_last;
+}
+
+// textDocument/codeAction for E6026 (one value compared with several constants): the chain of 'if' / 'else if', the
+// condition joined by '||' or the 'if's in a row become a 'switch'. The compiler has checked the meaning (lint_switch.djinn);
+// this reads the same shapes from the tokens.
+struct SwitchFix {
+    const i32 LIMIT = 128;
+
+    Unit* u;
+    i32 subject_from;
+    i32 subject_to;
+    // the labels of all arms, as pairs of token indices [from, to)
+    ptr<i32> labels;
+    i32 label_total;
+    IfArm* arms;
+    i32 arm_count;
+    // the final 'else', when there is one
+    i32 else_first;
+    i32 else_last;
+
+    static unsafe bool same_tokens(Unit* u, i32 a, i32 a_end, i32 b, i32 b_end) {
+        return a_end - a == b_end - b && ComparisonChainRule.same_tokens(u, a, b, a_end - a);
+    }
+
+    // A literal or 'Type::NAME': what can only be the label of a comparison.
+    static unsafe bool looks_constant(Unit* u, i32 from, i32 to) {
+        i32 kind = u.kind_at(from);
+        if (to == from + 1) {
+            return kind == Tk.STRING || kind == Tk.NUMBER;
+        }
+        for (mut i32 i = from; i < to; i = i + 1) {
+            if (u.is_scope(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Takes 'subject == label' from the tokens [from, to).
+    unsafe bool term(mut i32 from, mut i32 to) {
+        Unit* u = this.u;
+        while (u.is_punct(from, 40) && u.match[from] == to - 1) {
+            from = from + 1;
+            to = to - 1;
+        }
+        mut i32 equals = 0 - 1;
+        for (mut i32 at = from; at < to; at = at + 1) {
+            if ((u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
+                at = u.match[at];
+            } else if (u.is_punct2(at, 61, 61)) {
+                equals = at;
+                break;
+            }
+        }
+        if (equals <= from || equals + 1 >= to || this.label_total >= SwitchFix.LIMIT) {
+            return false;
+        }
+        mut i32 label = equals + 1;
+        mut i32 label_end = to;
+        if (this.subject_from < 0) {
+            bool reversed = SwitchFix.looks_constant(u, from, equals);
+            this.subject_from = reversed ? equals + 1 : from;
+            this.subject_to = reversed ? to : equals;
+        }
+        if (!SwitchFix.same_tokens(u, this.subject_from, this.subject_to, from, equals)) {
+            if (!SwitchFix.same_tokens(u, this.subject_from, this.subject_to, equals + 1, to)) {
+                return false;
+            }
+            label = from;
+            label_end = equals;
+        }
+        for (mut i32 i = 0; i < this.label_total; i = i + 1) {
+            if (SwitchFix.same_tokens(u, this.labels[i * 2], this.labels[i * 2 + 1], label, label_end)) {
+                return false;
+            }
+        }
+        this.labels[this.label_total * 2] = label;
+        this.labels[this.label_total * 2 + 1] = label_end;
+        this.label_total = this.label_total + 1;
+        return true;
+    }
+
+    // The last token of the statement that starts at 'c', or -1.
+    static unsafe i32 statement_end(Unit* u, i32 c) {
+        if (u.is_punct(c, 123)) {
+            return u.match[c];
+        }
+        for (mut i32 at = c; at < u.code_count; at = at + 1) {
+            if ((u.is_punct(at, 40) || u.is_punct(at, 91) || u.is_punct(at, 123)) && u.match[at] >= 0) {
+                at = u.match[at];
+            } else if (u.is_punct(at, 59)) {
+                return at;
+            }
+        }
+        return 0 - 1;
+    }
+
+    // Reads 'if (...) body' at 'c' into the next arm. On failure the labels it took are forgotten.
+    unsafe bool arm(i32 c) {
+        Unit* u = this.u;
+        if (!u.is_word(c, "if") || !u.is_punct(c + 1, 40) || u.match[c + 1] < 0 || this.arm_count >= SwitchFix.LIMIT) {
+            return false;
+        }
+        i32 close = u.match[c + 1];
+        i32 before = this.label_total;
+        mut i32 start = c + 2;
+        for (mut i32 at = c + 2; at <= close; at = at + 1) {
+            if (at < close && (u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
+                at = u.match[at];
+            } else if (at == close || u.is_punct2(at, 124, 124)) {
+                if (!this.term(start, at)) {
+                    this.label_total = before;
+                    return false;
+                }
+                start = at + 1;
+            }
+        }
+        i32 last = SwitchFix.statement_end(u, close + 1);
+        if (last < 0) {
+            this.label_total = before;
+            return false;
+        }
+        IfArm* made = &this.arms[this.arm_count];
+        made.label_count = this.label_total - before;
+        made.body_first = close + 1;
+        made.body_last = last;
+        this.arm_count = this.arm_count + 1;
+        return true;
+    }
+
+    // Whether the body ends with 'return', 'continue' or 'throw'.
+    static unsafe bool leaves(Unit* u, i32 first, i32 last) {
+        bool block = u.is_punct(first, 123);
+        mut i32 start = block ? first + 1 : first;
+        i32 end = block ? last : last + 1;
+        mut bool leaving = false;
+        for (mut i32 at = start; at < end; at = at + 1) {
+            if (at == start) {
+                leaving = u.is_word(at, "return") || u.is_word(at, "continue") || u.is_word(at, "throw");
+            }
+            if ((u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
+                at = u.match[at];
+            } else if (u.is_punct(at, 123) && u.match[at] >= 0) {
+                at = u.match[at];
+                // the braces of a value ('return T { ... };') do not end the statement
+                if (!leaving) {
+                    start = at + 1;
+                }
+            } else if (u.is_punct(at, 59)) {
+                if (at == end - 1) {
+                    return leaving;
+                }
+                start = at + 1;
+            }
+        }
+        return false;
+    }
+
+    // Reads the chain or the run that starts with the 'if' at 'c'; the last token of it, or -1.
+    unsafe i32 read(i32 c) {
+        Unit* u = this.u;
+        if (!this.arm(c)) {
+            return 0 - 1;
+        }
+        mut i32 last = this.arms[0].body_last;
+        if (u.is_word(last + 1, "else")) {
+            while (u.is_word(last + 1, "else")) {
+                i32 next = last + 2;
+                if (u.is_word(next, "if")) {
+                    if (!this.arm(next)) {
+                        return 0 - 1;
+                    }
+                    last = this.arms[this.arm_count - 1].body_last;
+                } else {
+                    this.else_first = next;
+                    this.else_last = SwitchFix.statement_end(u, next);
+                    return this.else_last;
+                }
+            }
+            return last;
+        }
+        if (!SwitchFix.leaves(u, this.arms[0].body_first, last)) {
+            return last;
+        }
+        while (u.is_word(last + 1, "if")) {
+            i32 before = this.label_total;
+            if (!this.arm(last + 1)) {
+                break;
+            }
+            IfArm* made = &this.arms[this.arm_count - 1];
+            if (u.is_word(made.body_last + 1, "else") || !SwitchFix.leaves(u, made.body_first, made.body_last)) {
+                this.arm_count = this.arm_count - 1;
+                this.label_total = before;
+                break;
+            }
+            last = made.body_last;
+        }
+        return last;
+    }
+
+    // Whether a comment sits between the parts of the chain, where the 'switch' has no place for it.
+    unsafe bool drops_comment(i32 first, i32 last) {
+        Unit* u = this.u;
+        for (mut i32 raw = u.code[first]; raw < u.code[last]; raw = raw + 1) {
+            if (u.tkind[raw] != Tk.COMMENT && u.tkind[raw] != Tk.DOC) {
+                continue;
+            }
+            mut bool kept = false;
+            for (mut i32 i = 0; i < this.arm_count; i = i + 1) {
+                IfArm* made = &this.arms[i];
+                kept = kept || (u.is_punct(made.body_first, 123) && raw > u.code[made.body_first] && raw < u.code[made.body_last]);
+            }
+            if (this.else_first >= 0 && u.is_punct(this.else_first, 123)) {
+                kept = kept || (raw > u.code[this.else_first] && raw < u.code[this.else_last]);
+            }
+            if (!kept) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The source of the tokens [from, to), as written.
+    static unsafe void append_source(ByteBuffer* out, Unit* u, i32 from, i32 to) {
+        i32 begin = u.tstart[u.code[from]];
+        out.append_slice(u.text + begin, u.tend[u.code[to - 1]] - begin);
+    }
+
+    static unsafe bool is_blank(Unit* u, i32 offset) {
+        i32 raw = (i32)u.text[offset];
+        return raw == 32 || raw == 9 || raw == 13;
+    }
+
+    // The body after its 'case ...:' labels: on the same line when it is one line, below them when it is more.
+    static unsafe void append_body(ByteBuffer* out, Unit* u, i32 first, i32 last, ptr<i8> indent, ptr<i8> step) {
+        bool block = u.is_punct(first, 123);
+        mut i32 from = block ? u.tend[u.code[first]] : u.tstart[u.code[first]];
+        mut i32 to = block ? u.tstart[u.code[last]] : u.tend[u.code[last]];
+        // the blank lines around the statements
+        while (from < to && (SwitchFix.is_blank(u, from) || u.text[from] == 10)) {
+            from = from + 1;
+        }
+        while (to > from && (SwitchFix.is_blank(u, to - 1) || u.text[to - 1] == 10)) {
+            to = to - 1;
+        }
+        if (from == to) {
+            // an arm without statements would share the body of the next one
+            out.append(" {}\n");
+            return;
+        }
+        mut bool lines = false;
+        for (mut i32 i = from; i < to; i = i + 1) {
+            lines = lines || u.text[i] == 10;
+        }
+        if (!lines) {
+            out.append(" ");
+            out.append_slice(u.text + from, to - from);
+            out.append("\n");
+            return;
+        }
+        out.append("\n");
+        // what the statements were indented by: the blanks before the first one
+        mut i32 cut = 0;
+        mut i32 back = from - 1;
+        while (back >= 0 && SwitchFix.is_blank(u, back)) {
+            back = back - 1;
+            cut = cut + 1;
+        }
+        mut i32 line = from;
+        while (line < to) {
+            mut i32 end = line;
+            while (end < to && u.text[end] != 10) {
+                end = end + 1;
+            }
+            mut i32 start = line;
+            if (line != from) {
+                while (start < end && start - line < cut && SwitchFix.is_blank(u, start)) {
+                    start = start + 1;
+                }
+            }
+            mut i32 stop = end;
+            while (stop > start && SwitchFix.is_blank(u, stop - 1)) {
+                stop = stop - 1;
+            }
+            if (stop > start) {
+                out.append(indent);
+                out.append(step);
+                out.append(step);
+                out.append_slice(u.text + start, stop - start);
+            }
+            out.append("\n");
+            line = end + 1;
+        }
+    }
+
+    unsafe ptr<i8> replacement(i32 offset) {
+        Unit* u = this.u;
+        ByteBuffer* indent = ByteBuffer.create();
+        ComparisonChainRule.append_indent(indent, u, offset);
+        mut ptr<i8> step = "    ";
+        if (indent.length > 0 && indent.cstr()[0] == 9) {
+            step = "\t";
+        }
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("switch (");
+        SwitchFix.append_source(out, u, this.subject_from, this.subject_to);
+        out.append(") {\n");
+        mut i32 label = 0;
+        for (mut i32 i = 0; i < this.arm_count; i = i + 1) {
+            IfArm* made = &this.arms[i];
+            out.append(indent.cstr());
+            out.append(step);
+            for (mut i32 n = 0; n < made.label_count; n = n + 1) {
+                if (n > 0) {
+                    out.append(" ");
+                }
+                out.append("case ");
+                SwitchFix.append_source(out, u, this.labels[label * 2], this.labels[label * 2 + 1]);
+                out.append(":");
+                label = label + 1;
+            }
+            SwitchFix.append_body(out, u, made.body_first, made.body_last, indent.cstr(), step);
+        }
+        if (this.else_first >= 0) {
+            out.append(indent.cstr());
+            out.append(step);
+            out.append("default:");
+            SwitchFix.append_body(out, u, this.else_first, this.else_last, indent.cstr(), step);
+        }
+        out.append(indent.cstr());
+        out.append("}");
+        return out.cstr();
+    }
+
+    // The fix of the 'if' that starts at 'offset', or null when its shape is not one the fix rewrites.
+    static unsafe SuffixEdit* at(Unit* u, i32 offset) {
+        mut i32 c = 0;
+        while (c < u.code_count && u.tstart[u.code[c]] != offset) {
+            c = c + 1;
+        }
+        SwitchFix* fix = (SwitchFix*)Memory.zalloc(sizeof(SwitchFix));
+        fix.u = u;
+        fix.subject_from = 0 - 1;
+        fix.else_first = 0 - 1;
+        fix.labels = (ptr<i32>)Memory.zalloc(sizeof(i32) * (u64)(2 * SwitchFix.LIMIT));
+        fix.arms = (IfArm*)Memory.zalloc(sizeof(IfArm) * (u64)SwitchFix.LIMIT);
+        i32 last = fix.read(c);
+        if (last < 0 || fix.label_total < 3 || fix.drops_comment(c, last)) {
+            return (SuffixEdit*)0;
+        }
+        return OverflowFix.edit(offset, u.tend[u.code[last]], fix.replacement(offset), "");
+    }
+
+    public static unsafe void append_actions(ByteBuffer* out, i32* count, Unit* u, JsonValue* diagnostics) {
+        for (mut i32 i = 0; i < diagnostics.length(); i = i + 1) {
+            JsonValue* diag = diagnostics.at(i);
+            ptr<i8> code = diag.field_string("code");
+            JsonValue* range = diag.get("range");
+            if (code == null || range == null || range.get("start") == null || !Strings.same(code, "E6026")) {
+                continue;
+            }
+            JsonValue* start = range.get("start");
+            i32 offset = u.offset_of_position((i32)start.field_int("line", 0), (i32)start.field_int("character", 0));
+            OverflowFix.append_titled(out, count, u, SwitchFix.at(u, offset), "Convert to switch", true);
+        }
+    }
+}

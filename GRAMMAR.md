@@ -337,6 +337,7 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | [`E6022`](https://codeql.github.com/codeql-query-help/csharp/cs-complex-condition/) (hint) | a condition with more than three groups of `&&` and <code>&#124;&#124;</code> (a run of one counts once) | |
 | [`E6023`](https://codeql.github.com/codeql-query-help/csharp/cs-string-concatenation-in-loop/) (hint) | a `string` that is appended to itself in a loop | a string declared inside that loop |
 | `E6025` (hint) | `?.` on a pointer that a null check already decided is not null | the same pointer after a check that does not cover it |
+| `E6026` (hint) | one integer, enum, `str` or `string` compared with `==` against three or more constants: in an `if` / `else if` chain, in one condition joined by <code>&#124;&#124;</code>, or in `if`s in a row that `return`, `continue` or `throw`. `djinn-lsp` rewrites it as a `switch` | a chain with another kind of condition; a body with a `break` that the `switch` would take; a value that is not the same when read again |
 
 ### Native errors (`[NativeError]`)
 
