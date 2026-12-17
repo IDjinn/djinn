@@ -21,7 +21,9 @@ implemented): `djinnc/GUARANTEES.md`, `djinnc/WEB_API.md` (the `std::web` API fr
   `Node.runtime_mode()`). The std, the libraries and djinnc itself are written for `checked` and set it in `djinn.proj`. The
   warnings `E6012` (wraps where `throws(Overflow)` is listed), `E6013` (`--warn-overflow`: can panic) and `E6014`
   (nothing throws a listed `Overflow`; the type checker sets `FunctionInfo.raises_overflow`, so a new way to throw must
-  set it) are in `semantic/checker/overflow_warnings.djinn`; their editor quick fixes in `djinn-lsp/src/features/overflow_fix.djinn`.
+  set it) are in `semantic/checker/overflow_warnings.djinn`; their editor quick fixes in `semantic/checker/overflow_fixes.djinn`. A diagnostic about a node underlines what
+  `NodeSpan` (`ast/node/node_span.djinn`) says it covers, and quick fixes are built by the compiler from the AST and
+  sent in the JSON (`DiagnosticFixes`): `djinn-lsp` applies them and never reads the code again to work them out.
 - **Declarations**: structs (methods, properties, static methods, brace init, compile-time field defaults `i32 jobs = 4;`, `Duration t = Duration.from_seconds(30);`
   that initializers and attribute uses fill in, `E3099`), `enum`/`union` as tagged unions with
   payloads, interfaces + `impl`, generics with `where` constraints (monomorphized), namespaces/`import`, type aliases,
