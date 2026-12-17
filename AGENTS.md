@@ -91,6 +91,13 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
 `[Foldable]` extern math functions can be called on the host. Range analysis (`semantic/range/`, `djinnc/RANGE.md`) proves
 bounds and overflow facts for the optimizer and the checked arithmetic modes.
 
+### Lowerings
+
+`semantic/lowering/` rewrites the typed tree just before code generation, after every analysis (`LoweringPass.all()`, one
+`Lowering.on(name, kind, apply)` each, turned off by `--no-lowering=<name>`). `single-contains` rewrites a one-element `contains` into `==`; `contains` marks a call of an [Intrinsic]
+`contains` over constants (`arr<T>.contains` in the std) for a lookup without the array; `text-switch` marks a `switch` on
+text with constant labels. `E.values()` of a payload-less enum is checked into the array literal of its variants.
+
 ### Reflection
 
 `typeof(T)` gives a `TypeInfo*` (kind, flags). Types marked `[Reflect]` (or all, with `--reflect-all`; `--reflect-none`
