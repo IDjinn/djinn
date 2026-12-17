@@ -76,7 +76,7 @@ for name in $(python3 -c 'import json,sys; print(" ".join(t["name"] for t in jso
         djinnc)
             # the compiler's sources without its main, with the harness and its driver
             mapfile -t sources < <(find djinnc/src -name '*.djinn' ! -name main.djinn ! -name '*_test.djinn' | sort)
-            "$djinnc" "${sources[@]}" std/sys/spectre_progress.djinn djinnc/no_std/*.djinn fuzz/common/fuzz_driver.djinn fuzz/targets/"$name"/*.djinn \
+            "$djinnc" "${sources[@]}" std/sys/spectre_progress.djinn fuzz/common/fuzz_driver.djinn fuzz/targets/"$name"/*.djinn \
                 -o "$out/bin/$name" "${common[@]}" --overflow=checked --link-arg "-L$llvm_lib" --link-arg "-l$llvm_name" > "$log" 2>&1 \
                 || { tail -30 "$log"; failed+=("$name"); continue; } ;;
         c)
