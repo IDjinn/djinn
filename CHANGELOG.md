@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- djinnc no longer panics (R10009) on attributes before an empty statement,
+such as `[];` (`djinnc_parser` fuzzer, #340).
 - The `image_decode` fuzzer no longer reports a timeout on a valid lossless WebP of 11M pixels in 93 bytes: pictures over 2M pixels are probed but not decoded there (#337).
 
 ## [0.15.2] - 2026-12-16
