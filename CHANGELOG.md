@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-17
+
 ### Added
 
 - Hint `E6026`: one value compared with three or more constants in `if`s, where a `switch` says it once. `djinn-lsp` has a quick fix that writes the `switch`.
