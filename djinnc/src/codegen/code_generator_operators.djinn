@@ -3,10 +3,23 @@ namespace djinnc;
 impl CodeGenerator {
     unsafe ptr view_of_array(Value* source, u32 target) {
         StructInfo* viewed = this.struct_of(target);
-        FieldInfo* counted = (FieldInfo*)viewed.fields.get(1);
+        FieldInfo*? counted = (FieldInfo*)viewed.fields!.get(1);
         ptr length = LLVMConstInt(this.llvm_type(counted.type), (u64)Types.value_of(source.type), 0);
         ptr aggregate = LLVMBuildInsertValue(this.builder, LLVMConstNull(this.llvm_type(target)), source.place, 0, "view.data");
         return LLVMBuildInsertValue(this.builder, aggregate, length, 1, "view.length");
+    }
+
+    // coerce() where a value moves into a place (argument, local, field, element, result). A raw pointer that becomes a
+    // 'T*' this way has no cast to carry the test of 'non-null-pointers', so it is tested here: a null stops the program
+    // at 'site' instead of reaching code that was compiled believing it is never null.
+    ptr coerce_checked(Value* source, u32 target, Node* site) {
+        u32 from = source.type;
+        ptr converted = this.coerce(source, target);
+        if (Types.is_raw_pointer(from) && Types.is_safe_pointer(target) && site.has_feature(LanguageFeature.NON_NULL_POINTERS)) {
+            ptr is_null = LLVMBuildICmp(this.builder, LlvmConst.INT_EQ, converted, LLVMConstNull(this.llvm_type(target)), "convert.null");
+            this.stop_when(is_null, site, RuntimeErrors.NULL_POINTER_CAST);
+        }
+        return converted;
     }
 
     ptr coerce(Value* source, u32 target) {
@@ -53,7 +66,7 @@ impl CodeGenerator {
         if (from != 0 && symbols.nullable_value_payload(target) == from) {
             return this.wrap_in_nullable(ref, from, target);
         }
-        if (Types.is_pointer(from) && symbols.nullable_payload(target) == from) {
+        if (Types.is_pointer(from) && symbols.nullable_payload(target) != 0) {
             ptr wrapped = this.create_slot(target, "nullable.value");
             LLVMBuildStore(this.builder, ref, LLVMBuildStructGEP2(this.builder, destination, wrapped, 0, "nullable.slot"));
             return LLVMBuildLoad2(this.builder, destination, wrapped, "nullable.load");
@@ -218,23 +231,23 @@ impl CodeGenerator {
         Node* target = node.first()!;
         if (target.kind() == NodeKind::IDENTIFIER && target.symbol_kind() == SymbolKind.IMPLICIT_SET) {
             FunctionInfo* implicit_setter = (FunctionInfo*)target.symbol();
-            IdList* implicit_parameters = implicit_setter.param_types;
-            u32 implicit_held = implicit_parameters.get(1);
+            IdList*? implicit_parameters = implicit_setter.param_types;
+            u32 implicit_held = implicit_parameters!.get(1);
             ptr<ptr> implicit_args = CodeGenerator.array_of(2);
             implicit_args[0] = this.implicit_receiver();
             Value* implicit_assigned = this.gen_expression(node.second()!);
-            implicit_args[1] = this.coerce(implicit_assigned, implicit_held);
+            implicit_args[1] = this.coerce_checked(implicit_assigned, implicit_held, node.second()!);
             LLVMBuildCall2(this.builder, implicit_setter.function_type, implicit_setter.function, implicit_args, 2, "");
             return Value.create(implicit_args[1], implicit_held);
         }
         if (target.kind() == NodeKind::FIELD_ACCESS && target.symbol_kind() == SymbolKind.PROPERTY_SET) {
             FunctionInfo* setter = (FunctionInfo*)target.symbol();
-            IdList* parameters = setter.param_types;
-            u32 held = parameters.get(1);
+            IdList*? parameters = setter.param_types;
+            u32 held = parameters!.get(1);
             ptr<ptr> args = CodeGenerator.array_of(2);
             args[0] = this.method_receiver(setter.owner!, target.first()!);
             Value* assigned = this.gen_expression(node.second()!);
-            args[1] = this.coerce(assigned, held);
+            args[1] = this.coerce_checked(assigned, held, node.second()!);
             LLVMBuildCall2(this.builder, setter.function_type, setter.function, args, 2, "");
             return Value.create(args[1], held);
         }
@@ -247,7 +260,7 @@ impl CodeGenerator {
             return this.load_through(address, element);
         }
         Value* value = this.gen_expression(node.second()!);
-        ptr stored = this.coerce(value, element);
+        ptr stored = this.coerce_checked(value, element, node.second()!);
         if (!this.replace_atomic_operand(node.first()!, address)) {
             this.dispose_before_assign(node.first()!, address);
         }
