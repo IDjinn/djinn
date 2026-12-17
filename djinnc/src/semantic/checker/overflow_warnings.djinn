@@ -4,6 +4,8 @@ namespace djinnc;
 struct OverflowSite {
     Node*? node;
     FunctionInfo* function;
+    // whether its value is thrown away, where 'x++' can be written 'x += 1w'
+    bool discarded;
 }
 
 // W6012: arithmetic that wraps in a function whose 'throws' lists Overflow, so the caller expects to catch it.
@@ -48,7 +50,7 @@ struct OverflowWarnings {
             if (!OverflowWarnings.reported(declaration)) {
                 continue;
             }
-            warnings.walk(declaration!.first(), info);
+            warnings.walk(declaration!.first(), info, false);
             if (kind == NodeKind::FUNCTION && info.check_state == 2) {
                 warnings.note_clause(info);
             }
@@ -101,7 +103,7 @@ struct OverflowWarnings {
         return list.length > 0;
     }
 
-    unsafe void walk(Node*? node, FunctionInfo* function) {
+    unsafe void walk(Node*? node, FunctionInfo* function, bool discarded) {
         if (node == null) {
             return;
         }
@@ -113,12 +115,13 @@ struct OverflowWarnings {
         for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
             u32 stored = node.get_field(field);
             if (stored != 0) {
-                this.walk(Ast.at((i32)stored), function);
+                bool unused = kind == NodeKind::EXPR_STMT || (kind == NodeKind::FOR && field == NodeField.THIRD);
+                this.walk(Ast.at((i32)stored), function, unused);
             }
         }
         if (node.has_items()) {
             for (mut i32 i = 0; i < node.count(); i = i + 1) {
-                this.walk(node.child(i), function);
+                this.walk(node.child(i), function, false);
             }
         }
         // after the operands: a chain is reported from left to right
@@ -126,6 +129,7 @@ struct OverflowWarnings {
             OverflowSite* site = (OverflowSite*)Memory.zalloc(sizeof(OverflowSite));
             site.node = node;
             site.function = function;
+            site.discarded = discarded;
             PointerList* list = this.sites;
             list.push((ptr)site);
         }
@@ -217,8 +221,11 @@ struct OverflowWarnings {
                 Node*? declared = wrapping.node;
                 explained.put((u32)declared!.token, 1);
             }
-            diagnostics.warning_fix(code, node!.file_name(), node!.line(), node!.column(), node!.length(), message,
-                OverflowWarnings.type_name(node!.value_type()));
+            if (Diagnostics.json()) {
+                diagnostics.warning_fixes(code, node!, message, OverflowFixes.suffixes(site, code));
+            } else {
+                diagnostics.warning_node(code, node!, message);
+            }
         }
         this.report_unthrown(diagnostics, explained);
     }
@@ -239,18 +246,19 @@ struct OverflowWarnings {
             out.append("'");
             out.append(info.name);
             out.append("' declares 'throws(Overflow)', but nothing in it throws that error: remove it from the clause, or check an operation with the suffix 'c'");
-            diagnostics.warning_fix(DiagnosticWarnings.OVERFLOW_NEVER_THROWN, entry.file_name(), entry.line(), entry.column(), entry.length(), out.cstr(), "");
+            if (Diagnostics.json()) {
+                diagnostics.warning_fixes(DiagnosticWarnings.OVERFLOW_NEVER_THROWN, entry, out.cstr(),
+                    OverflowFixes.without_throws(declaration!));
+            } else {
+                diagnostics.warning_node(DiagnosticWarnings.OVERFLOW_NEVER_THROWN, entry, out.cstr());
+            }
         }
     }
 
-    // 'i32', 'u8', ...: what a quick fix writes before the suffix.
+    // 'i32', 'u8', ...: what is written before a suffix.
     static ptr<i8> type_name(u32 type) {
         ByteBuffer* name = ByteBuffer.create();
-        if (Types.is_signed(type)) {
-            name.append("i");
-        } else {
-            name.append("u");
-        }
+        name.append(Types.is_signed(type) ? "i" : "u");
         name.append_int((i64)Types.bits(type));
         return name.cstr();
     }

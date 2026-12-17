@@ -87,7 +87,8 @@ printf 'void f() {\n    if + x[' > "$out/stray_bracket.djinn"
 printf 'macro ! {\n    () => { }\n}\n' > "$out/macro_name.djinn"
 printf 'macro m! {\n    (, a) => { }\n}\n' > "$out/macro_parameter.djinn"
 printf 'struct S<,> {\n    i32 a;\n}\n' > "$out/generic_name.djinn"
-for name in stray_bracket macro_name macro_parameter generic_name; do
+printf 's\na(){[];' > "$out/empty_attribute.djinn"
+for name in stray_bracket macro_name macro_parameter generic_name empty_attribute; do
     rejected "$name"
     [ -n "$(error_lines "$out/$name.log")" ] || { cat "$out/$name.log"; fail "$name: expected a syntax error"; }
 done

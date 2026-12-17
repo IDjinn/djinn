@@ -2,9 +2,12 @@ namespace djinnc;
 
 unsafe static mut i32 diagnostics_json = 0;
 unsafe static mut ptr diagnostics_arguments = null;
-unsafe static mut ptr diagnostics_fix_type = null;
+unsafe static mut ptr diagnostics_fixes = null;
 unsafe static mut bool diagnostics_unknown_type = false;
 unsafe static mut bool diagnostics_hint = false;
+// where the token of the node being reported is: repeats are told apart by it, however wide the underline is
+unsafe static mut i32 diagnostics_key_line = 0;
+unsafe static mut i32 diagnostics_key_column = 0;
 
 struct DiagnosticSite {
     ptr<i8> file;
@@ -82,10 +85,10 @@ struct Diagnostics {
         return hint;
     }
 
-    static ptr<i8> take_fix_type() {
-        ptr<i8> type = (ptr<i8>)diagnostics_fix_type;
-        diagnostics_fix_type = null;
-        return type;
+    static unsafe DiagnosticFixes*? take_fixes() {
+        DiagnosticFixes*? fixes = (DiagnosticFixes*?)diagnostics_fixes;
+        diagnostics_fixes = null;
+        return fixes;
     }
 
     public static bool saw_unknown_type() {
@@ -171,22 +174,38 @@ struct Diagnostics {
         }
     }
 
-    void emit(bool is_error, ptr<i8> file, i32 code, i32 line, i32 column, i32 length, ptr<i8> message, ptr<i8> found) {
+    static unsafe i32 element_length(ptr<i8> path, i32 line, i32 column) {
+        SourceFile*? source = Diagnostics.source_of(path);
+        if (source == null || line < 1 || column < 1 || (u32)line > source.line_count) {
+            return 1;
+        }
+        u32 start = source.line_starts[line - 1] + (u32)(column - 1);
+        if (start >= source.length) {
+            return 1;
+        }
+        return (i32)(source.element_end(start) - start);
+    }
+
+    void emit(bool is_error, ptr<i8> file, i32 code, i32 line, i32 column, i32 width, ptr<i8> message, ptr<i8> found) {
+        i32 length = width > 1 ? width : Diagnostics.element_length(file, line, column);
         PointerList*? arguments = Diagnostics.take_arguments();
-        ptr<i8> fix_type = Diagnostics.take_fix_type();
+        DiagnosticFixes*? fixes = Diagnostics.take_fixes();
         bool hint = Diagnostics.take_hint();
-        if (code == this.last_code && line == this.last_line && column == this.last_column && file == this.last_file) {
+        i32 key_line = diagnostics_key_line > 0 ? diagnostics_key_line : line;
+        i32 key_column = diagnostics_key_line > 0 ? diagnostics_key_column : column;
+        diagnostics_key_line = 0;
+        if (code == this.last_code && key_line == this.last_line && key_column == this.last_column && file == this.last_file) {
             return;
         }
         this.last_file = file;
         this.last_code = code;
-        this.last_line = line;
-        this.last_column = column;
-        if (is_error && this.is_settled(file, line, column)) {
+        this.last_line = key_line;
+        this.last_column = key_column;
+        if (is_error && this.is_settled(file, key_line, key_column)) {
             return;
         }
         if (is_error && this.settling) {
-            this.settle(file, line, column);
+            this.settle(file, key_line, key_column);
         }
         if (code == DiagnosticErrors.UNKNOWN_TYPE) {
             unsafe {
@@ -233,9 +252,11 @@ struct Diagnostics {
                 out.append(",\"found\":");
                 out.append_json_string(found);
             }
-            if (fix_type != null) {
-                out.append(",\"fix_type\":");
-                out.append_json_string(fix_type);
+            if (fixes != null) {
+                ByteBuffer* listed = fixes.json;
+                out.append(",\"fixes\":[");
+                out.append(listed.cstr());
+                out.append("]");
             }
             out.append("}");
         } else {
@@ -275,10 +296,58 @@ struct Diagnostics {
         this.emit(false, this.file, code, line, column, length, message, null);
     }
 
-    // A warning an editor can fix: 'fix_type' is the integer type the fix writes before an overflow suffix.
-    public void warning_fix(i32 code, ptr<i8> file, i32 line, i32 column, i32 length, ptr<i8> message, ptr<i8> fix_type) {
-        diagnostics_fix_type = (ptr)fix_type;
-        this.emit(false, file, code, line, column, length, message, null);
+    // Whether an error on a declaration is about the type it is written with rather than the name it declares.
+    static bool is_about_type(i32 code) {
+        return code == DiagnosticErrors.UNKNOWN_TYPE
+            || code == DiagnosticErrors.AMBIGUOUS_TYPE
+            || code == DiagnosticErrors.CONSTRAINT_NOT_SATISFIED
+            || code == DiagnosticErrors.INVALID_STATIC_VARIABLE
+            || code == DiagnosticErrors.INVALID_VARIABLE
+            || code == DiagnosticErrors.INVALID_ABI
+            || code == DiagnosticErrors.BRAIN_FLOAT_UNAVAILABLE
+            || code == DiagnosticErrors.ASYNC_NEEDS_TASK
+            || code == DiagnosticErrors.INVALID_TEMPLATE_CONSTANT
+            || code == DiagnosticErrors.TYPE_ARGUMENT_EXPECTED
+            || code == DiagnosticErrors.CONSTANT_ARGUMENT_EXPECTED
+            || code == DiagnosticErrors.INVALID_ARRAY_SIZE
+            || code == DiagnosticErrors.INVALID_CONSTANT_PARAMETER
+            || code == DiagnosticErrors.INVALID_LANE_SHAPE;
+    }
+
+    static void key_on(Node* at) {
+        diagnostics_key_line = at.line();
+        diagnostics_key_column = at.column();
+    }
+
+    // The '_node' forms underline what the node stands for in the source (NodeSpan).
+    public void error_node(i32 code, Node* at, ptr<i8> message) {
+        Diagnostics.key_on(at);
+        SourceSpan span = Diagnostics.is_about_type(code) ? NodeSpan.of_type(at) : NodeSpan.of(at);
+        this.emit(true, at.file_name(), code, span.line, span.column, span.length, message, null);
+    }
+
+    // An error about the member of 'a.b', not about 'a'.
+    public void error_member(i32 code, Node* at, ptr<i8> message) {
+        Diagnostics.key_on(at);
+        SourceSpan span = NodeSpan.of_member(at);
+        this.emit(true, at.file_name(), code, span.line, span.column, span.length, message, null);
+    }
+
+    public void warning_node(i32 code, Node* at, ptr<i8> message) {
+        Diagnostics.key_on(at);
+        SourceSpan span = NodeSpan.of(at);
+        this.emit(false, at.file_name(), code, span.line, span.column, span.length, message, null);
+    }
+
+    public void hint_node(i32 code, Node* at, ptr<i8> message) {
+        diagnostics_hint = true;
+        this.warning_node(code, at, message);
+    }
+
+    // A warning an editor can fix.
+    public void warning_fixes(i32 code, Node* at, ptr<i8> message, DiagnosticFixes* fixes) {
+        diagnostics_fixes = (ptr)fixes;
+        this.warning_node(code, at, message);
     }
 
     // A suggestion about how the code is written; nothing is wrong with what it does.

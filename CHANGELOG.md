@@ -9,11 +9,18 @@
 
 ### Changed
 
+- Errors and warnings underline the element they are about: the name of a declaration, the written type for an unknown
+  type, the member for an unknown field or function, and the whole expression otherwise, instead of a type, an operator
+  or a single character.
+- The overflow quick fixes are built by the compiler from the AST and sent with `--diagnostics-format=json` as `fixes`
+  (replacing `fix_type`); the language server applies them instead of parsing the code again. Both must be updated together.
 - djinnc is built with `non-null-pointers` and uses `?:` in its source; building it needs a seed of 0.15.2 or newer.
 - With `non-null-pointers`, a raw pointer converted to a `T*` without a cast (argument, local, field, element, result) is tested too and stops the program (`R10014`) when it is null, as the cast does.
 
 ### Fixed
 
+- djinnc no longer panics (R10009) on attributes before an empty statement,
+such as `[];` (`djinnc_parser` fuzzer, #340).
 - A `str` or a `string` passed to the `...` of an `extern` function goes as its data pointer. It went as a struct, and its length took the place of the next argument.
 - On the web target, a std `impl` of a core type replaces the core one instead of clashing with it.
 - With `non-null-pointers`, a compiler built from this source crashed when `TERM` was unset: a null reached a `T*` parameter of `SpectreProgress.animated`, which now takes `i8*?`.

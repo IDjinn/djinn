@@ -1,0 +1,203 @@
+namespace djinnc;
+
+// The quick fixes of the overflow warnings, worked out on the AST: W6012 and W6013 write a suffix on the type of a
+// cast, on a number literal, or in a cast around the right operand, which gives the whole operation its mode; W6014
+// takes 'Overflow' out of the 'throws' clause.
+struct OverflowFixes {
+    public static unsafe DiagnosticFixes* suffixes(OverflowSite* site, i32 code) {
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        Node* node = site.node!;
+        if (code == DiagnosticWarnings.OVERFLOW_NOT_THROWN) {
+            // the function says the caller hears about an overflow, so throwing is the fix to prefer
+            OverflowFixes.suffix(fixes, site, node, "c", "Throw 'Overflow'", true);
+            OverflowFixes.suffix(fixes, site, node, "w", "Keep wrapping", false);
+        } else {
+            OverflowFixes.suffix(fixes, site, node, "w", "Wrap on overflow", false);
+            OverflowFixes.suffix(fixes, site, node, "s", "Saturate on overflow", false);
+            OverflowFixes.suffix(fixes, site, node, "t", "Panic on overflow", false);
+        }
+        return fixes;
+    }
+
+    static unsafe ptr<i8> joined(ptr<i8> first, ptr<i8> second, ptr<i8> third) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append(first);
+        out.append(second);
+        out.append(third);
+        return out.cstr();
+    }
+
+    static unsafe ptr<i8> slice(SourceFile* file, u32 start, u32 end) {
+        ByteBuffer* out = ByteBuffer.create();
+        out.append_slice(file.text + start, (i32)(end - start));
+        return out.cstr();
+    }
+
+    static unsafe void offer(DiagnosticFixes* fixes, ptr<i8> meaning, ptr<i8> written, bool preferred, SourceFile* file,
+        u32 start, u32 end, ptr<i8> text) {
+        fixes.add(OverflowFixes.joined(meaning, ": write ", OverflowFixes.joined("'", written, "'")), preferred, file,
+            start, end, text);
+    }
+
+    static unsafe void suffix(DiagnosticFixes* fixes, OverflowSite* site, Node* node, ptr<i8> mode, ptr<i8> meaning,
+        bool preferred) {
+        TokenList* tokens = TokenList.get();
+        NodeSpan whole = NodeSpan.extent(node);
+        SourceFile* file = whole.file;
+        if (node.kind() == NodeKind::CAST) {
+            OverflowFixes.cast_suffix(fixes, node, mode, meaning, preferred);
+            return;
+        }
+        TokenKind op = node.op_kind();
+        if (node.kind() == NodeKind::UNARY && op != TokenKind::MINUS) {
+            // 'x++' used as a statement becomes 'x += 1w'; where its value is used there is no such fix
+            if (!site.discarded) {
+                return;
+            }
+            NodeSpan operand = NodeSpan.extent(node.first()!);
+            ByteBuffer* out = ByteBuffer.create();
+            out.append(OverflowFixes.slice(file, tokens.start(operand.low), NodeSpan.end_of(file, operand.high)));
+            out.append(op == TokenKind::MINUS_MINUS ? " -= 1" : " += 1");
+            out.append(mode);
+            OverflowFixes.offer(fixes, meaning, OverflowFixes.joined("1", mode, ""), preferred, file,
+                tokens.start(whole.low), NodeSpan.end_of(file, whole.high), out.cstr());
+            return;
+        }
+        // the right operand is what follows the operator, with the parentheses written around it
+        Node* right = node.kind() == NodeKind::BINARY ? node.second()! : node.first()!;
+        i32 from = node.token + 1;
+        u32 start = tokens.start(from);
+        u32 end = NodeSpan.end_of(file, whole.high);
+        if (right.kind() == NodeKind::INT_LITERAL && from == whole.high && OverflowFixes.takes_suffix(file, start, end, mode)) {
+            ptr<i8> literal = OverflowFixes.joined(OverflowFixes.slice(file, start, end), mode, "");
+            OverflowFixes.offer(fixes, meaning, literal, preferred, file, start, end, literal);
+            return;
+        }
+        ptr<i8> cast = OverflowFixes.joined("(", OverflowFixes.joined(OverflowWarnings.type_name(node.value_type()), mode, ""), ")");
+        // a looser operator would leave the cast with only its first operand
+        if ((right.kind() == NodeKind::BINARY || right.kind() == NodeKind::COND_EXPR) && !OverflowFixes.grouped(from, whole.high)) {
+            ByteBuffer* wrapped = ByteBuffer.create();
+            wrapped.append(cast);
+            wrapped.append("(");
+            wrapped.append(OverflowFixes.slice(file, start, end));
+            wrapped.append(")");
+            OverflowFixes.offer(fixes, meaning, cast, preferred, file, start, end, wrapped.cstr());
+            return;
+        }
+        OverflowFixes.offer(fixes, meaning, cast, preferred, file, start, start, cast);
+    }
+
+    // Whether the tokens [first, last] are one group in parentheses.
+    static unsafe bool grouped(i32 first, i32 last) {
+        TokenList* tokens = TokenList.get();
+        if (tokens.kind(first) != TokenKind::LPAREN) {
+            return false;
+        }
+        mut i32 open = 0;
+        for (mut i32 i = first; i <= last; i = i + 1) {
+            if (tokens.kind(i) == TokenKind::LPAREN) {
+                open = open + 1;
+            } else if (tokens.kind(i) == TokenKind::RPAREN) {
+                open = open - 1;
+                if (open == 0) {
+                    return i == last;
+                }
+            }
+        }
+        return false;
+    }
+
+    // A decimal literal with no suffix, which can take one itself; a hexadecimal one cannot take 'c', a digit there.
+    static unsafe bool takes_suffix(SourceFile* file, u32 start, u32 end, ptr<i8> mode) {
+        mut bool hexadecimal = false;
+        for (mut u32 i = start; i < end; i = i + 1u) {
+            char b = Strings.char_at(file.text, (i32)i);
+            if (b == 'x' || b == 'X') {
+                hexadecimal = true;
+            } else if (b == 'u' || b == 'i' || b == 'w' || b == 't' || b == 's') {
+                return false;
+            } else if (!hexadecimal && b == 'c') {
+                return false;
+            }
+        }
+        return !hexadecimal || !Strings.same(mode, "c");
+    }
+
+    // '(i16)x' takes the suffix on the type name; a type written otherwise (an alias, 'char') has no fix.
+    static unsafe void cast_suffix(DiagnosticFixes* fixes, Node* node, ptr<i8> mode, ptr<i8> meaning, bool preferred) {
+        TokenList* tokens = TokenList.get();
+        i32 name = node.token + 1;
+        if (tokens.kind(name + 1) != TokenKind::RPAREN) {
+            return;
+        }
+        ptr<i8> type = tokens.copy_text(name);
+        i32 length = strlen(type);
+        mut bool integer = Strings.same(type, "nint");
+        if (!integer && length >= 2 && (type[0] == 105 || type[0] == 117)) {
+            i32 last = type[length - 1] == 110 ? length - 2 : length - 1;
+            integer = last >= 1;
+            for (mut i32 i = 1; i <= last; i = i + 1) {
+                if (type[i] < 48 || type[i] > 57) {
+                    integer = false;
+                }
+            }
+        }
+        if (!integer) {
+            return;
+        }
+        SourceFile* file = Sources.of_token(name);
+        ptr<i8> suffixed = OverflowFixes.joined(type, mode, "");
+        OverflowFixes.offer(fixes, meaning, suffixed, preferred, file, tokens.start(name), NodeSpan.end_of(file, name), suffixed);
+    }
+
+    // The edit that takes 'Overflow' out of a 'throws' clause, the whole clause when it is the only error. None when
+    // the signature names it again, as in 'task<i32, Overflow>'.
+    public static unsafe DiagnosticFixes* without_throws(Node* declaration) {
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        TokenList* tokens = TokenList.get();
+        u32 atom = Ast.intern_base_name("Overflow", 8);
+        Node* clause = declaration.second()!;
+        mut i32 index = -1;
+        for (mut i32 i = 0; i < clause.count(); i = i + 1) {
+            TypeRef*? written = clause.child(i)!.type();
+            if (written != null && written.name_atom == atom) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) {
+            return fixes;
+        }
+        i32 entry = clause.child(index)!.token;
+        mut i32 keyword = entry;
+        while (keyword > declaration.token && !Strings.same(tokens.text(keyword), "throws")) {
+            keyword = keyword - 1;
+        }
+        for (mut i32 i = declaration.token; i < keyword; i = i + 1) {
+            if (Strings.same(tokens.text(i), "Overflow")) {
+                return fixes;
+            }
+        }
+        SourceFile* file = Sources.of_token(entry);
+        mut u32 start = 0u;
+        mut u32 end = 0u;
+        if (index + 1 < clause.count()) {
+            start = tokens.start(entry);
+            end = tokens.start(clause.child(index + 1)!.token);
+        } else if (index > 0) {
+            start = NodeSpan.end_of(file, clause.child(index - 1)!.token);
+            end = NodeSpan.end_of(file, entry);
+        } else if (keyword == entry - 2 && tokens.kind(entry + 1) == TokenKind::RPAREN) {
+            start = tokens.start(keyword);
+            // the blanks before 'throws' go with it
+            while (start > 0u && (file.text[start - 1u] == 32 || file.text[start - 1u] == 9)) {
+                start = start - 1u;
+            }
+            end = NodeSpan.end_of(file, entry + 1);
+        } else {
+            return fixes;
+        }
+        fixes.add("Remove 'Overflow' from 'throws' (callers that 'try' it must change too)", false, file, start, end, "");
+        return fixes;
+    }
+}
