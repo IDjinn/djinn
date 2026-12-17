@@ -20,9 +20,27 @@ struct CDiag {
     i32 column;
     i32 end_line;
     i32 end_column;
+    // the column of the operator an overflow quick fix rewrites; 'column' when the compiler does not say
+    i32 anchor_column;
     ptr<i8> subject;
-    // the integer type a quick fix of an overflow warning writes before the suffix
-    ptr<i8> fix_type;
+    // the quick fixes the compiler worked out on its AST
+    PointerList* fixes;
+}
+
+struct CFix {
+    ptr<i8> title;
+    bool preferred;
+    PointerList* edits;
+}
+
+struct CEdit {
+    i32 line;
+    i32 column;
+    i32 end_line;
+    i32 end_column;
+    // the text the compiler saw there: a buffer that no longer has it does not take the fix
+    ptr<i8> old;
+    ptr<i8> text;
 }
 
 unsafe static mut i64 check_stamp = 0;
@@ -498,6 +516,44 @@ struct Check {
         return false;
     }
 
+    static unsafe PointerList* fixes_of(JsonValue* listed) {
+        PointerList* fixes = PointerList.create();
+        if (listed == null) {
+            return fixes;
+        }
+        for (mut i32 i = 0; i < listed.length(); i = i + 1) {
+            JsonValue* value = listed.at(i);
+            CFix* fix = (CFix*)Memory.zalloc(sizeof(CFix));
+            ptr<i8> title = value.field_string("title");
+            if (title == null) {
+                continue;
+            }
+            fix.title = Strings.duplicate(title, strlen(title));
+            JsonValue* preferred = value.get("preferred");
+            fix.preferred = preferred != null && preferred.bool_or(false);
+            fix.edits = PointerList.create();
+            JsonValue* edits = value.get("edits");
+            for (mut i32 e = 0; edits != null && e < edits.length(); e = e + 1) {
+                JsonValue* written = edits.at(e);
+                CEdit* edit = (CEdit*)Memory.zalloc(sizeof(CEdit));
+                edit.line = (i32)written.field_int("line", 1);
+                edit.column = (i32)written.field_int("column", 1);
+                edit.end_line = (i32)written.field_int("end_line", (i64)edit.line);
+                edit.end_column = (i32)written.field_int("end_column", (i64)edit.column);
+                ptr<i8> old = written.field_string("old");
+                ptr<i8> text = written.field_string("text");
+                if (old == null || text == null) {
+                    continue;
+                }
+                edit.old = Strings.duplicate(old, strlen(old));
+                edit.text = Strings.duplicate(text, strlen(text));
+                fix.edits.push((ptr)edit);
+            }
+            fixes.push((ptr)fix);
+        }
+        return fixes;
+    }
+
     static unsafe void apply_line(JsonValue* value, bool web, PointerList* overlays, PointerList* overlay_units, PointerList* touched) {
         if (value.kind != JsonKind.OBJECT) {
             return;
@@ -570,10 +626,7 @@ struct Check {
             message.append(" (web build)");
         }
         diag.message = message.cstr();
-        ptr<i8> fix_type = value.field_string("fix_type");
-        if (fix_type != null) {
-            diag.fix_type = Strings.duplicate(fix_type, strlen(fix_type));
-        }
+        diag.fixes = Check.fixes_of(value.get("fixes"));
         diag.line = (i32)value.field_int("line", 1);
         diag.column = (i32)value.field_int("column", 1);
         diag.end_line = (i32)value.field_int("end_line", (i64)diag.line);
@@ -612,163 +665,6 @@ struct Publisher {
             offset = 0;
         }
         return offset;
-    }
-
-    static unsafe void narrow(Unit* u, CDiag* diag, ptr<i32> from, ptr<i32> to) {
-        if (diag.subject == null || strlen(diag.subject) == 0) {
-            return;
-        }
-        i32 length = strlen(diag.subject);
-        mut i32 segment = length;
-        while (segment > 0 && diag.subject[segment - 1] != 58 && diag.subject[segment - 1] != 46) {
-            segment = segment - 1;
-        }
-        i32 width = length - segment;
-        if (segment == 0 || width == 0) {
-            return;
-        }
-        mut i32 token = u.token_at_offset(from[0]);
-        if (token < 0) {
-            return;
-        }
-        i32 line = diag.line - 1;
-        mut i32 limit = u.length;
-        if (line + 1 < u.line_count) {
-            limit = u.line_starts[line + 1];
-        }
-        while (token < u.token_count && u.tstart[token] < limit) {
-            if (u.tkind[token] == Tk.IDENT && u.tend[token] - u.tstart[token] == width && Strings.equals(u.text + u.tstart[token], width, diag.subject + segment)) {
-                from[0] = u.tstart[token];
-                to[0] = u.tend[token];
-                return;
-            }
-            token = token + 1;
-        }
-    }
-
-    // The compiler often marks only the first character of what is wrong: a range that is not wider than one character
-    // grows to the whole word, number or string that starts there (and to the end of a `a::b.c` path).
-    static unsafe void widen_token(Unit* u, i32 from, ptr<i32> to) {
-        if (to[0] - from > 1) {
-            return;
-        }
-        mut i32 token = u.token_at_offset(from);
-        if (token < 0 || u.tstart[token] != from || u.tkind[token] == Tk.PUNCT) {
-            return;
-        }
-        mut i32 end = u.tend[token];
-        while (u.tkind[token] == Tk.IDENT && token + 2 < u.token_count && Publisher.joins(u, token + 1) && u.tkind[token + 2] == Tk.IDENT) {
-            token = token + 2;
-            end = u.tend[token];
-        }
-        if (end > to[0]) {
-            to[0] = end;
-        }
-    }
-
-    static unsafe bool joins(Unit* u, i32 token) {
-        i32 start = u.tstart[token];
-        i32 width = u.tend[token] - start;
-        return u.tkind[token] == Tk.PUNCT && width == 2 && u.text[start] == 58 && u.text[start + 1] == 58 || width == 1 && u.text[start] == 46 && u.tkind[token] == Tk.PUNCT;
-    }
-
-    static unsafe i32 punct(Unit* u, i32 token) {
-        if (token < 0 || token >= u.token_count || u.tkind[token] != Tk.PUNCT || u.tend[token] - u.tstart[token] != 1) {
-            return 0;
-        }
-        return (i32)u.text[u.tstart[token]];
-    }
-
-    // The index of the token that opens the group closed at `close` ( ')' ']' '>' ), or -1.
-    static unsafe i32 opener_of(Unit* u, i32 close) {
-        i32 shut = Publisher.punct(u, close);
-        mut i32 open = 40;
-        if (shut == 93) {
-            open = 91;
-        } else if (shut == 62) {
-            open = 60;
-        }
-        mut i32 depth = 0;
-        mut i32 at = close;
-        while (at >= 0) {
-            i32 c = Publisher.punct(u, at);
-            if (c == shut) {
-                depth = depth + 1;
-            } else if (c == open) {
-                depth = depth - 1;
-                if (depth == 0) {
-                    return at;
-                }
-            } else if (c == 59 || c == 123 || c == 125) {
-                return 0 - 1;
-            }
-            at = at - 1;
-        }
-        return 0 - 1;
-    }
-
-    // A diagnostic anchored on the '(' of a call covers the whole call: callee, arguments and the closing ')'.
-    static unsafe void widen_call(Unit* u, ptr<i32> from, ptr<i32> to) {
-        i32 paren = u.token_at_offset(from[0]);
-        if (paren < 0 || Publisher.punct(u, paren) != 40) {
-            return;
-        }
-        mut i32 depth = 0;
-        mut i32 end = paren;
-        while (end < u.token_count) {
-            i32 c = Publisher.punct(u, end);
-            if (c == 40) {
-                depth = depth + 1;
-            } else if (c == 41) {
-                depth = depth - 1;
-                if (depth == 0) {
-                    break;
-                }
-            }
-            end = end + 1;
-        }
-        if (end >= u.token_count) {
-            return;
-        }
-        mut i32 first = paren;
-        mut i32 at = paren - 1;
-        mut bool operand = true;
-        while (at >= 0) {
-            i32 c = Publisher.punct(u, at);
-            if (operand) {
-                i32 kind = u.tkind[at];
-                if (kind == Tk.IDENT || kind == Tk.TYPE || kind == Tk.KEYWORD) {
-                    first = at;
-                    at = at - 1;
-                    operand = false;
-                } else if (c == 41 || c == 93 || c == 62) {
-                    i32 open = Publisher.opener_of(u, at);
-                    if (open < 0) {
-                        break;
-                    }
-                    first = open;
-                    at = open - 1;
-                    mut i32 kind_before = 0;
-                    if (at >= 0) {
-                        kind_before = u.tkind[at];
-                    }
-                    if (kind_before == Tk.IDENT || kind_before == Tk.TYPE) {
-                        first = at;
-                        at = at - 1;
-                    }
-                    operand = false;
-                } else {
-                    break;
-                }
-            } else if (c == 46 || c == 58) {
-                at = at - 1;
-                operand = true;
-            } else {
-                break;
-            }
-        }
-        from[0] = u.tstart[first];
-        to[0] = u.tend[end];
     }
 
     static unsafe ptr<i8> with_hint(Unit* u, CDiag* diag, i32 offset) {
@@ -820,14 +716,6 @@ struct Publisher {
                 CDiag* diag = (CDiag*)u.diags.get(i);
                 mut i32 from = Publisher.offset_of(u, diag.line, diag.column);
                 mut i32 to = Publisher.offset_of(u, diag.end_line, diag.end_column);
-                mut i32 start = from;
-                Publisher.narrow(u, diag, &start, &to);
-                from = start;
-                if (diag.code != null && Strings.equals(diag.code, strlen(diag.code), "E6003")) {
-                    Publisher.widen_call(u, &start, &to);
-                    from = start;
-                }
-                Publisher.widen_token(u, from, &to);
                 if (to <= from) {
                     to = from + 1;
                 }

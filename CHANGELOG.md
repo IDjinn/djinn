@@ -4,6 +4,11 @@
 
 ### Changed
 
+- Errors and warnings underline the element they are about: the name of a declaration, the written type for an unknown
+  type, the member for an unknown field or function, and the whole expression otherwise, instead of a type, an operator
+  or a single character.
+- The overflow quick fixes are built by the compiler from the AST and sent with `--diagnostics-format=json` as `fixes`
+  (replacing `fix_type`); the language server applies them instead of parsing the code again. Both must be updated together.
 - djinnc is built with `non-null-pointers` and uses `?:` in its source; building it needs a seed of 0.15.2 or newer.
 - With `non-null-pointers`, a raw pointer converted to a `T*` without a cast (argument, local, field, element, result) is tested too and stops the program (`R10014`) when it is null, as the cast does.
 

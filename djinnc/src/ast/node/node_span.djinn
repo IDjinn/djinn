@@ -1,0 +1,358 @@
+namespace djinnc;
+
+// What a diagnostic underlines: 'column' and 'length' in bytes, within one line.
+struct SourceSpan {
+    i32 line;
+    i32 column;
+    i32 length;
+}
+
+// The source an AST node covers. A node keeps one token (the type that starts a declaration, the operator of an
+// expression, the '(' of a call), so what it stands for is worked out here, only when a diagnostic is reported:
+// a declaration is its name, an expression is everything from its first token to its last one, with the brackets that
+// close them, and a statement with a body is its keyword. An expression that goes over several lines is underlined on
+// the line of its own token. A node a macro produced has no source of its own: only its token is underlined.
+struct NodeSpan {
+    // the file and the line of the node's token, and the bytes found so far
+    SourceFile* file;
+    u32 line_begin;
+    u32 line_end;
+    i32 low;
+    i32 high;
+
+    public static unsafe SourceSpan of(Node* node) {
+        TokenList* tokens = TokenList.get();
+        if (tokens.is_synthetic(node.token)) {
+            return NodeSpan.single(node.token);
+        }
+        if (NodeSpan.is_declaration(node.kind())) {
+            i32 name = NodeSpan.name_token(node);
+            return NodeSpan.single(name >= 0 ? name : node.token);
+        }
+        NodeSpan bounds = NodeSpan.on_line_of(node.token);
+        if (NodeSpan.is_whole(node.kind())) {
+            bounds.cover(node);
+            bounds.close_brackets(node);
+        }
+        return bounds.span();
+    }
+
+    // The last name of 'a.b' or 'A::b', for an error about the member itself; any other node as 'of' gives it.
+    public static unsafe SourceSpan of_member(Node* node) {
+        TokenList* tokens = TokenList.get();
+        NodeKind kind = node.kind();
+        if ((kind == NodeKind::FIELD_ACCESS || kind == NodeKind::IDENTIFIER) && !tokens.is_synthetic(node.token)) {
+            // the node's token is the '.', the member or the first name of the path
+            mut i32 name = tokens.kind(node.token) == TokenKind::IDENTIFIER ? node.token : node.token + 1;
+            while ((tokens.kind(name + 1) == TokenKind::DOT || tokens.kind(name + 1) == TokenKind::COLON_COLON)
+                && tokens.kind(name + 2) == TokenKind::IDENTIFIER) {
+                name = name + 2;
+            }
+            if (tokens.kind(name) == TokenKind::IDENTIFIER) {
+                return NodeSpan.single(name);
+            }
+        }
+        return NodeSpan.of(node);
+    }
+
+    // The bytes [low, high] a node was written in, over as many lines as it takes: what a quick fix rewrites.
+    public static unsafe NodeSpan extent(Node* node) {
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(node.token);
+        mut NodeSpan bounds;
+        bounds.file = file;
+        bounds.line_begin = 0u;
+        bounds.line_end = file.length;
+        bounds.low = node.token;
+        bounds.high = node.token;
+        bounds.cover(node);
+        bounds.close_brackets(node);
+        return bounds;
+    }
+
+    // The written type of a declaration ('Map<str, i32>*' in 'Map<str, i32>* seen'), for an error about the type
+    // itself; any other node as 'of' gives it.
+    public static unsafe SourceSpan of_type(Node* node) {
+        TokenList* tokens = TokenList.get();
+        if (tokens.is_synthetic(node.token) || !NodeSpan.is_declaration(node.kind())) {
+            return NodeSpan.of(node);
+        }
+        i32 name = NodeSpan.name_token(node);
+        NodeSpan bounds = NodeSpan.on_line_of(node.token);
+        for (mut i32 i = node.token + 1; i < name; i = i + 1) {
+            bounds.include(i);
+        }
+        return bounds.span();
+    }
+
+    static unsafe SourceSpan single(i32 token) {
+        TokenList* tokens = TokenList.get();
+        i32 at = tokens.located(token);
+        NodeSpan bounds = NodeSpan.on_line_of(at);
+        return bounds.span();
+    }
+
+    static unsafe NodeSpan on_line_of(i32 token) {
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(token);
+        u32 start = tokens.start(token);
+        u32 line = file.line_of(start);
+        u32 end = line < file.line_count ? file.line_starts[line] : file.length;
+        mut NodeSpan bounds;
+        bounds.file = file;
+        bounds.line_begin = file.line_starts[line - 1];
+        bounds.line_end = end;
+        bounds.low = token;
+        bounds.high = token;
+        return bounds;
+    }
+
+    unsafe SourceSpan span() {
+        TokenList* tokens = TokenList.get();
+        u32 start = tokens.start(this.low);
+        mut u32 end = NodeSpan.end_of(this.file, this.high);
+        if (end > this.line_end) {
+            end = this.line_end;
+        }
+        SourceFile* file = this.file;
+        while (end > start + 1u && (file.text[end - 1u] == 10 || file.text[end - 1u] == 13)) {
+            end = end - 1u;
+        }
+        i32 length = end > start ? (i32)(end - start) : 1;
+        mut SourceSpan found;
+        found.line = (i32)file.line_of(start);
+        found.column = (i32)file.column_of(start);
+        found.length = length;
+        return found;
+    }
+
+    static unsafe u32 end_of(SourceFile* file, i32 token) {
+        TokenList* tokens = TokenList.get();
+        u32 start = tokens.start(token);
+        u32 end = file.element_end(start);
+        // a word, a number or a string is measured in the source; punctuation has the length of its token
+        if (end > start + 1u) {
+            return end;
+        }
+        i32 length = tokens.text_length(token);
+        return start + (u32)(length > 1 ? length : 1);
+    }
+
+    // Takes the token in when it is written on the same line of the same file.
+    unsafe void include(i32 token) {
+        TokenList* tokens = TokenList.get();
+        if (token < 0 || tokens.is_synthetic(token) || Sources.of_token(token) != this.file) {
+            return;
+        }
+        u32 start = tokens.start(token);
+        if (start < this.line_begin || start >= this.line_end) {
+            return;
+        }
+        if (start < tokens.start(this.low)) {
+            this.low = token;
+        }
+        if (start > tokens.start(this.high)) {
+            this.high = token;
+        }
+    }
+
+    unsafe void cover(Node* node) {
+        this.include(node.token);
+        Node*? first = node.first();
+        if (first != null) {
+            this.cover(first);
+        }
+        Node*? second = node.second();
+        if (second != null) {
+            this.cover(second);
+        }
+        Node*? third = node.third();
+        if (third != null) {
+            this.cover(third);
+        }
+        Node*? fourth = node.fourth();
+        if (fourth != null) {
+            this.cover(fourth);
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                Node*? child = node.child(i);
+                if (child != null) {
+                    this.cover(child);
+                }
+            }
+        }
+        // 'sizeof(T)': the type is no node, and the bracket is closed by 'close_brackets'
+        if (node.kind() == NodeKind::INTRINSIC) {
+            TokenList* tokens = TokenList.get();
+            if (tokens.kind(node.token + 1) == TokenKind::LPAREN) {
+                this.include(node.token + 1);
+            }
+        }
+        // the member of 'a.b' is not a node of its own
+        if (node.kind() == NodeKind::FIELD_ACCESS) {
+            TokenList* tokens = TokenList.get();
+            if (tokens.kind(node.token) == TokenKind::DOT && tokens.kind(node.token + 1) == TokenKind::IDENTIFIER) {
+                this.include(node.token + 1);
+            }
+        }
+    }
+
+    static unsafe bool opens(i32 token) {
+        TokenList* tokens = TokenList.get();
+        TokenKind kind = tokens.kind(token);
+        return kind == TokenKind::LPAREN || kind == TokenKind::LBRACKET || kind == TokenKind::LBRACE;
+    }
+
+    static unsafe bool closes(i32 token) {
+        TokenList* tokens = TokenList.get();
+        TokenKind kind = tokens.kind(token);
+        return kind == TokenKind::RPAREN || kind == TokenKind::RBRACKET || kind == TokenKind::RBRACE;
+    }
+
+    unsafe bool on_line(i32 token) {
+        TokenList* tokens = TokenList.get();
+        if (token < 0 || token >= tokens.length || tokens.is_synthetic(token) || Sources.of_token(token) != this.file
+            || tokens.kind(token) == TokenKind::END_OF_FILE) {
+            return false;
+        }
+        u32 start = tokens.start(token);
+        return start >= this.line_begin && start < this.line_end;
+    }
+
+    // Takes in the brackets that pair with the ones already covered: the ')' of a call and the '(' of '(a + b) * c'.
+    unsafe void close_brackets(Node* node) {
+        mut i32 open = 0;
+        mut i32 closed = 0;
+        for (mut i32 i = this.low; i <= this.high; i = i + 1) {
+            if (NodeSpan.opens(i)) {
+                open = open + 1;
+            } else if (NodeSpan.closes(i)) {
+                if (open > 0) {
+                    open = open - 1;
+                } else {
+                    closed = closed + 1;
+                }
+            }
+        }
+        mut i32 before = this.low - 1;
+        mut i32 nested = 0;
+        while (closed > 0 && this.on_line(before)) {
+            if (NodeSpan.closes(before)) {
+                nested = nested + 1;
+            } else if (NodeSpan.opens(before)) {
+                if (nested > 0) {
+                    nested = nested - 1;
+                } else {
+                    closed = closed - 1;
+                    this.low = before;
+                }
+            }
+            before = before - 1;
+        }
+        // 'f()', 'new List<i32>()' and 'sizeof(T)' have no node past the name
+        NodeKind kind = node.kind();
+        if (open == 0 && (kind == NodeKind::CALL || kind == NodeKind::NEW_EXPR)) {
+            mut i32 next = this.high + 1;
+            TokenList* tokens = TokenList.get();
+            while (kind == NodeKind::NEW_EXPR && this.on_line(next) && !NodeSpan.opens(next)
+                && tokens.kind(next) != TokenKind::SEMICOLON && tokens.kind(next) != TokenKind::COMMA && !NodeSpan.closes(next)) {
+                this.high = next;
+                next = next + 1;
+            }
+            if (this.on_line(next) && NodeSpan.opens(next)) {
+                this.high = next;
+                open = 1;
+            }
+        }
+        mut i32 after = this.high + 1;
+        while (open > 0 && this.on_line(after)) {
+            if (NodeSpan.opens(after)) {
+                open = open + 1;
+            } else if (NodeSpan.closes(after)) {
+                open = open - 1;
+            }
+            this.high = after;
+            after = after + 1;
+        }
+    }
+
+    static bool is_declaration(NodeKind kind) {
+        return switch kind {
+            VAR_DECL -> true,
+            PARAMETER -> true,
+            FIELD_DECL -> true,
+            STATIC_VAR -> true,
+            FUNCTION -> true,
+            EXTERN_FUNCTION -> true,
+            STRUCT_DECL -> true,
+            INTERFACE_DECL -> true,
+            INSPECT_DECL -> true,
+            _ -> false
+        };
+    }
+
+    // Whether the node is an expression or a statement without a body, so that all of it is what is wrong.
+    static bool is_whole(NodeKind kind) {
+        return switch kind {
+            BINARY -> true,
+            UNARY -> true,
+            ASSIGN -> true,
+            CALL -> true,
+            CAST -> true,
+            INDEX -> true,
+            FIELD_ACCESS -> true,
+            IDENTIFIER -> true,
+            INT_LITERAL -> true,
+            FLOAT_LITERAL -> true,
+            STRING_LITERAL -> true,
+            BOOL_LITERAL -> true,
+            NULL_LITERAL -> true,
+            INTRINSIC -> true,
+            STRUCT_INIT -> true,
+            FIELD_INIT -> true,
+            NEW_EXPR -> true,
+            ARRAY_LITERAL -> true,
+            NAMED_ARG -> true,
+            INTERPOLATION -> true,
+            IS_EXPR -> true,
+            AWAIT_EXPR -> true,
+            TRY_EXPR -> true,
+            COND_EXPR -> true,
+            LET_EXPR -> true,
+            EXPR_STMT -> true,
+            RETURN -> true,
+            THROW_STMT -> true,
+            SPAWN_STMT -> true,
+            _ -> false
+        };
+    }
+
+    // The token that names a declaration, or -1: the first one spelled like it that is followed by what can come after
+    // a declared name, so that 'Id Id = x' and 'List<T> T' do not stop at the type.
+    static unsafe i32 name_token(Node* node) {
+        TokenList* tokens = TokenList.get();
+        u32 name = node.name();
+        if (name == 0u) {
+            return -1;
+        }
+        AtomTable* atoms = Ast.atoms();
+        ptr<i8> spelled = atoms.text(name);
+        SourceFile* file = Sources.of_token(node.token);
+        for (mut i32 i = node.token; i < node.token + 128 && i < tokens.length; i = i + 1) {
+            if (tokens.kind(i) == TokenKind::END_OF_FILE || Sources.of_token(i) != file) {
+                break;
+            }
+            if (tokens.kind(i) == TokenKind::IDENTIFIER && Strings.same(tokens.text(i), spelled)) {
+                TokenKind after = tokens.kind(i + 1);
+                if (after == TokenKind::EQUAL || after == TokenKind::SEMICOLON || after == TokenKind::COMMA
+                    || after == TokenKind::RPAREN || after == TokenKind::LPAREN || after == TokenKind::LESS
+                    || after == TokenKind::LBRACE || after == TokenKind::LBRACKET || after == TokenKind::COLON
+                    || after == TokenKind::RBRACE) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+}
