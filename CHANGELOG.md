@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- A `str` or a `string` passed to the `...` of an `extern` function goes as its data pointer. It went as a struct, and its length took the place of the next argument.
+- On the web target, a std `impl` of a core type replaces the core one instead of clashing with it.
 - With `non-null-pointers`, a compiler built from this source crashed when `TERM` was unset: a null reached a `T*` parameter of `SpectreProgress.animated`, which now takes `i8*?`.
 - With the std, `(T*?)p` on a raw pointer no longer produces invalid IR.
 - The `image_decode` fuzzer no longer reports a timeout on a valid lossless WebP of 11M pixels in 93 bytes: pictures over 2M pixels are probed but not decoded there (#337).
