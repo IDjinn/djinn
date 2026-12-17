@@ -1,0 +1,186 @@
+namespace djinnc;
+
+// H6026: one value compared with several constants, which a 'switch' says once. Three forms are reported, at their
+// first 'if': a chain of 'if' / 'else if', one condition of comparisons joined by '||', and 'if's in a row whose bodies
+// all leave (return, continue or throw). djinn-lsp rewrites the same forms (features/switch_fix.djinn).
+struct LintSwitch {
+    LintWarnings* lint;
+    // the value compared, as the first comparison wrote it
+    Node*? subject;
+    TypedList<Node*> values;
+
+    static const i32 MINIMUM = 3;
+
+    static unsafe LintSwitch* create(LintWarnings* lint) {
+        LintSwitch* found = (LintSwitch*)Memory.zalloc(sizeof(LintSwitch));
+        found.lint = lint;
+        found.subject = null;
+        found.values = { .items = PointerList.create() };
+        return found;
+    }
+
+    // An 'if' that no other 'if' has as its 'else'. A chain that holds anything else is left alone.
+    static unsafe void chain(LintWarnings* lint, Node* node, Node* parent) {
+        if (parent.kind() == NodeKind::IF && parent.third() == node) {
+            return;
+        }
+        LintSwitch* found = LintSwitch.create(lint);
+        mut Node*? arm = node;
+        while (arm != null && arm.kind() == NodeKind::IF) {
+            if (arm.op() != 0 || !found.condition(arm.first()!) || LintSwitch.breaks(arm.second())) {
+                return;
+            }
+            arm = arm.third();
+        }
+        if (!LintSwitch.breaks(arm)) {
+            found.report(node);
+        }
+    }
+
+    static unsafe void run_of_ifs(LintWarnings* lint, Node* block) {
+        mut LintSwitch* found = LintSwitch.create(lint);
+        mut Node*? head = null;
+        mut i32 ifs = 0;
+        for (mut i32 i = 0; i < block.count(); i = i + 1) {
+            Node* statement = block.child(i)!;
+            i32 before = found.values.count();
+            bool fits = LintSwitch.leaving_if(statement) && found.condition(statement.first()!);
+            if (fits) {
+                if (head == null) {
+                    head = statement;
+                }
+                ifs = ifs + 1;
+                continue;
+            }
+            PointerList* taken = found.values.items!;
+            taken.length = before;
+            if (ifs > 1) {
+                found.report(head!);
+            }
+            found = LintSwitch.create(lint);
+            head = null;
+            ifs = 0;
+            // an 'if' on another value starts a run of its own
+            if (LintSwitch.leaving_if(statement) && found.condition(statement.first()!)) {
+                head = statement;
+                ifs = 1;
+            }
+        }
+        if (ifs > 1) {
+            found.report(head!);
+        }
+    }
+
+    static bool leaving_if(Node* statement) {
+        if (statement.kind() != NodeKind::IF || statement.op() != 0 || statement.third() != null) {
+            return false;
+        }
+        mut Node*? last = statement.second();
+        if (last != null && last.kind() == NodeKind::BLOCK && last.count() > 0) {
+            last = last.child(last.count() - 1);
+        }
+        if (last == null || LintSwitch.breaks(statement.second())) {
+            return false;
+        }
+        NodeKind kind = last.kind();
+        return kind == NodeKind::RETURN || kind == NodeKind::CONTINUE || kind == NodeKind::THROW_STMT;
+    }
+
+    // Whether 'node' has a 'break' that would leave the new 'switch' and no longer the loop or switch around the 'if'.
+    static unsafe bool breaks(Node*? node) {
+        if (node == null) {
+            return false;
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::BREAK) {
+            return true;
+        }
+        if (kind == NodeKind::LAMBDA || kind == NodeKind::SWITCH || LintVisitor.is_loop(kind)) {
+            return false;
+        }
+        PointerList* found = LintWarnings.children(node);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            if (LintSwitch.breaks((Node*?)found.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Takes the comparisons of 'node': 'value == constant', or several of them joined by '||'.
+    unsafe bool condition(Node* node) {
+        if (node.kind() != NodeKind::BINARY) {
+            return false;
+        }
+        if (node.op_kind() == TokenKind::OR_OR) {
+            return this.condition(node.first()!) && this.condition(node.second()!);
+        }
+        if (node.op_kind() != TokenKind::EQUAL_EQUAL) {
+            return false;
+        }
+        Node* left = node.first()!;
+        Node* right = node.second()!;
+        if (this.constant(right)) {
+            return this.take(left, right);
+        }
+        return this.constant(left) && this.take(right, left);
+    }
+
+    bool constant(Node* node) {
+        NodeKind kind = node.kind();
+        // 'Color::RED' is a call of the variant, with no arguments
+        if (kind == NodeKind::CALL && node.count() == 0 && node.first() != null) {
+            return node.first()!.symbol_kind() == SymbolKind.CONSTANT;
+        }
+        i32 symbol = node.symbol_kind();
+        return kind == NodeKind::INT_LITERAL || kind == NodeKind::STRING_LITERAL || symbol == SymbolKind.CONSTANT
+            || symbol == SymbolKind.ENUM_VALUE;
+    }
+
+    unsafe bool take(Node* compared, Node* value) {
+        if (this.constant(compared) || !LintWarnings.repeatable(compared) || !this.switchable(compared.value_type(), value)) {
+            return false;
+        }
+        if (this.subject == null) {
+            this.subject = compared;
+        } else if (!LintWarnings.same(this.subject, compared)) {
+            return false;
+        }
+        // a 'switch' takes a label once
+        for (mut i32 i = 0; i < this.values.count(); i = i + 1) {
+            if (LintWarnings.same(this.values.at(i), value)) {
+                return false;
+            }
+        }
+        this.values.add(value);
+        return true;
+    }
+
+    // What 'switch' takes: an integer, an enum without payload, a str or a string.
+    unsafe bool switchable(u32 type, Node* value) {
+        if (type == 0) {
+            return false;
+        }
+        LintWarnings* lint = this.lint;
+        if (type == lint.str_type || type == lint.string_type) {
+            return value.kind() == NodeKind::STRING_LITERAL || value.value_type() == type;
+        }
+        SymbolTable* symbols = lint.symbols;
+        StructInfo*? enumeration = symbols.enum_of_type(type);
+        return (enumeration != null && !enumeration.has_payload) || Types.is_integer(type);
+    }
+
+    unsafe void report(Node* at) {
+        if (this.values.count() < LintSwitch.MINIMUM) {
+            return;
+        }
+        LintWarnings* lint = this.lint;
+        Node* compared = this.subject!;
+        mut ptr<i8> message = "this value is compared with several constants: use a 'switch' over it";
+        if (compared.kind() == NodeKind::IDENTIFIER) {
+            ptr<i8> name = compared.text();
+            message = LintWarnings.named_message(LintWarnings.named_message("'", name, "' is compared with several constants: use 'switch ("), name, ")'");
+        }
+        lint.report(at, DiagnosticWarnings.SWITCH_SUGGESTED, message);
+    }
+}

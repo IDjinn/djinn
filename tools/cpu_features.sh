@@ -56,18 +56,18 @@ collect() {
     done
 }
 
-# Names with the same features share one condition, three names to a line.
-conditions() {
+# Names with the same features share one arm, four labels to a line.
+cases() {
     LC_ALL=C sort -s -k1,1 "$1" | awk '
         function flush(    i, line) {
             if (count == 0) { return }
-            line = "        if ("
+            line = "        "
             for (i = 1; i <= count; i++) {
-                if (i > 1) { line = line ((i - 1) % 3 == 0 ? "\n            || " : " || ") }
-                line = line "Strings.same(cpu, \"" held[i] "\")"
+                if (i > 1) { line = line ((i - 1) % 4 == 0 ? "\n        " : " ") }
+                line = line "case \"" held[i] "\":"
             }
             value = current == "-" ? "" : current
-            print line ") {\n            return \"" value "\";\n        }"
+            print line "\n            *features = \"" value "\";\n            return true;"
             count = 0
         }
         { if ($1 != current) { flush(); current = $1 } held[++count] = $2 }
@@ -85,16 +85,20 @@ collect aarch64-linux-gnu -mcpu "$arm_features" "$arm_names" > "$arm_rows"
     echo "struct CpuTable {"
     echo "    const i32 LLVM_MAJOR = $major;"
     echo
-    echo "    // A \"+sse2,+avx\" list, empty for a CPU with none of them; null for a name the table does not know."
-    echo "    public static ptr<i8> x86_features(ptr<i8> cpu) {"
-    conditions "$rows"
-    echo "        return null;"
+    echo "    // Writes a \"+sse2,+avx\" list, empty for a CPU with none of them; false for a name the table does not know."
+    echo "    public static unsafe bool x86_features(str cpu, str* features) {"
+    echo "        switch (cpu) {"
+    cases "$rows"
+    echo "        }"
+    echo "        return false;"
     echo "    }"
     echo
     echo "    // The same for AArch64, as a \"+neon,+sve\" list."
-    echo "    public static ptr<i8> arm_features(ptr<i8> cpu) {"
-    conditions "$arm_rows"
-    echo "        return null;"
+    echo "    public static unsafe bool arm_features(str cpu, str* features) {"
+    echo "        switch (cpu) {"
+    cases "$arm_rows"
+    echo "        }"
+    echo "        return false;"
     echo "    }"
     echo "}"
 } > "$out"
