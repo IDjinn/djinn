@@ -11,9 +11,6 @@
 
 - With `non-null-pointers`, a compiler built from this source crashed when `TERM` was unset: a null reached a `T*` parameter of `SpectreProgress.animated`, which now takes `i8*?`.
 - With the std, `(T*?)p` on a raw pointer no longer produces invalid IR.
-
-### Fixed
-
 - The `image_decode` fuzzer no longer reports a timeout on a valid lossless WebP of 11M pixels in 93 bytes: pictures over 2M pixels are probed but not decoded there (#337).
 
 ## [0.15.2] - 2026-12-16
