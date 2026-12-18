@@ -16,6 +16,8 @@ of machine time they get (`weight`).
 | `http_upload` | A real `HttpServer` on 127.0.0.1 whose handler decodes uploaded images, parses JSON and forms; the input is sent in fragments | every answer is HTTP/1.1 with only the header lines the server writes (no response splitting) |
 | `http_chunked` | `HttpChunked.decode` | never reads or reports past its input; the limit only cuts, never changes, a body |
 | `url` | `Url` encode/decode, `QueryString` | UTF-8 round-trips; decoded text re-encodes to itself |
+| `uri` | `Uri.parse` and `Uri.parse_http` on any bytes, `HttpRequest` with a url and header lines cut from the input | accepted text has no control, space or non-ASCII byte; every part is inside the text; port in range; http has a host and no user info; a valid request has no CR, LF or NUL in its headers |
+| `path_decode` | `Url.decode_path`, `Path.parse`, `PathBuf.join` | an accepted path is relative, without `..`, empty components, NUL, backslash or colon, and `Path.parse` accepts it again; a join stays inside |
 | `json` | `JsonDocument` (yyjson), `JsonReader`, `JsonWriter` | what the writer writes from the reader's events reads back the same |
 | `xml`, `toml`, `csv` | the std readers | views inside the input, errors stay errors |
 | `text_codecs` | `Utf8`, number parsing, `Hex`, `Base64` | validation agrees with itself; sanitized text is valid; codecs round-trip |

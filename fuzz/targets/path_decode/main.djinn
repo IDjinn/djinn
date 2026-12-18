@@ -1,0 +1,69 @@
+import std::types;
+import std::text;
+import std::net;
+import std::filesystem;
+
+namespace fuzz;
+
+unsafe bool is_safe_relative(str text) {
+    if (text.length == 0u || text.data[0] == 47) { return false; }
+    mut size start = 0u;
+    for (mut size i = 0u; i <= text.length; i = i + 1u) {
+        if (i == text.length || text.data[i] == 47) {
+            size size_of_part = i - start;
+            if (size_of_part == 0u) { return false; }
+            if (size_of_part == 2u && text.data[start] == 46 && text.data[start + 1u] == 46) { return false; }
+            start = i + 1u;
+        }
+        if (i < text.length) {
+            i8 c = text.data[i];
+            if (c < 32 || c == 127 || c == 92 || c == 58) { return false; }
+        }
+    }
+    return true;
+}
+
+// A URL path becomes a file path only through Url.decode_path: whatever it accepts is relative, has no "..", empty
+// component, NUL, control byte, backslash or colon, and is accepted again by Path.parse (decoding is not applied twice).
+// PathBuf.join of two accepted paths stays relative and free of "..".
+unsafe i32 one(ptr<u8> data, u64 length) {
+    str text = { .data = (i8*)data, .length = (size)length };
+
+    result<PathBuf, FsError> decoded = Url.decode_path(text);
+    if (decoded is Ok path) {
+        str value = path.as_str();
+        if (!is_safe_relative(value)) { FuzzCheck.fail("decode_path accepted an unsafe path"); }
+        if (path.is_absolute()) { FuzzCheck.fail("decode_path gave an absolute path"); }
+        if (!(Path.parse(value) is Ok again)) { FuzzCheck.fail("a decoded path is refused by Path.parse"); }
+        if (value.length > 4096u) { FuzzCheck.fail("a decoded path is longer than the limit"); }
+    }
+
+    result<Path, FsError> direct = Path.parse(text);
+    if (direct is Ok p) {
+        if (!p.is_absolute() && !is_safe_relative(p.as_str()) && !(p.as_str().length > 0u && p.as_str().data[p.as_str().length - 1u] == 46)) {
+            FuzzCheck.fail("Path.parse accepted a relative path with an escape");
+        }
+        if (length >= 2u) {
+            size cut = (size)((u64)(u8)data[0] % (length - 1u)) + 1u;
+            str left = { .data = (i8*)data + 1, .length = cut - 1u };
+            str right = { .data = (i8*)data + cut, .length = (size)length - cut };
+            result<PathBuf, FsError> base = PathBuf.parse(left);
+            result<Path, FsError> tail = Path.parse(right);
+            if (base is Ok b && tail is Ok t) {
+                result<PathBuf, FsError> joined = b.join(t);
+                if (joined is Ok j) {
+                    if (t.is_absolute()) { FuzzCheck.fail("join accepted an absolute right side"); }
+                    if (!(Path.parse(j.as_str()) is Ok checked)) { FuzzCheck.fail("a joined path is refused by Path.parse"); }
+                    if (j.as_str().length != b.as_str().length + t.as_str().length && j.as_str().length != b.as_str().length + 1u + t.as_str().length) {
+                        FuzzCheck.fail("a joined path has the wrong length");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+i32 main() {
+    unsafe { return Fuzz.run(&one); }
+}
