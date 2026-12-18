@@ -562,4 +562,335 @@ i32 main() {
 """;
         Verify.source(source).with_std().runs(Expected.exit(0));
     }
+
+    [Test]
+    void uri_parsing_rejects_injection_and_hidden_hosts() {
+        str source = """
+import std::types;
+import std::net;
+namespace app;
+
+bool refused(str text) {
+    return switch Uri.parse_http(text) { Ok u -> false, Error e -> true };
+}
+
+i32 main() {
+    bool parts = switch Uri.parse_http("https://example.com:8443/a/b?x=1&y=2#top") {
+        Ok u -> u.host == "example.com" && u.port == 8443 && u.path == "/a/b" && u.query == "x=1&y=2" && u.fragment == "top" && u.is_https,
+        Error e -> false
+    };
+    if (!parts) { return 1; }
+    bool plain = switch Uri.parse_http("http://[::1]/x") { Ok u -> u.host == "::1" && u.port == -1 && u.port_or(80) == 80, Error e -> false };
+    if (!plain) { return 2; }
+    if (!refused("http://trusted.example@evil.example/")) { return 3; }
+    if (!refused("http://example.com/a\r\nHost: evil")) { return 4; }
+    if (!refused("http://example.com/a b")) { return 5; }
+    if (!refused("http://exa mple.com/")) { return 6; }
+    if (!refused("ftp://example.com/")) { return 7; }
+    if (!refused("http:///path")) { return 8; }
+    if (!refused("http://example.com:99999/")) { return 9; }
+    if (!refused("http://example.com:80a/")) { return 10; }
+    if (!refused("http://example.com/%zz")) { return 11; }
+    if (!refused("http://example.com/\\evil")) { return 12; }
+    if (!refused("//example.com/")) { return 13; }
+    if (!refused("http://exa<mple.com/")) { return 14; }
+    if (!refused("")) { return 15; }
+    bool generic = switch Uri.parse("mailto:ana@example.com") { Ok u -> u.scheme == "mailto" && u.path == "ana@example.com", Error e -> false };
+    if (!generic) { return 16; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void http_client_refuses_header_injection_and_bad_urls() {
+        str source = """
+import std::types;
+import std::net;
+namespace app;
+
+async task<i32> main() {
+    HttpResponse bad_url = await HttpClient.get("http://a.example@b.example/");
+    if (!bad_url.failed() || bad_url.failure() != HttpFailure::BadRequest) { return 1; }
+    HttpResponse injected = await HttpClient.send(HttpRequest("http://example.com/").headers("X-A: 1\r\nHost: evil"));
+    if (!injected.failed() || injected.failure() != HttpFailure::BadRequest) { return 2; }
+    HttpResponse no_colon = await HttpClient.send(HttpRequest("http://example.com/").headers("Broken line"));
+    if (no_colon.failure() != HttpFailure::BadRequest) { return 3; }
+    HttpResponse bad_verb = await HttpClient.send(HttpRequest("http://example.com/").method("GET /x HTTP/1.1"));
+    if (bad_verb.failure() != HttpFailure::BadRequest) { return 4; }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void uri_and_path_decoding_hold_their_invariants_on_mutated_input() {
+        str source = """
+import std::sys;
+import std::types;
+import std::text;
+import std::net;
+import std::libc;
+import std::filesystem;
+namespace app;
+
+// xorshift64: the same mutations on every run, so a failure can be replayed.
+u64 next(u64* state) {
+    mut u64 x = *state;
+    x = x ^ (x << (u64)13);
+    x = x ^ (x >> (u64)7);
+    x = x ^ (x << (u64)17);
+    *state = x;
+    return x;
+}
+
+size below(u64* state, size limit) {
+    return (size)(next(state) % (u64)limit);
+}
+
+// Half the time a byte that means something to a parser, otherwise any byte (non-ASCII included).
+i8 some_byte(u64* state) {
+    str pool = "\r\n\0: \t%&=+?#/;,\"'<>[]~-0123456789abcdefABCDEFxX";
+    if (next(state) % (u64)2 == (u64)0) {
+        unsafe { return pool.data[below(state, pool.length)]; }
+    }
+    return (i8)(u8)below(state, 256u);
+}
+
+str view(string* text) {
+    unsafe { return str.view(text.data, text.length); }
+}
+
+// One to four edits: replace, insert or delete a byte, cut the text, or repeat a piece of it.
+string mutate(str seed, u64* state) {
+    mut string text = "";
+    unsafe { text = Text.copy_of((i8*)seed.data, seed.length); }
+    size edits = 1u + below(state, 4u);
+    for (mut size e = 0u; e < edits; e = e + 1u) {
+        str now = view(&text);
+        size at = below(state, now.length + 1u);
+        size kind = below(state, 5u);
+        mut string_builder out = string_builder();
+        unsafe {
+            out.append({ .data = now.data, .length = at });
+            if (kind == 0u && at < now.length) {
+                out.append_byte(some_byte(state));
+                out.append({ .data = now.data + at + 1u, .length = now.length - at - 1u });
+            } else if (kind == 1u) {
+                out.append_byte(some_byte(state));
+                out.append({ .data = now.data + at, .length = now.length - at });
+            } else if (kind == 2u && at < now.length) {
+                out.append({ .data = now.data + at + 1u, .length = now.length - at - 1u });
+            } else if (kind == 4u) {
+                size piece = below(state, 16u);
+                size end = at + piece;
+                mut size stop = now.length;
+                if (end < stop) { stop = end; }
+                out.append({ .data = now.data + at, .length = stop - at });
+                out.append({ .data = now.data + at, .length = now.length - at });
+            }
+        }
+        text = out.into_string();
+    }
+    return text;
+}
+
+
+
+bool forbidden_uri(i8 c) {
+    return c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 92 || c == 94 || c == 96 || c == 123 || c == 124 || c == 125;
+}
+
+// A view of a Uri lies inside_uri the text it came from.
+unsafe bool inside_uri(str text, str part) {
+    if (part.length == 0u) { return true; }
+    i8* start = (i8*)text.data;
+    i8* end = start + text.length;
+    i8* from = (i8*)part.data;
+    return from >= start && from + part.length <= end;
+}
+
+unsafe bool host_is_name_uri(str host) {
+    for (mut size i = 0u; i < host.length; i = i + 1u) {
+        i8 c = host.data[i];
+        bool unreserved = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126 || c == 37;
+        bool delimiter = c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 || c == 42 || c == 43 || c == 44 || c == 59 || c == 61;
+        bool ipv6 = c == 58;
+        if (!unreserved && !delimiter && !ipv6) { return false; }
+    }
+    return true;
+}
+
+unsafe bool has_byte_uri(str text, i8 wanted) {
+    for (mut size i = 0u; i < text.length; i = i + 1u) {
+        if (text.data[i] == wanted) { return true; }
+    }
+    return false;
+}
+
+// Uri.parse and Uri.parse_http on any bytes, and HttpRequest on a url and header lines cut from the same input:
+// an accepted text holds no control, space or non-ASCII byte, every part lies inside_uri it, the port is in range, an http
+// request has a host and no user info, and a valid request has no CR, LF or NUL in its header lines.
+unsafe i32 one_uri(ptr<u8> data, u64 length) {
+    str text = { .data = (i8*)data, .length = (size)length };
+
+    result<Uri, UriError> parsed = Uri.parse(text);
+    if (parsed is Ok uri) {
+        for (mut size i = 0u; i < text.length; i = i + 1u) {
+            if (forbidden_uri(text.data[i])) { FuzzCheck.fail("Uri.parse accepted a forbidden_uri byte"); }
+        }
+        if (uri.scheme.length == 0u) { FuzzCheck.fail("a Uri without a scheme"); }
+        if (!inside_uri(text, uri.scheme) || !inside_uri(text, uri.user_info) || !inside_uri(text, uri.host) || !inside_uri(text, uri.path)
+            || !inside_uri(text, uri.query) || !inside_uri(text, uri.fragment)) { FuzzCheck.fail("a Uri part lies outside its text"); }
+        if (uri.port < -1 || uri.port > 65535) { FuzzCheck.fail("a Uri port is out of range"); }
+        if (has_byte_uri(uri.path, 91) || has_byte_uri(uri.path, 93) || has_byte_uri(uri.query, 91) || has_byte_uri(uri.fragment, 35)) {
+            FuzzCheck.fail("a bracket or a second # outside the host");
+        }
+        if (has_byte_uri(uri.host, 64) || has_byte_uri(uri.host, 47) || has_byte_uri(uri.host, 63) || has_byte_uri(uri.host, 35)) {
+            FuzzCheck.fail("the host holds a delimiter");
+        }
+        if (!host_is_name_uri(uri.host)) { FuzzCheck.fail("the host holds a byte that is not allowed in a host"); }
+    }
+
+    result<Uri, UriError> http = Uri.parse_http(text);
+    if (http is Ok web) {
+        if (!(parsed is Ok same) || same.text != web.text) { FuzzCheck.fail("parse_http accepted what parse refused"); }
+        if (!web.is_http) { FuzzCheck.fail("parse_http accepted another scheme"); }
+        if (web.host.length == 0u) { FuzzCheck.fail("parse_http accepted an empty host"); }
+        if (web.user_info.length != 0u) { FuzzCheck.fail("parse_http accepted user info"); }
+        if (has_byte_uri(web.host, 64)) { FuzzCheck.fail("parse_http accepted a host with @"); }
+    }
+
+    if (length >= 2u) {
+        size cut = (size)((u64)(u8)data[0] % (length - 1u)) + 1u;
+        str url = { .data = (i8*)data + 1, .length = cut - 1u };
+        str lines = { .data = (i8*)data + cut, .length = (size)length - cut };
+        HttpRequest request = HttpRequest(url).headers(lines);
+        if (request.valid) {
+            if (!(Uri.parse_http(url) is Ok ok)) { FuzzCheck.fail("a valid request has an url that parse_http refuses"); }
+            for (mut size i = 0u; i < lines.length; i = i + 1u) {
+                i8 c = lines.data[i];
+                if (c == 13 || c == 0) { FuzzCheck.fail("a valid request has CR or NUL in its header lines"); }
+            }
+        }
+    }
+    return 0;
+}
+
+
+
+unsafe bool is_safe_relative_dec(str text) {
+    if (text.length == 0u || text.data[0] == 47) { return false; }
+    mut size start = 0u;
+    for (mut size i = 0u; i <= text.length; i = i + 1u) {
+        if (i == text.length || text.data[i] == 47) {
+            size size_of_part = i - start;
+            if (size_of_part == 0u) { return false; }
+            if (size_of_part == 2u && text.data[start] == 46 && text.data[start + 1u] == 46) { return false; }
+            start = i + 1u;
+        }
+        if (i < text.length) {
+            i8 c = text.data[i];
+            if (c < 32 || c == 127 || c == 92 || c == 58) { return false; }
+        }
+    }
+    return true;
+}
+
+// A URL path becomes a file path only through Url.decode_path: whatever it accepts is relative, has no "..", empty
+// component, NUL, control byte, backslash or colon, and is accepted again by Path.parse (decoding is not applied twice).
+// PathBuf.join of two accepted paths stays relative and free of "..".
+unsafe i32 one_dec(ptr<u8> data, u64 length) {
+    str text = { .data = (i8*)data, .length = (size)length };
+
+    result<PathBuf, FsError> decoded = Url.decode_path(text);
+    if (decoded is Ok path) {
+        str value = path.as_str();
+        if (!is_safe_relative_dec(value)) { FuzzCheck.fail("decode_path accepted an unsafe path"); }
+        if (path.is_absolute()) { FuzzCheck.fail("decode_path gave an absolute path"); }
+        if (!(Path.parse(value) is Ok again)) { FuzzCheck.fail("a decoded path is refused by Path.parse"); }
+        if (value.length > 4096u) { FuzzCheck.fail("a decoded path is longer than the limit"); }
+    }
+
+    result<Path, FsError> direct = Path.parse(text);
+    if (direct is Ok p) {
+        if (!p.is_absolute() && !is_safe_relative_dec(p.as_str()) && !(p.as_str().length > 0u && p.as_str().data[p.as_str().length - 1u] == 46)) {
+            FuzzCheck.fail("Path.parse accepted a relative path with an escape");
+        }
+        if (length >= 2u) {
+            size cut = (size)((u64)(u8)data[0] % (length - 1u)) + 1u;
+            str left = { .data = (i8*)data + 1, .length = cut - 1u };
+            str right = { .data = (i8*)data + cut, .length = (size)length - cut };
+            result<PathBuf, FsError> base = PathBuf.parse(left);
+            result<Path, FsError> tail = Path.parse(right);
+            if (base is Ok b && tail is Ok t) {
+                result<PathBuf, FsError> joined = b.join(t);
+                if (joined is Ok j) {
+                    if (t.is_absolute()) { FuzzCheck.fail("join accepted an absolute right side"); }
+                    if (!(Path.parse(j.as_str()) is Ok checked)) { FuzzCheck.fail("a joined path is refused by Path.parse"); }
+                    if (j.as_str().length != b.as_str().length + t.as_str().length && j.as_str().length != b.as_str().length + 1u + t.as_str().length) {
+                        FuzzCheck.fail("a joined path has the wrong length");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+
+struct FuzzCheck {
+    public static void fail(str message) {
+        unsafe { printf("%s\n", message.ptr()); exit(1); }
+    }
+}
+
+str seed_uri(i32 index) {
+    switch (index) {
+        case 0: return "http://example.com/a?b=c#d";
+        case 1: return "https://[::1]:8443/x";
+        case 2: return "http://a@b/";
+        case 3: return "mailto:a@b.c";
+        case 4: return " http://x.example/\nAccept: */*\nX-A: 1";
+        case 5: return "http://h:80/%2e%2e/p";
+        default: return "";
+    }
+}
+
+str seed_path(i32 index) {
+    switch (index) {
+        case 0: return "/a/b%20c.txt";
+        case 1: return "/%2e%2e/x";
+        case 2: return "a%2f%2e%2e%2fb";
+        case 3: return "a%00b";
+        case 4: return "\ta/b/c d/e.txt";
+        case 5: return "a/./b";
+        case 6: return "C:/x";
+        default: return "";
+    }
+}
+
+unsafe i32 drive(str seed, u64* state, i32 rounds, bool uri) {
+    for (mut i32 round = 0; round < rounds; round = round + 1) {
+        string input = mutate(seed, state);
+        str view_of = view(&input);
+        if (uri) { one_uri((ptr<u8>)view_of.data, (u64)view_of.length); }
+        else { one_dec((ptr<u8>)view_of.data, (u64)view_of.length); }
+    }
+    return 0;
+}
+
+i32 main() {
+    mut u64 state = (u64)88172645463325252;
+    unsafe {
+        for (mut i32 i = 0; i < 6; i = i + 1) { drive(seed_uri(i), &state, 6000, true); }
+        for (mut i32 i = 0; i < 7; i = i + 1) { drive(seed_path(i), &state, 6000, false); }
+    }
+    return 0;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
 }
