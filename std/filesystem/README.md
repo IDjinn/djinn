@@ -6,6 +6,8 @@ Windows failures (`error.djinn`). Operations that return nothing use `result<boo
 | Type | Role |
 |---|---|
 | `Path` | Validated path text (borrowed `str`). `Path.parse` rejects empty and `..` components, NUL/control characters, `\ : < > " \| ? *`, Windows device names (`CON`, `COM1`...) and components ending in `.` or space. |
+| `PathBuf` | Owned `Path`: the text is copied (NUL-terminated) and freed with the value. `join`, `as_file()`, `as_dir()`, `==`, and `unsafe c_str()` for C. |
+| `FilePath`, `DirPath` | Validated views that say what the path names; `Directory` has overloads for them (`open_file(FilePath, ...)`, `create_dir(DirPath)`, ...), so a directory path cannot be passed where a file is meant. `==` compares them. |
 | `Directory` | Capability. All relative operations resolve from its handle; the only way to get the first one is `Directory.open_root`, the single entry of ambient authority. Closed on scope exit. |
 | `File` | An already-open regular file (FIFOs, devices and directories are refused). Reads, writes, `seek`, `truncate`, `sync` and `metadata` use the handle, never a path. Closed on scope exit. |
 | `OpenOptions` | `read`, `read_write`, `create`, `create_new`, `append`, `following_symlinks()`, `with_mode()`. |
@@ -23,6 +25,16 @@ Windows failures (`error.djinn`). Operations that return nothing use `result<boo
 - **Atomic replace.** `Directory.write_atomic` writes a temporary file beside the target, syncs it and renames it over
   the target. `rename(..., replace: false)` fails with `AlreadyExists` instead of overwriting.
 - **`create_new`** is `O_EXCL` / `FILE_CREATE`: it never opens an existing file.
+
+## Leaving the checks
+
+`unsafe Directory.open_unchecked(text, follow_links)` (and `_sync`) opens a directory from text that `Path.parse` would
+refuse (`..`, anything the parser rejects). Nothing is validated and the text goes to the operating system as it is,
+so it is for text the program wrote itself, never for input. Paths resolved from the returned `Directory` are checked
+again as usual.
+
+A path that comes from a URL goes through `Url.decode_path` (`std::net`): it decodes once and then validates, so
+`%2e%2e`, `%2f..%2f` and `%00` are refused as what they decode to.
 
 ## Async by default
 
@@ -51,7 +63,7 @@ raw `i64` handles. Nothing there validates paths or owns handles. (The namespace
 
 ## Limits
 
-- `Path` borrows its text; keep the `str` alive. There is no owned path type or `join` yet.
+- `Path` borrows its text; keep the `str` alive. `PathBuf` is the owned type.
 - Directory listings are read in full by `entries()`.
 - Only `read` and `write` are natively asynchronous; the rest share a worker pool of fixed size.
 - `Directory.open_root` follows links in the leading part of an absolute path (`/tmp` on macOS); only the final
