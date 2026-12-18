@@ -36,8 +36,12 @@ struct HttpRequest<'a> {
     str<'a> content;
     i64 timeout_ms;
     i64 max_bytes;
+    bool valid;
 
+    // The url must be an http or https Uri without user:password (Uri.parse_http); a request that is not valid is never
+    // sent: send returns HttpFailure::BadRequest.
     HttpRequest(str<'a> url) {
+        this.valid = switch Uri.parse_http(url) { Ok parsed -> true, Error failure -> false };
         this.verb = "GET";
         this.url = url;
         this.header_lines = "";
@@ -49,14 +53,43 @@ struct HttpRequest<'a> {
     public HttpRequest<'a> method(str<'a> verb) {
         mut HttpRequest next = *this;
         next.verb = verb;
+        if (verb.length == 0u || !HttpWire.is_token_text(verb)) {
+            next.valid = false;
+        }
         return next;
     }
 
-    // "Name: value" lines separated by "\n".
+    // "Name: value" lines separated by "\n". A name that is not a token, a line without ':' or a CR or NUL in a value
+    // (header injection: "X: a\r\nHost: evil") makes the request invalid.
     public HttpRequest<'a> headers(str<'a> lines) {
         mut HttpRequest next = *this;
         next.header_lines = lines;
+        if (!HttpRequest.are_header_lines(lines)) {
+            next.valid = false;
+        }
         return next;
+    }
+
+    static bool are_header_lines(str lines) {
+        mut size start = 0;
+        while (start <= lines.length) {
+            mut size end = start;
+            unsafe {
+                while (end < lines.length && lines.data[end] != 10) { end = end + 1; }
+            }
+            str line = lines.slice(start, end - start);
+            if (line.length != 0u) {
+                mut size colon = 0;
+                unsafe {
+                    while (colon < line.length && line.data[colon] != 58) { colon = colon + 1; }
+                }
+                if (colon == 0u || colon >= line.length) { return false; }
+                if (!HttpWire.is_token_text(line.slice(0, colon))) { return false; }
+                if (!HttpWire.is_field_value(line.slice(colon + 1, line.length - colon - 1))) { return false; }
+            }
+            start = end + 1;
+        }
+        return true;
     }
 
     public HttpRequest<'a> body(str<'a> content) {
@@ -206,7 +239,9 @@ struct Headers {
 //   if (!response.ok()) { Console.writeSync("{0}\n", response.error()); }
 struct HttpClient {
     public static async task<HttpResponse> get(str url) {
-        void* request = HttpClient.prepare(HttpRequest(url));
+        HttpRequest wanted = HttpRequest(url);
+        if (!wanted.valid) { return HttpClient.rejected(); }
+        void* request = HttpClient.prepare(wanted);
         void* handle = std::builtin::coro.handle();
         __djinn_http_start(request, handle);
         std::builtin::coro.suspend();
@@ -214,11 +249,16 @@ struct HttpClient {
     }
 
     public static async task<HttpResponse> send(HttpRequest wanted) {
+        if (!wanted.valid) { return HttpClient.rejected(); }
         void* request = HttpClient.prepare(wanted);
         void* handle = std::builtin::coro.handle();
         __djinn_http_start(request, handle);
         std::builtin::coro.suspend();
         return HttpClient.collect(request);
+    }
+
+    static HttpResponse rejected() {
+        return { .status = 0, .code = 1, .content = string.EMPTY(), .header_text = string.EMPTY() };
     }
 
     static void* prepare(HttpRequest wanted) {

@@ -252,7 +252,7 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
 - `encoding/` — `byte_buffer`, `Hex`, `Base64`; `hashing/` — `Hash` (FNV-1a, xxHash64, SHA-256, HMAC-SHA256);
   `security/` — `SecureMemory` (`wipe`, `constant_time_equals`, over `runtime/secure.c`)
 - `format/` — `csv_reader`/`csv_writer`, `toml_reader` (streaming), `xml_writer`/`xml_reader` (pull reader, no DTDs)
-- `filesystem/` — validated `Path`, `Directory` capability, `File`, `FsError`; `std::filesystem::native` is the unsafe
+- `filesystem/` — validated `Path`/`PathBuf`/`FilePath`/`DirPath`, `Directory` capability, `File`, `FsError`; `std::filesystem::native` is the unsafe
   layer (see `std/filesystem/README.md`)
 - `sys/` — `console`, `io`, `debug` (assertions), `libc` (FFI: malloc, free, printf, memcpy, ...), `atomic`, `intrinsics`,
   `math`/`math_native` (`Math.sqrt`, ... foldable at compile time), `process`, `system` (panic hooks), `task`, `logger`,
@@ -269,8 +269,7 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
 - `net/socket.djinn` — async sockets; `net/http.djinn` — `HttpClient` over `runtime/io_http.c` (the web targets use
   `fetch`: `runtime/js/std/net.djinn`, `runtime/web/djinn.js`); `net/http_server.djinn` — HTTP/1.1 `HttpServer<H>`
   with an `HttpHandler` (keep-alive, chunked bodies, limits, timeouts through a watchdog task that shuts the socket
-  down; rejections logged to `std.net.http`); `net/http_status.djinn`, `net/url.djinn` (`Url` like JS's encodeURI*,
-  `QueryString`); `util/` — `json` (raw handles), `JsonDocument`/`JsonValue`, `JsonReader` (pull), `JsonWriter`,
+  down; rejections logged to `std.net.http`); `net/http_status.djinn`, `net/url.djinn` (`Url` like JS's encodeURI* plus `Url.decode_path`, `QueryString`), `net/uri.djinn` (`Uri` validated, `Uri.parse_http` refuses userinfo, bad hosts and ports; `HttpRequest` refuses bad urls, verbs and header injection with `HttpFailure::BadRequest`); `util/` — `json` (raw handles), `JsonDocument`/`JsonValue`, `JsonReader` (pull), `JsonWriter`,
   `version`. `libs/std_macros` holds the std's proc macros (`json!`), shipped in `lib/` (proc macros cannot live in
   std.djlib)
 - `builtin/coro.djinn` — coroutine utilities

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-18
+
+### Added
+
+- std: `PathBuf` (owned), `FilePath` and `DirPath` (borrowed) with `==`; `Directory` overloads that take them; `Directory.open_unchecked` (`unsafe`) for paths the parser rejects.
+- std: `Uri` (`std::net`), a validated URI with getters (`scheme`, `host`, `port`, `path`, ...), and `Url.decode_path`, which refuses `..` and absolute paths after decoding.
+- fuzz targets `uri` and `path_decode`.
+
+### Changed
+
+- `arr<T>.ptr()` returns `ptr<T>` instead of `ptr<i8>`.
+- `HttpRequest` refuses bad URLs, verbs and header lines with CR/LF; `HttpClient` returns `BadRequest` without connecting.
+
 ## [0.15.3] - 2026-12-17
 
 ### Added

@@ -1,0 +1,278 @@
+import std::types;
+import std::text;
+
+namespace std::net;
+
+enum UriError {
+    Empty,
+    TooLong,
+    InvalidCharacter,
+    InvalidEscape,
+    MissingScheme,
+    InvalidScheme,
+    InvalidUserInfo,
+    InvalidHost,
+    InvalidPort,
+    MisplacedBracket,
+    UnsupportedScheme,
+    MissingHost,
+    UserInfoNotAllowed
+}
+
+// A validated URI (RFC 3986), split into its parts. The parts are views of the text, which must outlive the Uri.
+// A Uri only exists if its text:
+//   - is 1..8192 bytes of printable ASCII, without space, controls (CR, LF, NUL), non-ASCII bytes or any of \ " < > ^ ` { | }
+//     (non-ASCII text is percent-encoded first: Url.encode_uri)
+//   - holds only well-formed %XX escapes
+//   - starts with a scheme (a letter, then letters, digits, + - .)
+//   - has an authority (host, optional port) with a bracketed IPv6 host, or a registered name, and a port of 0..65535
+// Uri.parse_http is stricter, for what a client is allowed to request: scheme http or https, a host, and no user:password
+// in front of it (http://trusted.example@evil.example is a classic way to hide the real host).
+// Escapes are never decoded here: a component may still hold %2e%2e, so decode with Url.decode_path before using
+// it as a file name.
+struct Uri {
+    str text;
+    str scheme_text;
+    str user_info_text;
+    str host_text;
+    str path_text;
+    str query_text;
+    str fragment_text;
+    i32 port_number;
+    bool has_authority;
+    bool has_query;
+    bool has_fragment;
+
+    public static result<Uri, UriError> parse(str text) {
+        return Uri.split(text);
+    }
+
+    public static result<Uri, UriError> parse_http(str text) {
+        result<Uri, UriError> parsed = Uri.split(text);
+        return switch parsed {
+            Ok uri -> Uri.require_http(uri),
+            Error failure -> result::Error(failure)
+        };
+    }
+
+    public str scheme => this.scheme_text;
+
+    public str user_info => this.user_info_text;
+
+    public str host => this.host_text;
+
+    // -1 when the text names no port.
+    public i32 port => this.port_number;
+
+    public i32 port_or(i32 fallback) {
+        if (this.port_number < 0) { return fallback; }
+        return this.port_number;
+    }
+
+    public str path => this.path_text;
+
+    public str query => this.query_text;
+
+    public str fragment => this.fragment_text;
+
+    public bool is_https => this.scheme_text.equalsIgnoreCase("https");
+
+    public bool is_http => this.scheme_text.equalsIgnoreCase("http") || this.scheme_text.equalsIgnoreCase("https");
+
+    operator ==(Uri left, Uri right) -> bool {
+        return left.text == right.text;
+    }
+
+    operator ==(Uri left, str right) -> bool {
+        return left.text == right;
+    }
+
+    static result<Uri, UriError> require_http(Uri uri) {
+        if (!uri.is_http) { return result::Error(UriError::UnsupportedScheme()); }
+        if (!uri.has_authority || uri.host_text.length == 0u) { return result::Error(UriError::MissingHost()); }
+        if (uri.user_info_text.length != 0u) { return result::Error(UriError::UserInfoNotAllowed()); }
+        return result::Ok(uri);
+    }
+
+    static i8 at(str text, size index) {
+        unsafe { return text.data[index]; }
+    }
+
+    static bool is_unreserved(i8 c) {
+        return Chars.is_alpha((char)(u8)c) || Chars.is_digit((char)(u8)c) || c == 45 || c == 46 || c == 95 || c == 126;
+    }
+
+    static bool is_sub_delim(i8 c) {
+        return c == 33 || c == 36 || c == 38 || c == 39 || c == 40 || c == 41 || c == 42 || c == 43 || c == 44 || c == 59 || c == 61;
+    }
+
+    static bool is_forbidden(i8 c) {
+        return c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 92 || c == 94 || c == 96 || c == 123 || c == 124 || c == 125;
+    }
+
+    static bool is_name_text(str text, bool allow_user_info_colon) {
+        for (mut size i = 0; i < text.length; i = i + 1) {
+            i8 c = Uri.at(text, i);
+            if (c == 37) { continue; }
+            if (Uri.is_unreserved(c) || Uri.is_sub_delim(c)) { continue; }
+            if (allow_user_info_colon && c == 58) { continue; }
+            return false;
+        }
+        return true;
+    }
+
+    static bool is_ipv6_text(str text) {
+        if (text.length < 2u) { return false; }
+        mut i32 colons = 0;
+        for (mut size i = 0; i < text.length; i = i + 1) {
+            i8 c = Uri.at(text, i);
+            if (c == 58) { colons = colons + 1; continue; }
+            if (Chars.is_hex_digit((char)(u8)c) || c == 46) { continue; }
+            return false;
+        }
+        return colons >= 2;
+    }
+
+    static size find_first(str text, size from, i8 a, i8 b, i8 c) {
+        mut size i = from;
+        while (i < text.length) {
+            i8 value = Uri.at(text, i);
+            if (value == a || value == b || value == c) { return i; }
+            i = i + 1;
+        }
+        return text.length;
+    }
+
+    static result<Uri, UriError> split(str text) {
+        if (text.length == 0u) { return result::Error(UriError::Empty()); }
+        if (text.length > 8192u) { return result::Error(UriError::TooLong()); }
+
+        for (mut size i = 0; i < text.length; i = i + 1) {
+            i8 c = Uri.at(text, i);
+            if (Uri.is_forbidden(c)) { return result::Error(UriError::InvalidCharacter()); }
+            if (c == 37) {
+                if (i + 2u >= text.length || !Chars.is_hex_digit((char)(u8)Uri.at(text, i + 1)) || !Chars.is_hex_digit((char)(u8)Uri.at(text, i + 2))) {
+                    return result::Error(UriError::InvalidEscape());
+                }
+            }
+        }
+
+        mut size colon = 0;
+        if (!Chars.is_alpha((char)(u8)Uri.at(text, 0))) { return result::Error(UriError::MissingScheme()); }
+        while (colon < text.length && Uri.at(text, colon) != 58) {
+            i8 c = Uri.at(text, colon);
+            if (!(Chars.is_alpha((char)(u8)c) || Chars.is_digit((char)(u8)c) || c == 43 || c == 45 || c == 46)) {
+                return result::Error(UriError::InvalidScheme());
+            }
+            colon = colon + 1;
+        }
+        if (colon >= text.length) { return result::Error(UriError::MissingScheme()); }
+
+        str scheme = text.slice(0, colon);
+        mut size cursor = colon + 1;
+        mut str user_info = "";
+        mut str host = "";
+        mut i32 port = -1;
+        mut bool has_authority = false;
+
+        if (cursor + 1u < text.length && Uri.at(text, cursor) == 47 && Uri.at(text, cursor + 1) == 47) {
+            has_authority = true;
+            size authority_start = cursor + 2;
+            size authority_end = Uri.find_first(text, authority_start, 47, 63, 35);
+            str authority = text.slice(authority_start, authority_end - authority_start);
+            cursor = authority_end;
+
+            mut size host_start = 0;
+            mut size at_sign = authority.length;
+            for (mut size i = 0; i < authority.length; i = i + 1) {
+                if (Uri.at(authority, i) == 64) {
+                    if (at_sign != authority.length) { return result::Error(UriError::InvalidUserInfo()); }
+                    at_sign = i;
+                }
+            }
+            if (at_sign != authority.length) {
+                user_info = authority.slice(0, at_sign);
+                if (!Uri.is_name_text(user_info, true)) { return result::Error(UriError::InvalidUserInfo()); }
+                host_start = at_sign + 1;
+            }
+            str host_port = authority.slice(host_start, authority.length - host_start);
+
+            mut str port_text = "";
+            if (host_port.length != 0u && Uri.at(host_port, 0) == 91) {
+                mut size close = 1;
+                while (close < host_port.length && Uri.at(host_port, close) != 93) { close = close + 1; }
+                if (close >= host_port.length) { return result::Error(UriError::MisplacedBracket()); }
+                host = host_port.slice(1, close - 1);
+                if (!Uri.is_ipv6_text(host)) { return result::Error(UriError::InvalidHost()); }
+                if (close + 1u < host_port.length) {
+                    if (Uri.at(host_port, close + 1) != 58) { return result::Error(UriError::InvalidHost()); }
+                    port_text = host_port.slice(close + 2, host_port.length - close - 2);
+                }
+            } else {
+                mut size last_colon = host_port.length;
+                for (mut size i = 0; i < host_port.length; i = i + 1) {
+                    if (Uri.at(host_port, i) == 58) { last_colon = i; }
+                }
+                if (last_colon == host_port.length) {
+                    host = host_port;
+                } else {
+                    host = host_port.slice(0, last_colon);
+                    port_text = host_port.slice(last_colon + 1, host_port.length - last_colon - 1);
+                }
+                if (!Uri.is_name_text(host, false)) { return result::Error(UriError::InvalidHost()); }
+                if (host.length > 253u) { return result::Error(UriError::InvalidHost()); }
+            }
+
+            if (port_text.length > 5u) { return result::Error(UriError::InvalidPort()); }
+            if (port_text.length != 0u) {
+                mut i32 value = 0;
+                for (mut size i = 0; i < port_text.length; i = i + 1) {
+                    i8 c = Uri.at(port_text, i);
+                    if (!Chars.is_digit((char)(u8)c)) { return result::Error(UriError::InvalidPort()); }
+                    value = value * 10 + (i32)(c - 48);
+                }
+                if (value > 65535) { return result::Error(UriError::InvalidPort()); }
+                port = value;
+            }
+        }
+
+        size path_end = Uri.find_first(text, cursor, 63, 35, 35);
+        str path = text.slice(cursor, path_end - cursor);
+        mut str query = "";
+        mut str fragment = "";
+        mut bool has_query = false;
+        mut bool has_fragment = false;
+        mut size rest = path_end;
+        if (rest < text.length && Uri.at(text, rest) == 63) {
+            has_query = true;
+            size query_end = Uri.find_first(text, rest + 1, 35, 35, 35);
+            query = text.slice(rest + 1, query_end - rest - 1);
+            rest = query_end;
+        }
+        if (rest < text.length) {
+            has_fragment = true;
+            fragment = text.slice(rest + 1, text.length - rest - 1);
+        }
+
+        if (Uri.has_brackets(path) || Uri.has_brackets(query) || Uri.has_brackets(fragment)) {
+            return result::Error(UriError::MisplacedBracket());
+        }
+        for (mut size i = 0; i < fragment.length; i = i + 1) {
+            if (Uri.at(fragment, i) == 35) { return result::Error(UriError::InvalidCharacter()); }
+        }
+
+        return result::Ok({
+            .text = text, .scheme_text = scheme, .user_info_text = user_info, .host_text = host, .path_text = path,
+            .query_text = query, .fragment_text = fragment, .port_number = port, .has_authority = has_authority,
+            .has_query = has_query, .has_fragment = has_fragment
+        });
+    }
+
+    static bool has_brackets(str text) {
+        for (mut size i = 0; i < text.length; i = i + 1) {
+            i8 c = Uri.at(text, i);
+            if (c == 91 || c == 93) { return true; }
+        }
+        return false;
+    }
+}
