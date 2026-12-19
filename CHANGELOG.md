@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `uri` and `path_decode` fuzzers exited at startup on an invalid escape in `fuzz/dicts/uri.dict`; CI now starts every
+  target with its dictionary.
+
 ## [0.15.4] - 2026-12-18
 
 ### Added
