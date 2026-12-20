@@ -88,7 +88,12 @@ printf 'macro ! {\n    () => { }\n}\n' > "$out/macro_name.djinn"
 printf 'macro m! {\n    (, a) => { }\n}\n' > "$out/macro_parameter.djinn"
 printf 'struct S<,> {\n    i32 a;\n}\n' > "$out/generic_name.djinn"
 printf 's\na(){[];' > "$out/empty_attribute.djinn"
-for name in stray_bracket macro_name macro_parameter generic_name empty_attribute; do
+printf 'struct Box{t(){Box<i>*.e' > "$out/pointer_member.djinn"
+printf 'struct Box<T>{}\nvoid f(){ Box<i32>*(); }\n' > "$out/pointer_constructor.djinn"
+printf 'struct Box<T>{}\nvoid f(){ Box<i32>*::e; }\n' > "$out/pointer_variant.djinn"
+printf 'void f(){ a::Box<i32>*.e; }\n' > "$out/pointer_qualified.djinn"
+for name in stray_bracket macro_name macro_parameter generic_name empty_attribute \
+    pointer_member pointer_constructor pointer_variant pointer_qualified; do
     rejected "$name"
     [ -n "$(error_lines "$out/$name.log")" ] || { cat "$out/$name.log"; fail "$name: expected a syntax error"; }
 done
