@@ -6,6 +6,8 @@
 
 - The `uri` and `path_decode` fuzzers exited at startup on an invalid escape in `fuzz/dicts/uri.dict`; CI now starts every
   target with its dictionary.
+- djinnc no longer segfaults on a pointer type written before `(`, `.` or `::`, such as `Box<i32>*.x`; it reports a
+  syntax error (`djinnc_parser` fuzzer, #350).
 
 ## [0.15.4] - 2026-12-18
 
