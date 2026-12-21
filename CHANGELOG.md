@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- The release ships `std.djlib` (`lib/`, and `lib/debug/` for debug builds) and `djinnc` links it, so a program no longer
+  compiles the std every time it is built.
+- Warnings in std files are no longer shown when the std is compiled with a program.
 - The `uri` and `path_decode` fuzzers exited at startup on an invalid escape in `fuzz/dicts/uri.dict`; CI now starts every
   target with its dictionary.
 - djinnc no longer segfaults on a pointer type written before `(`, `.` or `::`, such as `Box<i32>*.x`; it reports a
