@@ -6,8 +6,6 @@
 
 - Hint `E6026` is reported only from three branches comparing the value (`if` / `else if`, or `if`s in a row). One `if`
   with `||`, or two `if`s, are left as they are.
-- Warnings `E6015` and `E6016` no longer report `==` / `!=` on a value of a type argument inside an instance of a
-  generic.
 - std: `f32.isExactly` and `f64.isExactly`, the exact comparison where `==` on floats would be reported.
 - djinnc and std: no report of `djinnc --check` left.
 
@@ -15,6 +13,8 @@
 
 - djinn-lsp: "Convert to switch" (`E6026`) no longer writes an invalid `case` for a condition such as `x == A && ready`
   or `x == other`, and no longer moves a loop's `break` into the `switch`; those `if`s are left as they are.
+- `E6015` and `E6016` no longer report a comparison of a value of a type parameter: an instance with `T = i32` warned on
+  the NaN test `x != x` in `std/simd/vector.djinn`. A `[Volatile]` field compared with itself is not reported either.
 - The release ships `std.djlib` (`lib/`, and `lib/debug/` for debug builds) and `djinnc` links it, so a program no longer
   compiles the std every time it is built.
 - Warnings in std files are no longer shown when the std is compiled with a program.

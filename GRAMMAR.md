@@ -327,8 +327,8 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 
 | Code | Reports | Not reported |
 |---|---|---|
-| [`E6015`](https://codeql.github.com/codeql-query-help/csharp/cs-comparison-of-identical-expressions/) | `==`, `!=`, `<`, ... between an expression and itself | `x != x` on a float (the NaN test); calls and properties; `==` and `!=` on a value of a type argument of a generic |
-| [`E6016`](https://codeql.github.com/codeql-query-help/csharp/cs-equality-on-floats/) | `==` or `!=` on floating point values | against `null`; a value of a type argument of a generic |
+| [`E6015`](https://codeql.github.com/codeql-query-help/csharp/cs-comparison-of-identical-expressions/) | `==`, `!=`, `<`, ... between an expression and itself | `x != x` on a float (the NaN test); calls and properties; a `[Volatile]` variable or field; a value of a type parameter |
+| [`E6016`](https://codeql.github.com/codeql-query-help/csharp/cs-equality-on-floats/) | `==` or `!=` on floating point values | against `null`; a value of a type parameter |
 | [`E6017`](https://codeql.github.com/codeql-query-help/csharp/cs-local-shadows-member/) | a local or parameter named like a field, constant or property of the method's struct | a method that also writes `this.name`; constructor parameters |
 | [`E6018`](https://codeql.github.com/codeql-query-help/csharp/cs-dereferenced-value-is-always-null/) | a local pointer dereferenced where it is `null` on every path (`p == null && p!.x > 0`) | a pointer that may have been assigned, or whose address is taken |
 | [`E6019`](https://codeql.github.com/codeql-query-help/csharp/cs-index-out-of-bounds/) | `i <= xs.length` (or `.count`) guarding `xs[i]` | when `i` is also compared another way, or changed before the access |
