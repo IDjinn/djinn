@@ -20,15 +20,17 @@ i32 chain(i32 x) {
     } else if (x == 2 || x == 3) {
         mut i32 twice = x * 2;
         return twice;
+    } else if (x == 4) {
+        return 40;
     } else {
         return 0;
     }
 }
 
 i32 either(Color c) {
-    if ((c == Color::RED) || c == Color::GREEN || c == Color::BLUE) {
-        return 1;
-    }
+    if ((c == Color::RED) || c == Color::GREEN) { return 1; }
+    if (c == Color::BLUE) { return 1; }
+    if (c == Color::BLACK) { return 2; }
     return 0;
 }
 
@@ -83,7 +85,7 @@ with tempfile.TemporaryDirectory() as folder:
     client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "djinn", "version": 1, "text": SOURCE}})
     found = client.wait_for("textDocument/publishDiagnostics", lambda p: p["uri"].lower() == uri.lower() and any(d.get("code") == "E6026" for d in p["diagnostics"]))
     hints = sorted((d for d in found["diagnostics"] if d.get("code") == "E6026"), key=lambda d: d["range"]["start"]["line"])
-    check("the three forms are reported on their first 'if'", [d["range"]["start"]["line"] for d in hints] == [3, 14, 21], hints)
+    check("the three forms are reported on their first 'if'", [d["range"]["start"]["line"] for d in hints] == [3, 16, 23], hints)
 
     text = SOURCE
     # from the last one up, so the ranges of the others stay
@@ -93,7 +95,7 @@ with tempfile.TemporaryDirectory() as folder:
         check("line %d has the fix" % diagnostic["range"]["start"]["line"], mine, actions)
         if mine:
             text = apply(text, mine[0], uri)
-    check("each value is a case", all(label in text for label in ["case 2: case 3:", "case Color::RED: case Color::GREEN: case Color::BLUE:", 'case "c": return 3;', "default: return 0;"]), text)
+    check("each value is a case", all(label in text for label in ["case 2: case 3:", "case Color::RED: case Color::GREEN:", "case Color::BLUE: return 1;", 'case "c": return 3;', "default: return 0;"]), text)
     check("the other 'if' stays", "if (w.length == 0)" in text, text)
     check("the fixed program does the same", exit_code(SOURCE, folder, "before") == exit_code(text, folder, "after"), text)
     client.close()

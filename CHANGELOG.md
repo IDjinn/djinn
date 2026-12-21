@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Hint `E6026` is reported only from three branches comparing the value (`if` / `else if`, or `if`s in a row). One `if`
+  with `||`, or two `if`s, are left as they are.
+- Warnings `E6015` and `E6016` no longer report `==` / `!=` on a value of a type argument inside an instance of a
+  generic.
+- std: `f32.isExactly` and `f64.isExactly`, the exact comparison where `==` on floats would be reported.
+- djinnc and std: no report of `djinnc --check` left.
+
 ### Fixed
 
 - The `uri` and `path_decode` fuzzers exited at startup on an invalid escape in `fuzz/dicts/uri.dict`; CI now starts every

@@ -327,8 +327,8 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 
 | Code | Reports | Not reported |
 |---|---|---|
-| [`E6015`](https://codeql.github.com/codeql-query-help/csharp/cs-comparison-of-identical-expressions/) | `==`, `!=`, `<`, ... between an expression and itself | `x != x` on a float (the NaN test); calls and properties |
-| [`E6016`](https://codeql.github.com/codeql-query-help/csharp/cs-equality-on-floats/) | `==` or `!=` on floating point values | against `null` |
+| [`E6015`](https://codeql.github.com/codeql-query-help/csharp/cs-comparison-of-identical-expressions/) | `==`, `!=`, `<`, ... between an expression and itself | `x != x` on a float (the NaN test); calls and properties; `==` and `!=` on a value of a type argument of a generic |
+| [`E6016`](https://codeql.github.com/codeql-query-help/csharp/cs-equality-on-floats/) | `==` or `!=` on floating point values | against `null`; a value of a type argument of a generic |
 | [`E6017`](https://codeql.github.com/codeql-query-help/csharp/cs-local-shadows-member/) | a local or parameter named like a field, constant or property of the method's struct | a method that also writes `this.name`; constructor parameters |
 | [`E6018`](https://codeql.github.com/codeql-query-help/csharp/cs-dereferenced-value-is-always-null/) | a local pointer dereferenced where it is `null` on every path (`p == null && p!.x > 0`) | a pointer that may have been assigned, or whose address is taken |
 | [`E6019`](https://codeql.github.com/codeql-query-help/csharp/cs-index-out-of-bounds/) | `i <= xs.length` (or `.count`) guarding `xs[i]` | when `i` is also compared another way, or changed before the access |
@@ -337,7 +337,7 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | [`E6022`](https://codeql.github.com/codeql-query-help/csharp/cs-complex-condition/) (hint) | a condition with more than three groups of `&&` and <code>&#124;&#124;</code> (a run of one counts once) | |
 | [`E6023`](https://codeql.github.com/codeql-query-help/csharp/cs-string-concatenation-in-loop/) (hint) | a `string` that is appended to itself in a loop | a string declared inside that loop |
 | `E6025` (hint) | `?.` on a pointer that a null check already decided is not null | the same pointer after a check that does not cover it |
-| `E6026` (hint) | one integer, enum, `str` or `string` compared with `==` against three or more constants: in an `if` / `else if` chain, in one condition joined by <code>&#124;&#124;</code>, or in `if`s in a row that `return`, `continue` or `throw`. `djinn-lsp` rewrites it as a `switch` | a chain with another kind of condition; a body with a `break` that the `switch` would take; a value that is not the same when read again |
+| `E6026` (hint) | one integer, enum, `str` or `string` compared with constants in three or more branches: of an `if` / `else if` chain, or `if`s in a row that `return`, `continue` or `throw`; a branch may join comparisons with <code>&#124;&#124;</code>. `djinn-lsp` rewrites it as a `switch` | one or two branches; a chain with another kind of condition; a body with a `break` that the `switch` would take; a value that is not the same when read again |
 
 ### Native errors (`[NativeError]`)
 
