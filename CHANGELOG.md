@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.5] - 2026-12-21
+
 ### Changed
 
 - Hint `E6026` is reported only from three branches comparing the value (`if` / `else if`, or `if`s in a row). One `if`
