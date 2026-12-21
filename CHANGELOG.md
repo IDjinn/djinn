@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- djinn-lsp: "Convert to switch" (`E6026`) no longer writes an invalid `case` for a condition such as `x == A && ready`
+  or `x == other`, and no longer moves a loop's `break` into the `switch`; those `if`s are left as they are.
 - The release ships `std.djlib` (`lib/`, and `lib/debug/` for debug builds) and `djinnc` links it, so a program no longer
   compiles the std every time it is built.
 - Warnings in std files are no longer shown when the std is compiled with a program.

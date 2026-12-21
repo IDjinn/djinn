@@ -42,7 +42,30 @@ i32 words(str w) {
     return 0;
 }
 
+// what only an 'if' can say stays out of the 'switch'
+i32 guarded(i32 x, bool ready, i32 other) {
+    if (x == 1) return 1;
+    if (x == 2) return 2;
+    if (x == 3) return 3;
+    if (x == 4 && ready) return 4;
+    if (x == other) return 5;
+    return 0;
+}
+
+i32 stopped(i32 x, bool quit) {
+    mut i32 n = 0;
+    while (n < 3) {
+        n = n + 1;
+        if (x == 1) continue;
+        if (x == 2) continue;
+        if (x == 3) continue;
+        if (x == 4) { if (quit) break; continue; }
+    }
+    return n;
+}
+
 i32 main() {
+    if (guarded(4, true, 0) != 4 || stopped(4, true) != 1) return 1;
     return chain(1) + chain(3) * 2 + either(Color::BLUE) * 100 + words("c") * 1000;
 }
 """
@@ -85,7 +108,7 @@ with tempfile.TemporaryDirectory() as folder:
     client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "djinn", "version": 1, "text": SOURCE}})
     found = client.wait_for("textDocument/publishDiagnostics", lambda p: p["uri"].lower() == uri.lower() and any(d.get("code") == "E6026" for d in p["diagnostics"]))
     hints = sorted((d for d in found["diagnostics"] if d.get("code") == "E6026"), key=lambda d: d["range"]["start"]["line"])
-    check("the three forms are reported on their first 'if'", [d["range"]["start"]["line"] for d in hints] == [3, 16, 23], hints)
+    check("the forms are reported on their first 'if'", [d["range"]["start"]["line"] for d in hints] == [3, 16, 23, 32, 44], hints)
 
     text = SOURCE
     # from the last one up, so the ranges of the others stay
@@ -97,6 +120,8 @@ with tempfile.TemporaryDirectory() as folder:
             text = apply(text, mine[0], uri)
     check("each value is a case", all(label in text for label in ["case 2: case 3:", "case Color::RED: case Color::GREEN:", "case Color::BLUE: return 1;", 'case "c": return 3;', "default: return 0;"]), text)
     check("the other 'if' stays", "if (w.length == 0)" in text, text)
+    check("a condition that is not a comparison stays", "if (x == 4 && ready) return 4;" in text and "if (x == other) return 5;" in text and "case 4 && ready" not in text, text)
+    check("a 'break' of the loop stays", "if (x == 4) { if (quit) break; continue; }" in text, text)
     check("the fixed program does the same", exit_code(SOURCE, folder, "before") == exit_code(text, folder, "after"), text)
     client.close()
 
