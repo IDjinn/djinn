@@ -45,13 +45,51 @@ struct SwitchFix {
         return false;
     }
 
-    // Takes 'subject == label' from the tokens [from, to).
-    unsafe bool term(mut i32 from, mut i32 to) {
+    // Whether [from, to) can be written after 'case': a literal, 'Type::NAME', or a name or path that ends in a
+    // capitalized one. Anything else ('A && ready', a variable) stays in its 'if'.
+    static unsafe bool is_label(Unit* u, mut i32 from, i32 to) {
+        if (to == from + 1 && (u.kind_at(from) == Tk.STRING || u.kind_at(from) == Tk.NUMBER)) {
+            return true;
+        }
+        if (to == from + 2 && u.is_punct(from, 45) && u.kind_at(from + 1) == Tk.NUMBER) {
+            return true;
+        }
+        mut bool scoped = false;
+        while (from < to && u.is_name(from)) {
+            if (from + 1 == to) {
+                i32 initial = (i32)u.text[u.tstart[u.code[from]]];
+                return scoped || (initial >= 65 && initial <= 90);
+            }
+            if (u.is_scope(from + 1)) {
+                scoped = true;
+            } else if (!u.is_punct(from + 1, 46)) {
+                return false;
+            }
+            from = from + 2;
+        }
+        return false;
+    }
+
+    // Takes the comparisons of a condition, the tokens [from, to): one, or several joined by '||'.
+    unsafe bool terms(mut i32 from, mut i32 to) {
         Unit* u = this.u;
         while (u.is_punct(from, 40) && u.match[from] == to - 1) {
             from = from + 1;
             to = to - 1;
         }
+        for (mut i32 at = from; at < to; at = at + 1) {
+            if ((u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
+                at = u.match[at];
+            } else if (u.is_punct2(at, 124, 124)) {
+                return this.terms(from, at) && this.terms(at + 1, to);
+            }
+        }
+        return this.term(from, to);
+    }
+
+    // Takes 'subject == label' from the tokens [from, to).
+    unsafe bool term(i32 from, i32 to) {
+        Unit* u = this.u;
         mut i32 equals = 0 - 1;
         for (mut i32 at = from; at < to; at = at + 1) {
             if ((u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
@@ -77,6 +115,9 @@ struct SwitchFix {
             }
             label = from;
             label_end = equals;
+        }
+        if (!SwitchFix.is_label(u, label, label_end)) {
+            return false;
         }
         for (mut i32 i = 0; i < this.label_total; i = i + 1) {
             if (SwitchFix.same_tokens(u, this.labels[i * 2], this.labels[i * 2 + 1], label, label_end)) {
@@ -104,6 +145,25 @@ struct SwitchFix {
         return 0 - 1;
     }
 
+    // Whether a 'break' in the body would leave the new 'switch' and no longer the loop around the 'if'.
+    static unsafe bool breaks(Unit* u, i32 first, i32 last) {
+        for (mut i32 at = first; at <= last; at = at + 1) {
+            if (u.is_word(at, "break")) {
+                return true;
+            }
+            if (u.is_word(at, "for") || u.is_word(at, "while") || u.is_word(at, "switch") || u.is_word(at, "do")) {
+                // its own 'break's: past the header and the braces
+                if (u.is_punct(at + 1, 40) && u.match[at + 1] >= 0) {
+                    at = u.match[at + 1];
+                }
+                if (u.is_punct(at + 1, 123) && u.match[at + 1] >= 0) {
+                    at = u.match[at + 1];
+                }
+            }
+        }
+        return false;
+    }
+
     // Reads 'if (...) body' at 'c' into the next arm. On failure the labels it took are forgotten.
     unsafe bool arm(i32 c) {
         Unit* u = this.u;
@@ -112,20 +172,9 @@ struct SwitchFix {
         }
         i32 close = u.match[c + 1];
         i32 before = this.label_total;
-        mut i32 start = c + 2;
-        for (mut i32 at = c + 2; at <= close; at = at + 1) {
-            if (at < close && (u.is_punct(at, 40) || u.is_punct(at, 91)) && u.match[at] >= 0) {
-                at = u.match[at];
-            } else if (at == close || u.is_punct2(at, 124, 124)) {
-                if (!this.term(start, at)) {
-                    this.label_total = before;
-                    return false;
-                }
-                start = at + 1;
-            }
-        }
+        bool compares = this.terms(c + 2, close);
         i32 last = SwitchFix.statement_end(u, close + 1);
-        if (last < 0) {
+        if (!compares || last < 0 || SwitchFix.breaks(u, close + 1, last)) {
             this.label_total = before;
             return false;
         }
