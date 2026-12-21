@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `E6015` and `E6016` no longer report a comparison of a value of a type parameter: an instance with `T = i32` warned on
+  the NaN test `x != x` in `std/simd/vector.djinn`. A `[Volatile]` field compared with itself is not reported either.
 - The release ships `std.djlib` (`lib/`, and `lib/debug/` for debug builds) and `djinnc` links it, so a program no longer
   compiles the std every time it is built.
 - Warnings in std files are no longer shown when the std is compiled with a program.
