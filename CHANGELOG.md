@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `E6015` and `E6016` no longer report a comparison of a value of a type parameter: an instance with `T = i32` warned on
+  the NaN test `x != x` in `std/simd/vector.djinn`. A `[Volatile]` field compared with itself is not reported either.
 - The `uri` and `path_decode` fuzzers exited at startup on an invalid escape in `fuzz/dicts/uri.dict`; CI now starts every
   target with its dictionary.
 - djinnc no longer segfaults on a pointer type written before `(`, `.` or `::`, such as `Box<i32>*.x`; it reports a
