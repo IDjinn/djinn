@@ -71,4 +71,23 @@ check fixes --diagnostics-format=json
 grep -q '"line":2,"column":12,"length":11' "$out/fixes.log" || fail "the whole operation should be covered" fixes
 grep -q '"old":"","text":"(i32w)"' "$out/fixes.log" || fail "a parenthesized operand takes the cast as it is" fixes
 
+cat > "$out/colons.djinn" <<'SOURCE'
+struct Meter {
+    i32 value;
+
+    public static Meter of(i32 value) {
+        return { .value = value };
+    }
+}
+
+i32 use() {
+    Meter m = Meter::of(1);
+    return m.value + Meter::missing();
+}
+SOURCE
+check colons
+grep -q "'of' is a static method, call it with '.' instead of '::': 'Meter.of'" "$out/colons.log" || fail "'::' on a static method should suggest '.'" colons
+grep -q "function 'Meter::missing' is not declared" "$out/colons.log" || fail "an unknown method gets no suggestion" colons
+grep -q "E3053" "$out/colons.log" && fail "the suggested call should not report a type mismatch too" colons
+
 echo "PASS spans"
