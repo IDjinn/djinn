@@ -114,6 +114,19 @@ impl SemanticAnalyzer {
         return symbols.primitive_owner(aliased);
     }
 
+    void add_constant(StructInfo* owner, Node* member) {
+        U32Map* constant_map = owner.constant_map;
+        PointerList*? constants = owner.constants;
+        constant_map.put(member.name(), (u32)constants!.length);
+        constants!.push((ptr)member);
+        if (owner.constant_scopes == null) {
+            owner.constant_scopes = U32Map.create(Memory.arena(), 8);
+        }
+        U32Map* scopes = owner.constant_scopes!;
+        scopes.put(member.name(), this.scope);
+        member.set_value_type(this.resolve(member.type(), member));
+    }
+
     void collect_impl(Node* declaration) {
         StructInfo*? owner = this.impl_target(declaration);
         if (owner == null) {
@@ -128,16 +141,7 @@ impl SemanticAnalyzer {
             if (member.kind() == NodeKind::FUNCTION) {
                 this.collect_function(member, false, owner);
             } else if (member.kind() == NodeKind::FIELD_DECL && member.first() != null) {
-                U32Map* constant_map = owner.constant_map;
-                PointerList*? constants = owner.constants;
-                constant_map.put(member.name(), (u32)constants!.length);
-                constants!.push((ptr)member);
-                if (owner.constant_scopes == null) {
-                    owner.constant_scopes = U32Map.create(Memory.arena(), 8);
-                }
-                U32Map* scopes = owner.constant_scopes!;
-                scopes.put(member.name(), this.scope);
-                member.set_value_type(this.resolve(member.type(), member));
+                this.add_constant(owner, member);
             } else if (member.kind() != NodeKind::PARAMETER) {
                 this.error_code(member, DiagnosticErrors.INVALID_IMPL, "an impl block can only contain methods and constants");
             }
@@ -242,47 +246,27 @@ impl SemanticAnalyzer {
             return;
         }
         Node*? declaration = contract.node;
-        mut U32Map*? interface_bindings = null;
-        GenericParams*? params = declaration!.generics();
-        if (params != null) {
-            PointerList*? given = reference.args;
-            if (given == null) {
-                interface_bindings = U32Map.create(Memory.arena(), 8);
-                IdList* parameter_names = params.names;
-                for (mut i32 a = 0; a < params.count(); a = a + 1) {
-                    interface_bindings.put(parameter_names.get(a), owner.type_id);
-                }
-            } else {
-                if (given.length != params.count()) {
-                    this.error_code(at, DiagnosticErrors.TYPE_ARGUMENT_COUNT, "wrong number of interface type arguments");
-                    return;
-                }
-                interface_bindings = U32Map.create(Memory.arena(), 8);
-                IdList* names = params.names;
-                for (mut i32 a = 0; a < given.length; a = a + 1) {
-                    interface_bindings.put(names.get(a), this.resolve((TypeRef*?)given.get(a), at));
-                    u32 mode = symbols.mode_of((TypeRef*?)given.get(a), symbols.bindings);
-                    interface_bindings.put(SymbolTable.mode_key(names.get(a)), mode);
-                }
-            }
-        } else if (reference.args != null) {
-            this.error_code(at, DiagnosticErrors.UNKNOWN_INTERFACE, "interface is not generic");
+        if (at == this.bound_site && this.base_type_implements(owner, contract)) {
             return;
         }
+        if (!this.accepts_interface_arguments(declaration!, reference, at)) {
+            return;
+        }
+        U32Map* interface_bindings = this.interface_bindings(declaration!, reference, owner, at);
         U32Map*? saved_bindings = symbols.bindings;
         symbols.bindings = interface_bindings;
         u32 saved = this.scope;
         this.scope = contract.namespace_id;
         for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
             Node*? member = declaration!.child(i)!;
-            if (member.kind() == NodeKind::FIELD_DECL) {
+            if (member.kind() == NodeKind::FIELD_DECL && member.first() == null) {
                 FieldInfo*? field = symbols.find_field(owner, member.name());
                 if (field == null) {
                     this.conformance_error(at, owner, contract, "missing field", member.text());
                 } else if (field.type != this.resolve(member.type(), member)) {
                     this.conformance_error(at, owner, contract, "mismatched type of field", member.text());
                 }
-            } else if (member.kind() == NodeKind::FUNCTION) {
+            } else if (member.kind() == NodeKind::FUNCTION && !this.is_built_in(owner, member)) {
                 FunctionInfo*? method = symbols.find_method(owner, member.name());
                 if (method == null) {
                     this.conformance_error(at, owner, contract, "missing method", member.text());
@@ -309,6 +293,7 @@ impl SemanticAnalyzer {
                 }
             }
         }
+        this.check_base_interfaces(owner, contract, at);
         this.scope = saved;
         symbols.bindings = saved_bindings;
         if (owner.contracts == null) {
@@ -358,6 +343,9 @@ impl SemanticAnalyzer {
             this.conformance_error(at, owner, contract, "method must be 'consteval':", required.text());
         } else if (wanted == FunctionModifier.CONSTEXPR && given == 0) {
             this.conformance_error(at, owner, contract, "method must be 'constexpr' or 'consteval':", required.text());
+        }
+        if (required.first() != null) {
+            return;
         }
         Node* declared = this.template_member(owner, implementation);
         PointerList* attributes = Attributes.of(required);

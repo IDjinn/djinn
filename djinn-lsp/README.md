@@ -47,6 +47,10 @@ i32 scale(Square shape, i32 factor) { ... }
 
 The code lives in `src/docs/`. The compiler treats these comments as ordinary ones: it neither checks them nor writes a documentation file.
 
+## The language itself
+
+Go to definition, hover and completion also work on what no program declares: the numbers (`i32` goes to `struct i32 : IIntegral;` in `std/types`), and the intrinsics (`sizeof`, `float_bits`) and names of `type_trait`, whose documented declarations are in `runtime/declarations`. A type also shows the members it gets from its interfaces.
+
 ## For agents
 
 The same diagnostics from the command line, with the least text (`DJINNC` or `djinn.compilerPath` finds the compiler; the project is found from the file):

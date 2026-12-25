@@ -1,0 +1,176 @@
+namespace std::types;
+
+// The 32-bit tag of a string: 4 flag bits, then a 28-bit cached hash (0 = not computed yet).
+// The layout is fixed: the compiler builds literals with bits = 1 (STATIC), and the core runtime's string frees its bytes
+// exactly when bit 0 is clear. A heap string is bits = 0.
+//   bit 0 STATIC    the bytes live in the binary (a literal): never freed
+//   bit 1 INTERNED  the bytes belong to an interner: never freed
+//   bit 2 ASCII     every byte is below 128 (set only when known)
+//   bit 3           reserved
+/// <summary>Holds information about a text, such as whether it is a literal.</summary>
+struct StringMeta {
+    /// <summary>The flags and the hash code.</summary>
+    u32 bits;
+
+    /// <summary>The text is a literal.</summary>
+    public const u32 STATIC = 1;
+    /// <summary>The text is interned.</summary>
+    public const u32 INTERNED = 2;
+    /// <summary>The text has only ASCII characters.</summary>
+    public const u32 ASCII = 4;
+    /// <summary>The bits used by the flags.</summary>
+    public const u32 FLAGS_MASK = 15;
+    /// <summary>The position of the hash code.</summary>
+    public const u32 HASH_SHIFT = 4;
+
+    /// <summary>Creates the information of a text allocated at run time.</summary>
+    [ForceInline] public static constexpr StringMeta heap() {
+        return { .bits = 0 };
+    }
+
+    /// <summary>Creates the information of a literal.</summary>
+    [ForceInline] public static constexpr StringMeta literal() {
+        return { .bits = StringMeta.STATIC };
+    }
+
+    /// <summary>Creates the information of a text from its flags.</summary>
+    /// <param name="flags">The flags to set.</param>
+    [ForceInline] public static constexpr StringMeta of_flags(u32 flags) {
+        return { .bits = flags & StringMeta.FLAGS_MASK };
+    }
+
+    /// <summary>Indicates whether the text is a literal.</summary>
+    [ForceInline] public constexpr bool is_static() {
+        return (this.bits & StringMeta.STATIC) != 0;
+    }
+
+    /// <summary>Indicates whether the text is interned.</summary>
+    [ForceInline] public constexpr bool is_interned() {
+        return (this.bits & StringMeta.INTERNED) != 0;
+    }
+
+    /// <summary>Indicates whether the text is known to have only ASCII characters.</summary>
+    [ForceInline] public constexpr bool is_ascii() {
+        return (this.bits & StringMeta.ASCII) != 0;
+    }
+
+    /// <summary>Indicates whether the text was allocated at run time.</summary>
+    [ForceInline] public constexpr bool is_owned() {
+        return (this.bits & (StringMeta.STATIC | StringMeta.INTERNED)) == 0;
+    }
+
+    /// <summary>Gets the stored hash code, or 0 when there is none.</summary>
+    [ForceInline] public constexpr u32 hash() {
+        return this.bits >> StringMeta.HASH_SHIFT;
+    }
+
+    /// <summary>Creates a copy with another hash code.</summary>
+    /// <param name="hash">The hash code to store.</param>
+    [ForceInline] public constexpr StringMeta with_hash(u32 hash) {
+        return { .bits = (this.bits & StringMeta.FLAGS_MASK) | (hash << StringMeta.HASH_SHIFT) };
+    }
+}
+
+/// <summary>Represents text.</summary>
+/// <remarks>A <see cref="string"/> never changes: the methods that modify it return a new one.</remarks>
+/// <example>
+/// <code>
+/// string full = "Ana" + " " + "Lima";
+/// </code>
+/// </example>
+/// <seealso href="https://www.rfc-editor.org/rfc/rfc3629">RFC 3629: UTF-8</seealso>
+struct string : Disposable {
+    /// <summary>A pointer to the first byte.</summary>
+    ptr<i8> data;
+    /// <summary>The length of the text, in bytes.</summary>
+    size length;
+    /// <summary>Information about the text.</summary>
+    StringMeta meta;
+
+    /// <summary>Releases the memory of the text. It is called automatically.</summary>
+    public void disposable() {
+        if (this.meta.is_owned()) {
+            __djinn_free(this.data);
+        }
+    }
+
+    /// <summary>The empty text.</summary>
+    public const string Empty = "";
+
+    /// <summary>Indicates whether the text is a literal.</summary>
+    public bool is_static() {
+        return this.meta.is_static();
+    }
+
+    /// <summary>Indicates whether the text is empty.</summary>
+    public bool is_empty() {
+        return this.length == 0u;
+    }
+
+    /// <summary>Gets a pointer to the first byte.</summary>
+    public ptr<i8> ptr() {
+        return this.data;
+    }
+
+    /// <summary>Gets the byte at an index.</summary>
+    [ForceInline] operator get[](string text, size index) -> i8 {
+        bounds_check(index, text.length);
+        unsafe {
+            return text.data[index];
+        }
+    }
+
+    /// <summary>Copies the text to a new C string, which the caller must free.</summary>
+    public unsafe i8* toCString() {
+        i8* copy = __djinn_alloc((u64)this.length + 1);
+        memcpy(copy, this.data, this.length);
+        copy[this.length] = 0;
+        return copy;
+    }
+
+    /// <summary>Gets the length of the text, in bytes.</summary>
+    public i32 length() {
+        return (i32)this.length;
+    }
+}
+
+// Two texts whose cached hashes (the literals carry one in StringMeta) are both known and differ are not equal.
+/// <summary>Determines whether two texts are known to be different by their hash codes.</summary>
+[ForceInline] bool cachedHashesDiffer(StringMeta left, StringMeta right) {
+    u32 leftHash = left.hash();
+    u32 rightHash = right.hash();
+    return leftHash != 0 && rightHash != 0 && leftHash != rightHash;
+}
+
+/// <summary>Determines whether two texts are equal.</summary>
+[ForceInline] bool textEquals(ptr<i8> left, ptr<i8> right, u32 leftLength, u32 rightLength) {
+    if (leftLength != rightLength) {
+        return false;
+    }
+    if (left == right || leftLength == 0) {
+        return true;
+    }
+    unsafe {
+        return memcmp(left, right, (size_long)leftLength) == 0;
+    }
+}
+
+impl Equatable for string {
+    /// <summary>Determines whether two texts are equal.</summary>
+    operator ==(string left, string right) -> bool {
+        if (cachedHashesDiffer(left.meta, right.meta)) {
+            return false;
+        }
+        return textEquals(left.data, right.data, left.length, right.length);
+    }
+
+    /// <summary>Determines whether a text is made of a single given character.</summary>
+    operator ==(char left, string right) -> bool {
+        return charEqualsText(left, right.data, right.length);
+    }
+
+    /// <summary>Determines whether a text is made of a single given character.</summary>
+    operator ==(string left, char right) -> bool {
+        return charEqualsText(right, left.data, left.length);
+    }
+}

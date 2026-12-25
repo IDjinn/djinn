@@ -50,10 +50,95 @@ struct Resolve {
     }
 
     public static unsafe bool belongs_to(Sym* sym, ptr<i8> type_name) {
-        return sym.parent != null && sym.parent.is_container() && Strings.same(sym.parent.name, type_name);
+        return sym.parent != null && sym.parent.is_container() && sym.parent.declares_for(type_name);
+    }
+
+    // The interfaces that a type has, directly or through another interface.
+    public static unsafe PointerList* contracts_of(ptr<i8> type_name) {
+        PointerList* found = PointerList.create();
+        Resolve.add_contracts(type_name, found);
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            Resolve.add_contracts((ptr<i8>)found.get(i), found);
+        }
+        return found;
+    }
+
+    static unsafe void add_contracts(ptr<i8> type_name, PointerList* found) {
+        PointerList* list = Workspace.find(type_name);
+        if (list == null) {
+            return;
+        }
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            Sym* sym = (Sym*)list.get(i);
+            if (!sym.is_container() || sym.contracts == null) {
+                continue;
+            }
+            for (mut i32 c = 0; c < sym.contracts.length; c = c + 1) {
+                ptr<i8> contract = (ptr<i8>)sym.contracts.get(c);
+                if (!found.contains_string(contract)) {
+                    found.push((ptr)contract);
+                }
+            }
+        }
+    }
+
+    // 'i32w' and 'i32n' have the members of 'i32'.
+    public static unsafe ptr<i8> without_suffixes(ptr<i8> name) {
+        i32 length = strlen(name);
+        if (!Words.is_number_type(name, 0, length)) {
+            return name;
+        }
+        mut i32 end = length;
+        while (end > 0 && !Strings.is_digit((char)name[end - 1]) && !(end == 4 && Strings.starts_with(name, 0, length, "nint"))) {
+            end = end - 1;
+        }
+        return Strings.duplicate(name, end);
+    }
+
+    // What the compiler itself declares ('sizeof', 'float_bits'), documented in runtime/declarations.
+    static unsafe Sym* intrinsic(ptr<i8> name) {
+        PointerList* list = Workspace.find(name);
+        if (list == null) {
+            return (Sym*)0;
+        }
+        for (mut i32 i = 0; i < list.length; i = i + 1) {
+            Sym* sym = (Sym*)list.get(i);
+            if (sym.is_callable() && sym.unit.declarations) {
+                return sym;
+            }
+        }
+        return (Sym*)0;
+    }
+
+    // The second argument of 'type_trait(T, integer)'.
+    static unsafe bool is_trait_name(Unit* u, i32 c) {
+        if (!u.is_punct(c + 1, 41) || !u.is_punct(c - 1, 44)) {
+            return false;
+        }
+        i32 open = u.match[c + 1];
+        return open > 0 && u.is_word(open - 1, "type_trait");
     }
 
     public static unsafe Sym* member(ptr<i8> type_name, ptr<i8> name) {
+        if (type_name == null) {
+            return (Sym*)0;
+        }
+        ptr<i8> owner = Resolve.without_suffixes(type_name);
+        Sym* own = Resolve.own_member(owner, name);
+        if (own != null) {
+            return own;
+        }
+        PointerList* contracts = Resolve.contracts_of(owner);
+        for (mut i32 i = 0; i < contracts.length; i = i + 1) {
+            Sym* inherited = Resolve.own_member((ptr<i8>)contracts.get(i), name);
+            if (inherited != null) {
+                return inherited;
+            }
+        }
+        return (Sym*)0;
+    }
+
+    static unsafe Sym* own_member(ptr<i8> type_name, ptr<i8> name) {
         if (type_name == null) {
             return (Sym*)0;
         }
@@ -212,7 +297,16 @@ struct Resolve {
         if (c < 0) {
             return (Sym*)0;
         }
+        if (Resolve.is_trait_name(u, c)) {
+            return Resolve.own_member("TypeTrait", u.token_text(raw));
+        }
         if (kind == Tk.KEYWORD) {
+            if (u.is_punct(c + 1, 40)) {
+                Sym* provided = Resolve.intrinsic(u.token_text(raw));
+                if (provided != null) {
+                    return provided;
+                }
+            }
             if (u.is_word(c, "this")) {
                 Sym* container = Resolve.enclosing_container(u, raw);
                 if (container != null) {
@@ -281,7 +375,7 @@ struct Resolve {
                 return macro_sym;
             }
         }
-        return Resolve.global_of_kind(u, name, false, 2);
+        return Resolve.global_of_kind(u, Resolve.without_suffixes(name), false, 2);
     }
 
     public static unsafe ptr<i8> type_of(Unit* u, i32 c) {
@@ -305,7 +399,10 @@ struct Resolve {
         }
         i32 kind = u.tkind[raw];
         if (kind == Tk.STRING) {
-            return "str";
+            return u.text[u.tstart[raw]] == 39 ? "char" : "str";
+        }
+        if (kind == Tk.NUMBER) {
+            return Resolve.number_type(u.token_text(raw));
         }
         if (kind != Tk.IDENT && kind != Tk.TYPE) {
             return null;
@@ -324,6 +421,17 @@ struct Resolve {
             return null;
         }
         return sym.type_name;
+    }
+
+    // The type of a literal such as '42', '0xFF' or '1.5'.
+    static unsafe ptr<i8> number_type(ptr<i8> text) {
+        bool hexadecimal = text[0] == 48 && (text[1] == 120 || text[1] == 88);
+        for (mut i32 i = 0; text[i] != 0 && !hexadecimal; i = i + 1) {
+            if (text[i] == 46 || text[i] == 101) {
+                return "f64";
+            }
+        }
+        return "i32";
     }
 
     public static unsafe PointerList* candidates(Unit* u, i32 raw) {

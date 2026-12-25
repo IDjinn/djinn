@@ -123,11 +123,20 @@ Build a variant with `Type::Variant(args)`; the type arguments of a generic unio
 ### Interface
 
 ```ebnf
-interface            = [ attributes ] "interface" IDENTIFIER [ generic_params ] "{" { interface_member } "}" ;
-interface_member     = field_decl | method_signature | operator_signature ;
-method_signature     = [ modifiers ] type IDENTIFIER [ generic_params ] "(" [ param_list ] ")" ";" ;
+interface            = [ attributes ] "interface" IDENTIFIER [ generic_params ] [ ":" type { "," type } ] "{" { interface_member } "}" ;
+interface_member     = field_decl | const_decl | method_signature | operator_signature ;
+method_signature     = [ modifiers ] type IDENTIFIER [ generic_params ] "(" [ param_list ] ")" ( ";" | "=>" expression ";" | block ) ;
 operator_signature   = type "operator" operator_symbol "(" [ param_list ] ")" ";" ;
 ```
+
+An interface can extend others (`interface IFloat<TSelf> : INumber<TSelf>`): a type that implements it implements them too.
+Extending something that is not an interface, or the interface itself, is `E3007`. A method with a body is a default: a type
+that does not write it gets it, compiled for that type. A constant (`const i32 SIDES = 4;`) works the same way, and its value
+is computed for each type, so `const i32 DOUBLE = TSelf.SIDES * 2;` sees the `SIDES` of the type that implements it.
+
+A type parameter with no argument stands for the type that implements the interface, by convention `TSelf`: `impl INumber for
+Money;` is `impl INumber<Money> for Money;`. In a default method `(TSelf)this` is the value itself, for a number, an alias
+and a struct alike; for an opaque type it stays opaque.
 
 ### Struct and Impl
 
@@ -150,7 +159,8 @@ operator_decl        = [ modifiers ] type "operator" operator_symbol "(" [ param
 operator_symbol      = "+" | "-" | "*" | "/" | "%" | "==" | "<" | "~" | "!" | "&&" | "||" | "get[]" | "set[]" ;
 modifiers            = { "public" | "private" | "static" | "unsafe" } ;
 
-impl                 = "impl" ( type | IDENTIFIER [ generic_args ] "for" type ) "{" { member } "}" ;
+impl                 = "impl" [ type { "," type } "for" ] type { "," type } ( ";" | "{" { member } "}" ) ;
+number_decl          = "struct" number_type [ ":" type { "," type } ] ( ";" | "{" { member } "}" ) ;   (* struct i32 : IIntegral; *)
 ```
 
 A field default (`str output = "build/";`) is a compile-time constant (`E3099` otherwise) of the field's type: any
@@ -165,7 +175,8 @@ such a field with flag `2` and `TypeInfoExt.defaults` points to an instance hold
 struct cannot have one yet (`E3099`).
 
 `impl T { ... }` adds methods to a struct, enum or primitive; `impl Iface for T { ... }` also declares conformance, checked
-at compile time. A big struct is typically split across files with `impl` blocks. Inside instance methods a bare field or
+at compile time. With nothing to add, `impl Iface for T;` needs no body. `struct i32 : IIntegral;` names a number of the
+language (`i8` to `u128`, `f16` to `f128`, `nint`, without an overflow suffix) and is the same as `impl IIntegral for i32;`. A big struct is typically split across files with `impl` blocks. Inside instance methods a bare field or
 property name means `this.name`. `operator` members are static.
 
 ### Function
