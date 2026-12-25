@@ -48,6 +48,7 @@
 
 - A method can be called on the constant of a number (`i32.MAX_VALUE.isOdd()`); it was error `E3002`.
 - A constant of a generic struct (`Box<i64>.SIZE`) could not be used; the compiler had no type for it.
+- `default(T)` of a number, a `bool` or a `char` can be evaluated at compile time.
 - std: `toCString` of a text of 4 GiB allocated an empty block.
 - libs/win32: the library builds again; it used the earlier `Spectre.writeNumber`.
 - A constant in the body or `impl` of an opaque type (or of a primitive) inside a namespace can name a type of that
