@@ -8,6 +8,8 @@
 #include "io_http.c"
 #include "diagnostics.c"
 #include "threads.c"
+#include "locals.c"
+#include "affinity.c"
 #include "console.c"
 #include "filesystem.c"
 #include "process.c"

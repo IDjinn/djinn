@@ -12,7 +12,8 @@ public extern "C" {
 // Expands "{n}" and "{}" placeholders of a format into a caller-owned buffer. "{n}" takes argument n; "{}" takes the
 // argument after the one the previous "{}" took, counting from 0, whatever "{n}" placeholders come between them. fill() stops whenever the buffer should be
 // handed to the output (full, or at a newline when lines are flushed), so one formatter serves blocking writes,
-// asynchronous writes and in-memory formatting.
+// asynchronous writes and in-memory formatting. Braces around anything but an index ("{name}") are text, and an index
+// without an argument gives nothing.
 struct ConsoleFormat {
     const i32 NUMBER_ROOM = 128;
 
@@ -113,42 +114,93 @@ struct ConsoleFormat {
     }
 
     unsafe void placeholder() {
-        this.position = this.position + 1u;
-        size start = this.position;
+        size start = this.position + 1u;
+        mut size end = start;
         mut u64 index = 0;
-        while (this.position < this.format.length && this.format.data[this.position] != (i8)'}') {
-            index = index * 10 + (u64)((i32)this.format.data[this.position] - (i32)'0');
-            this.position = this.position + 1u;
+        while (end < this.format.length && this.format.data[end] >= (i8)'0' && this.format.data[end] <= (i8)'9') {
+            // past the last argument the value no longer matters, and growing it more could overflow
+            if (index < (u64)this.args.length) {
+                index = index * 10 + (u64)((i32)this.format.data[end] - (i32)'0');
+            }
+            end = end + 1u;
         }
-        if (this.position == start) {
+        if (end >= this.format.length || this.format.data[end] != (i8)'}') {
+            this.buffer[this.length] = (i8)'{';
+            this.length = this.length + 1;
+            this.position = start;
+            return;
+        }
+        if (end == start) {
             index = this.nextArgument;
             this.nextArgument = this.nextArgument + 1;
         }
-        this.position = this.position + 1u;
+        this.position = end + 1u;
         if (index < (u64)this.args.length) {
             this.value(this.args.data[index]);
         }
     }
 
     unsafe void value(object arg) {
+        if (arg.type == null || arg.data == null) {
+            this.text("null", 4u);
+            return;
+        }
         TypeInfo* info = arg.type;
         i32 kind = (i32)info.kind;
         i8* out = this.buffer + this.length;
+        if (info.size == 16 && (kind == 0 || kind == 4)) {
+            this.wideValue(kind == 0, arg.data);
+            return;
+        }
         switch (kind) {
             case 0: this.length = this.length + (i32)Numbers.format_i64(out, ConsoleFormat.signedOf(info.size, arg.data));
             case 4: this.unsignedValue(info, arg.data);
             case 1:
                 if (info.size == 4) {
                     this.length = this.length + __djinn_format_f64(out, (f64)*(f32*)arg.data, 1);
+                } else if (info.size != 8) {
+                    this.text(info.name, (u32)strlen(info.name));
                 } else {
                     this.length = this.length + __djinn_format_f64(out, *(f64*)arg.data, 0);
                 }
             case 2:
-                i8* text = *(i8**)arg.data;
-                this.text(text, (u32)strlen(text));
+                this.pointerValue(info, *(i8**)arg.data);
             case 5: case 6: this.text(*(i8**)arg.data, *(u32*)((i8*)arg.data + 8));
             default: this.text(info.name, (u32)strlen(info.name));
         }
+    }
+
+    // Only a pointer to characters is text; what any other pointer points at does not end in a NUL.
+    unsafe void pointerValue(TypeInfo* info, ptr<i8> value) {
+        if (value == null) {
+            this.text("null", 4u);
+            return;
+        }
+        str name = str.fromC(info.name);
+        if (name == "i8*" || name == "cstring*") {
+            this.text((i8*)value, (u32)strlen((i8*)value));
+            return;
+        }
+        this.text("0x", 2u);
+        this.length = this.length + (i32)Numbers.format_radix(this.buffer + this.length, (u64)value, 16, false);
+    }
+
+    unsafe void wideValue(bool isSigned, void* data) {
+        mut u128 rest = *(u128*)data;
+        if (isSigned && *(i128*)data < 0) {
+            rest = (u128)(~(u128w)rest + (u128w)1);
+            this.buffer[this.length] = (i8)'-';
+            this.length = this.length + 1;
+        }
+        i8* digits = i8[40];
+        mut i32 first = 40;
+        do {
+            first = first - 1;
+            digits[first] = (i8)((i32)(rest % 10) + (i32)'0');
+            rest = rest / 10;
+        } while (rest != 0);
+        memcpy(this.buffer + this.length, digits + first, (u64)(40 - first));
+        this.length = this.length + 40 - first;
     }
 
     unsafe void unsignedValue(TypeInfo* info, void* data) {
@@ -198,16 +250,47 @@ struct Console {
     const i32 stdout = 1;
     const i32 bufferSize = 1024;
     const i32 bufSize = 8192;
+    const u64 maxWrite = 1073741824;
 
-    public static c_result error(i8* message) {
-        return (c_result)write(stderr, message, (u64)strlen(message));
+    // Writes every byte: write may take only part of them (a pipe, a terminal). Stops at an error.
+    static unsafe void writeAll(i32 descriptor, ptr<i8> data, u64 count) {
+        mut u64 done = 0;
+        while (done < count) {
+            u64 left = count - done;
+            u64 part = left > maxWrite ? maxWrite : left;
+            // the C runtime of Windows returns an int: the upper half of the i64 is not set
+            i32 written = (i32w)write(descriptor, data + (i64)done, part);
+            if (written <= 0) {
+                return;
+            }
+            done = done + (u64)written;
+        }
     }
 
-    public static c_result printf(i8* format) {
-        return printf(format);
+    public static c_result error(i8* message) {
+        if (message == null) {
+            return 0;
+        }
+        unsafe {
+            i32 length = strlen(message);
+            Console.writeAll(stderr, message, (u64)length);
+            return length;
+        }
+    }
+
+    // Writes the text as it is. It is not a C format: a '%' that came from outside must not read or write memory.
+    public static c_result printf(i8* text) {
+        unsafe {
+            i32 length = strlen(text);
+            Console.writeAll(stdout, text, (u64)length);
+            return length;
+        }
     }
 
     public static async task<i64> print(i8* message, i64 len) {
+        if (len <= (i64)0) {
+            return 0;
+        }
         void* handle = std::builtin::coro.handle();
         i64 ret = __djinn_async_write(stdout, message, len, handle);
         std::builtin::coro.suspend();
@@ -216,10 +299,11 @@ struct Console {
         return ret;
     }
 
+    // Up to bufferSize - 1 bytes of the input, always ended by a NUL. The caller frees the block with __djinn_free.
     public static async task<void*> readLine() {
         void* buffer = __djinn_alloc_zeroed((u64)bufferSize);
         void* handle = std::builtin::coro.handle();
-        i64 ret = __djinn_async_read(stdin, buffer, bufferSize, handle);
+        i64 ret = __djinn_async_read(stdin, buffer, bufferSize - 1, handle);
         std::builtin::coro.suspend();
 
         Debug.assert(ret == (i64)0, "async_read call got invalid return");
@@ -232,7 +316,7 @@ struct Console {
         while (!cursor.done()) {
             cursor.fill();
             if (cursor.length > 0) {
-                write(stdout, buffer, (u64)cursor.length);
+                Console.writeAll(stdout, buffer, (u64)cursor.length);
                 cursor.length = 0;
             }
         }
@@ -246,7 +330,7 @@ struct Console {
         while (!last) {
             last = cursor.fillLine();
             if (cursor.length > 0) {
-                write(stdout, buffer, (u64)cursor.length);
+                Console.writeAll(stdout, buffer, (u64)cursor.length);
                 cursor.length = 0;
             }
         }

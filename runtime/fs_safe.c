@@ -1354,6 +1354,7 @@ static void djfs_spin(void)
 static DWORD WINAPI djfs_worker(LPVOID unused)
 {
     (void)unused;
+    djinn_affinity_follow_loop();
     for (;;)
     {
         djfs_spin();
@@ -1425,6 +1426,7 @@ static void djfs_spin(void)
 static void* djfs_worker(void* unused)
 {
     (void)unused;
+    djinn_affinity_follow_loop();
     for (;;)
     {
         djfs_spin();
@@ -1488,6 +1490,7 @@ static INIT_ONCE djfs_iocp_once = INIT_ONCE_STATIC_INIT;
 static DWORD WINAPI djfs_iocp_thread(LPVOID unused)
 {
     (void)unused;
+    djinn_affinity_follow_loop();
     for (;;)
     {
         DWORD transferred = 0;
@@ -1605,6 +1608,7 @@ static void djfs_ring_reap(void)
 static void* djfs_ring_thread(void* unused)
 {
     (void)unused;
+    djinn_affinity_follow_loop();
     for (;;)
     {
         syscall(__NR_io_uring_enter, djfs_ring.fd, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);

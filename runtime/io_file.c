@@ -8,6 +8,44 @@ static unsigned int io_chunk(int64_t count)
 }
 #endif
 
+static int64_t write_all(int fd, const char* data, int64_t count)
+{
+    int64_t done = 0;
+    while (done < count)
+    {
+#ifdef _WIN32
+        const int64_t written = _write(fd, data + done, io_chunk(count - done));
+#else
+        const int64_t written = write(fd, data + done, (size_t)(count - done));
+        if (written < 0 && errno == EINTR) continue;
+#endif
+        if (written <= 0) return done > 0 ? done : written;
+        done += written;
+    }
+    return done;
+}
+
+// Requests run in the order they were made: two writes to the console must not swap.
+static void queue_request(djinn_io_request_t* req)
+{
+#ifdef _WIN32
+    EnterCriticalSection(&djinn_rt.file_io_mutex);
+#else
+    pthread_mutex_lock(&djinn_rt.file_io_mutex);
+#endif
+    djinn_io_request_t** last = &djinn_rt.io_pending;
+    while (*last) last = &(*last)->next;
+    req->next = NULL;
+    *last = req;
+#ifdef _WIN32
+    WakeConditionVariable(&djinn_rt.file_io_cond);
+    LeaveCriticalSection(&djinn_rt.file_io_mutex);
+#else
+    pthread_cond_signal(&djinn_rt.file_io_cond);
+    pthread_mutex_unlock(&djinn_rt.file_io_mutex);
+#endif
+}
+
 #ifdef _WIN32
 DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
 {
@@ -59,11 +97,7 @@ DWORD WINAPI djinn_file_io_thread_func(LPVOID arg)
             }
             else if (req->type == DJINN_IO_FILE_WRITE)
             {
-#ifdef _WIN32
-                req->result = _write(req->fd, req->buffer, io_chunk(req->count));
-#else
-                req->result = write(req->fd, req->buffer, (size_t)req->count);
-#endif
+                req->result = write_all(req->fd, (const char*)req->buffer, req->count);
             }
             req->completed = 1;
 
@@ -100,22 +134,7 @@ int64_t __djinn_async_read(int fd, void* buf, int64_t count, void* coro)
     // the coroutine stays off the ready queue until the I/O thread posts it: await returns only once the I/O is done
     __djinn_mark_waiting(coro);
 
-#ifdef _WIN32
-    EnterCriticalSection(&djinn_rt.file_io_mutex);
-#else
-    pthread_mutex_lock(&djinn_rt.file_io_mutex);
-#endif
-
-    req->next = djinn_rt.io_pending;
-    djinn_rt.io_pending = req;
-
-#ifdef _WIN32
-    WakeConditionVariable(&djinn_rt.file_io_cond);
-    LeaveCriticalSection(&djinn_rt.file_io_mutex);
-#else
-    pthread_cond_signal(&djinn_rt.file_io_cond);
-    pthread_mutex_unlock(&djinn_rt.file_io_mutex);
-#endif
+    queue_request(req);
 
     return 0;
 }
@@ -138,22 +157,7 @@ int64_t __djinn_async_write(int fd, void* buf, int64_t count, void* coro)
     // the coroutine stays off the ready queue until the I/O thread posts it: await returns only once the I/O is done
     __djinn_mark_waiting(coro);
 
-#ifdef _WIN32
-    EnterCriticalSection(&djinn_rt.file_io_mutex);
-#else
-    pthread_mutex_lock(&djinn_rt.file_io_mutex);
-#endif
-
-    req->next = djinn_rt.io_pending;
-    djinn_rt.io_pending = req;
-
-#ifdef _WIN32
-    WakeConditionVariable(&djinn_rt.file_io_cond);
-    LeaveCriticalSection(&djinn_rt.file_io_mutex);
-#else
-    pthread_cond_signal(&djinn_rt.file_io_cond);
-    pthread_mutex_unlock(&djinn_rt.file_io_mutex);
-#endif
+    queue_request(req);
 
     return 0;
 }

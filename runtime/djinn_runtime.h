@@ -205,10 +205,13 @@ typedef struct
     _Atomic int running; // read by the I/O threads while the main thread shuts the runtime down
 } djinn_runtime_t;
 
+typedef struct djinn_context djinn_context_t;
+
 typedef struct
 {
     void* handle;
     void* parent;
+    djinn_context_t* context; // its AsyncLocal values while it is suspended
     int waiting;
 } djinn_coro_entry_t;
 
@@ -390,6 +393,20 @@ extern void __djinn_coro_resume(void* handle);
 extern int __djinn_coro_done(void* handle);
 extern void __djinn_coro_destroy(void* handle);
 extern void* __djinn_coro_promise(void* handle, int align);
+
+int64_t __djinn_local_key(int64_t* key);
+int32_t __djinn_thread_local_get(int64_t key, void* value, int32_t size);
+void __djinn_thread_local_set(int64_t key, const void* value, int32_t size);
+int32_t __djinn_async_local_get(int64_t key, void* value, int32_t size);
+void __djinn_async_local_set(int64_t key, const void* value, int32_t size);
+
+int64_t __djinn_affinity_pin(int64_t affinity);
+int64_t __djinn_affinity_set_task(int64_t affinity);
+int64_t __djinn_affinity_of_task(void);
+int64_t __djinn_affinity_of_thread(void);
+int32_t __djinn_cpu_current(void);
+int32_t __djinn_numa_node_of(int32_t cpu);
+int32_t __djinn_numa_node_count(void);
 
 void __djinn_spawn(void* coro_handle);
 void __djinn_runtime_ensure(void);

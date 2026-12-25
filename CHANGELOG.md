@@ -9,6 +9,12 @@
 - std: `ByteSize` has the constants `Zero`, `KiB`, `MiB`, `GiB` (1024) and `KIB`, `MIB`, `GIB` (1000), and `*` and `/`
   by an `i64`.
 - std: `Console.writeLine` and `Console.writeLineSync`, `write` and `writeSync` with a newline at the end.
+- std: `ThreadLocal<T>` and `AsyncLocal<T>`, one value per thread and one per task. A task keeps its own from one
+  suspension to the next and passes it to the tasks it starts and to its background work.
+- std: `CpuAffinity` pins a thread to a CPU or a NUMA node. Pinned from `main` it keeps every task on that CPU or node,
+  and background work stays on the same node; `use_for_task` chooses another place for the background work of a task. The
+  environment variable `DJINN_AFFINITY` (`cpu:N`, `node:N`) pins the event loop without a change in the program.
+- A global can be initialized with a `constexpr` constructor or function, a struct or an array.
 
 ### Changed
 
@@ -17,6 +23,9 @@
 - The value of a constant of a struct or an `impl` is checked against the declared type, as a global's is: an opaque
   constant written as its base (`const Size ONE = (i64)1;`) is now error `E3095`.
 - A cast from a number or a pointer to a struct (`(Point)(i64)0`) is error `E3073`; it compiled before.
+- std: `Spectre.writeText`, `writeNumber`, `writeParam` and `writeRgb` take a `SpectreBuffer`, which knows its size, and
+  `Spectre.readKey` returns `Spectre.KEY_CLOSED` when the input ended.
+- std: `Console.printf` writes its text as it is; `%` was read as a C format.
 
 ### Fixed
 
@@ -26,6 +35,15 @@
   which crashed an optimized build and picked up later changes to a string.
 - runtime: `await Console.write`, `Console.print` and `Console.readLine` wait for the I/O to finish. They returned at once,
   so a `main` that ended right after could print nothing.
+- The variadic arguments of an async function live as long as its task. They were on the caller's stack, so a task read
+  garbage or crashed after a suspension or a `spawn` (IDjinn/djinn#358). The same for a local reached through a pointer
+  in a struct passed to an `await`.
+- A global struct or array crashed the compiler, and a method that changed a field of an immutable one crashed the program.
+- std: Spectre no longer writes past its buffers with long texts, wide bars, deep trees or large tables, no longer divides
+  by zero, and its prompts end when the input is closed.
+- std: `Console` formats a null pointer, a pointer, a 128-bit number and a malformed placeholder without reading invalid
+  memory, `readLine` always ends its buffer, and a write the system accepted in part is completed.
+- runtime: concurrent file and console writes run in the order they were started; they ran in reverse.
 
 ## [0.15.5] - 2026-12-21
 

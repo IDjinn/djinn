@@ -5,7 +5,9 @@ static DWORD WINAPI djinn_thread_entry(LPVOID arg)
 {
     djinn_thread_t* t = (djinn_thread_t*)arg;
     t->alive = 1;
+    djinn_affinity_follow_loop();
     t->func(t->arg);
+    djinn_locals_thread_end();
     t->alive = 0;
     return 0;
 }
@@ -14,7 +16,9 @@ static void* djinn_thread_entry(void* arg)
 {
     djinn_thread_t* t = (djinn_thread_t*)arg;
     t->alive = 1;
+    djinn_affinity_follow_loop();
     t->func(t->arg);
+    djinn_locals_thread_end();
     t->alive = 0;
     return NULL;
 }
