@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- std: `Console.writeLine` and `Console.writeLineSync`, `write` and `writeSync` with a newline at the end.
+
+### Fixed
+
+- std: `Console.write` formats its text when it is called. The task read the arguments after the caller had moved on,
+  which crashed an optimized build and picked up later changes to a string.
+- runtime: `await Console.write`, `Console.print` and `Console.readLine` wait for the I/O to finish. They returned at once,
+  so a `main` that ended right after could print nothing.
+
 ## [0.15.5] - 2026-12-21
 
 ### Changed

@@ -97,6 +97,9 @@ int64_t __djinn_async_read(int fd, void* buf, int64_t count, void* coro)
     req->count = count;
     req->waiting_coro = coro;
 
+    // the coroutine stays off the ready queue until the I/O thread posts it: await returns only once the I/O is done
+    __djinn_mark_waiting(coro);
+
 #ifdef _WIN32
     EnterCriticalSection(&djinn_rt.file_io_mutex);
 #else
@@ -131,6 +134,9 @@ int64_t __djinn_async_write(int fd, void* buf, int64_t count, void* coro)
     req->buffer = buf;
     req->count = count;
     req->waiting_coro = coro;
+
+    // the coroutine stays off the ready queue until the I/O thread posts it: await returns only once the I/O is done
+    __djinn_mark_waiting(coro);
 
 #ifdef _WIN32
     EnterCriticalSection(&djinn_rt.file_io_mutex);

@@ -53,7 +53,7 @@ struct ConsoleFormat {
                 return;
             }
             i8 current = this.format.data[this.position];
-            if (current == 123) {
+            if (current == (i8)'{') {
                 if (this.capacity - this.length < NUMBER_ROOM) {
                     return;
                 }
@@ -70,11 +70,11 @@ struct ConsoleFormat {
                 mut bool endOfLine = false;
                 while (run < left && !endOfLine) {
                     i8 next = this.format.data[this.position + run];
-                    if (next == 123) {
+                    if (next == (i8)'{') {
                         break;
                     }
                     run = run + 1u;
-                    endOfLine = next == 10 && this.lineFlush;
+                    endOfLine = next == (i8)'\n' && this.lineFlush;
                 }
                 if (run == 0u) {
                     return;
@@ -87,6 +87,17 @@ struct ConsoleFormat {
                 }
             }
         }
+    }
+
+    // fill() for a line: puts a newline after the last of the output; true once it is in the buffer.
+    public unsafe bool fillLine() {
+        this.fill();
+        if (!this.done() || this.length >= this.capacity) {
+            return false;
+        }
+        this.buffer[this.length] = (i8)'\n';
+        this.length = this.length + 1;
+        return true;
     }
 
     unsafe bool copyPending() {
@@ -105,8 +116,8 @@ struct ConsoleFormat {
         this.position = this.position + 1u;
         size start = this.position;
         mut u64 index = 0;
-        while (this.position < this.format.length && this.format.data[this.position] != 125) {
-            index = index * 10 + (u64)((i32)this.format.data[this.position] - 48);
+        while (this.position < this.format.length && this.format.data[this.position] != (i8)'}') {
+            index = index * 10 + (u64)((i32)this.format.data[this.position] - (i32)'0');
             this.position = this.position + 1u;
         }
         if (this.position == start) {
@@ -227,7 +238,26 @@ struct Console {
         }
     }
 
+    // writeSync with a newline at the end, in the same write as the text.
+    public static unsafe void writeLineSync(str format, ...args) {
+        i8* buffer = i8[bufSize];
+        mut ConsoleFormat cursor = ConsoleFormat(format, args, buffer, bufSize, true);
+        mut bool last = false;
+        while (!last) {
+            last = cursor.fillLine();
+            if (cursor.length > 0) {
+                write(stdout, buffer, (u64)cursor.length);
+                cursor.length = 0;
+            }
+        }
+    }
+
     public static unsafe str format(str format, ...args) {
+        return Console.render(format, args, false);
+    }
+
+    // The whole text of a format in a heap block of its own, NUL terminated; line adds a newline to it.
+    static unsafe str render(str format, arr<object> args, bool line) {
         // Short formats get a short buffer (the text plus room for one number per placeholder run); it doubles when needed.
         mut i32 capacity = (i32)format.length + 2 * ConsoleFormat.NUMBER_ROOM;
         if (capacity > bufSize) {
@@ -244,23 +274,35 @@ struct Console {
             cursor.fill();
         }
         // Shrink to the exact size plus the NUL, so a short result does not keep a large buffer.
-        buffer = (i8*)__djinn_realloc(buffer, (u64)cursor.length + 1);
-        buffer[cursor.length] = 0;
-        return { .data = buffer, .length = (u32)cursor.length };
+        mut i32 length = cursor.length;
+        buffer = (i8*)__djinn_realloc(buffer, (u64)length + 2);
+        if (line) {
+            buffer[length] = (i8)'\n';
+            length = length + 1;
+        }
+        buffer[length] = 0;
+        return { .data = buffer, .length = (u32)length };
     }
 
-    public static unsafe async task<i64> write(str format, ...args) {
-        i8* buffer = i8[bufSize];
-        void* handle = std::builtin::coro.handle();
-        mut ConsoleFormat cursor = ConsoleFormat(format, args, buffer, bufSize, true);
-        while (!cursor.done()) {
-            cursor.fill();
-            if (cursor.length > 0) {
-                __djinn_async_write(stdout, buffer, (i64)cursor.length, handle);
-                std::builtin::coro.suspend();
-                cursor.length = 0;
-            }
+    // The text is formatted here, in the caller: a task runs after its caller has moved on, when the arguments on the
+    // caller's stack are gone and the strings may have changed. The task owns the formatted copy.
+    public static unsafe task<i64> write(str format, ...args) {
+        return Console.__writeOwned(Console.render(format, args, false));
+    }
+
+    // write with a newline at the end, in the same write as the text.
+    public static unsafe task<i64> writeLine(str format, ...args) {
+        return Console.__writeOwned(Console.render(format, args, true));
+    }
+
+    // Writes a text made by render and releases it.
+    static unsafe async task<i64> __writeOwned(str text) {
+        if (text.length > 0u) {
+            void* handle = std::builtin::coro.handle();
+            __djinn_async_write(stdout, text.data, (i64)text.length, handle);
+            std::builtin::coro.suspend();
         }
+        __djinn_free(text.data);
         return 0;
     }
 }
