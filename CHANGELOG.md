@@ -12,6 +12,8 @@
 
 ### Changed
 
+- std: `Spectre.bufSize` is now `Spectre.bufferSize`; the markup tags and `:name:` emojis are the enums `SpectreTag`
+  and `SpectreEmojiCode`. The output is unchanged.
 - The value of a constant of a struct or an `impl` is checked against the declared type, as a global's is: an opaque
   constant written as its base (`const Size ONE = (i64)1;`) is now error `E3095`.
 - A cast from a number or a pointer to a struct (`(Point)(i64)0`) is error `E3073`; it compiled before.
