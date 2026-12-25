@@ -4,10 +4,22 @@
 
 ### Added
 
+- `E3095` (opaque type converted without a cast) comes with a quick fix that writes the cast to the wanted type, and
+  replaces a cast that names the wrong one (`(ByteS)this` becomes `(i64)this`).
+- std: `ByteSize` has the constants `Zero`, `KiB`, `MiB`, `GiB` (1024) and `KIB`, `MIB`, `GIB` (1000), and `*` and `/`
+  by an `i64`.
 - std: `Console.writeLine` and `Console.writeLineSync`, `write` and `writeSync` with a newline at the end.
+
+### Changed
+
+- The value of a constant of a struct or an `impl` is checked against the declared type, as a global's is: an opaque
+  constant written as its base (`const Size ONE = (i64)1;`) is now error `E3095`.
+- A cast from a number or a pointer to a struct (`(Point)(i64)0`) is error `E3073`; it compiled before.
 
 ### Fixed
 
+- A constant in the body or `impl` of an opaque type (or of a primitive) inside a namespace can name a type of that
+  namespace without qualifying it; it was error `E3001`, unknown type.
 - std: `Console.write` formats its text when it is called. The task read the arguments after the caller had moved on,
   which crashed an optimized build and picked up later changes to a string.
 - runtime: `await Console.write`, `Console.print` and `Console.readLine` wait for the I/O to finish. They returned at once,
