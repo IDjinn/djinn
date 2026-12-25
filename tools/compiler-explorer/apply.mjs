@@ -47,7 +47,7 @@ patch(
     },
 `,
 );
-patch('types/languages.interfaces.ts', "'djinn'", "    | 'zig';", "    | 'djinn'\n");
+patch('types/languages.interfaces.ts', "'djinn'", "    | 'zig'", "    | 'djinn'\n");
 patch('lib/compilers/_all.ts', 'DjinnCompiler', "export {ZigCompiler}", "export {DjinnCompiler} from './djinn.js';\n");
 patch('static/modes/_all.ts', 'djinn-mode', "import './zig-mode';", "import './djinn-mode';\n");
 const astView = path.join(ceDir, 'static/panes/ast-view.ts');
