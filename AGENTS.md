@@ -233,9 +233,13 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
 `djinnc/STD_ROADMAP.md`). `import` makes a namespace visible; `struct size : u32;` is a type alias; the std's
 `str`/`string`/`arr`/`object`/`TypeInfo` replace the core's when `--std` is used.
 
-- `types/types.djinn` — core types (size, bool, str, immutable string with a static flag, `arr<T>`, `optional<T>`,
-  `result<T,E>`, `TypeInfo`, `object`), primitive impl blocks (Hashable, constants), string operators;
+- `types/` — `types.djinn` (size, bool, `optional<T>`, `result<T,E>`, `object`), `str.djinn`, `string.djinn` (immutable
+  string with a static flag), `text_methods.djinn` (methods and operators of both), `characters.djinn`, `arr.djinn` (`arr<T>`),
+  `numbers.djinn` (`INumber`, `ISigned`, `IIntegral`, `IFloat`), `integers.djinn` and `floats.djinn` (`struct i32 : IIntegral;`),
+  `sizes.djinn` (opaque `Bits` and `Bytes`), `reflection.djinn` (`TypeInfo`, `TypeInfoKind`), `traits.djinn`;
   `types/text_hash.djinn` — word-at-a-time string hash
+- `runtime/declarations/` — the intrinsics and traits of the compiler as documented declarations. Only the language server
+  reads them; a new intrinsic or trait gets its entry there
 - `types/constraints.djinn` — interfaces (Hashable, Comparable, Equatable, Addition, Serializable, Disposable, Cloneable)
 - `collections/` — `array<T>` (push, get, set, reserve, destroy), `map<Key, Value>` hash map, `range` (start, end, step,
   bounds; length(), contains(), is_empty()), `slice`, `sorting` (`Sorting.sort`/`binary_search` on `slice<T>`), `set`,

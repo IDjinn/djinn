@@ -158,6 +158,12 @@ impl Parser {
             owner.add(operator_node);
             return;
         }
+        if (compile_time == 0 && this.match(TokenKind::CONST)) {
+            this.generic_depth = this.generic_depth + 1;
+            owner.add(this.parse_constant(start));
+            this.generic_depth = this.generic_depth - 1;
+            return;
+        }
         TypeRef* type = this.parse_type();
         i32 name = this.expect(TokenKind::IDENTIFIER, "expected interface member name");
         if (this.check(TokenKind::LPAREN) || this.check(TokenKind::LESS)) {
@@ -171,7 +177,7 @@ impl Parser {
             this.expect(TokenKind::LPAREN, "expected '(' after the method name");
             this.parse_parameters(method);
             this.expect(TokenKind::RPAREN, "expected ')' after parameters");
-            this.expect(TokenKind::SEMICOLON, "expected ';' after interface method");
+            this.parse_default_body(method);
             owner.add(method);
             return;
         }
@@ -180,6 +186,18 @@ impl Parser {
         field.set_text(this.copy_of(name));
         this.expect(TokenKind::SEMICOLON, "expected ';' after interface field");
         owner.add(field);
+    }
+
+    // An interface method may have a body: the types that implement the interface without writing the method get it. The
+    // body stays in a library interface, where the types of other programs find it.
+    void parse_default_body(Node* method) {
+        if (!this.check(TokenKind::ARROW) && !this.check(TokenKind::LBRACE)) {
+            this.expect(TokenKind::SEMICOLON, "expected ';' or a default body after interface method");
+            return;
+        }
+        this.generic_depth = this.generic_depth + 1;
+        method.set_first(this.parse_function_body(method, false));
+        this.generic_depth = this.generic_depth - 1;
     }
 
     unsafe Node* parse_impl() {
@@ -206,7 +224,11 @@ impl Parser {
             node.set_type(first);
         }
 
-        this.expect(TokenKind::LBRACE, "expected '{' to open impl body");
+        // 'impl IIntegral for i8, i16;' has nothing to add.
+        bool has_body = !this.match(TokenKind::SEMICOLON);
+        if (has_body) {
+            this.expect(TokenKind::LBRACE, "expected '{' to open impl body, or ';' when there is none");
+        }
         TypeRef*? impl_target = node.type();
         bool generic_impl = impl_target != null && impl_target.args != null;
         IdList*? enclosing_lifetimes = this.outer_lifetimes;
@@ -216,14 +238,16 @@ impl Parser {
         if (generic_impl) {
             this.generic_depth = this.generic_depth + 1;
         }
-        while (!this.check(TokenKind::RBRACE) && !this.at_end()) {
+        while (has_body && !this.check(TokenKind::RBRACE) && !this.at_end()) {
             this.parse_recoverable_member(node);
         }
         if (generic_impl) {
             this.generic_depth = this.generic_depth - 1;
         }
         this.outer_lifetimes = enclosing_lifetimes;
-        this.expect(TokenKind::RBRACE, "expected '}' to close impl body");
+        if (has_body) {
+            this.expect(TokenKind::RBRACE, "expected '}' to close impl body");
+        }
         for (mut i32 t = 0; t < targets.length; t = t + 1) {
             Node* copy = Node.clone(node);
             copy.set_type((TypeRef*?)targets.get(t));
@@ -334,11 +358,46 @@ impl Parser {
         owner.add(constructor);
     }
 
+    // A number of the language without an overflow suffix: 'i32', 'f64', 'nint'.
+    bool names_number(i32 token) {
+        ptr<i8> text = this.text_of(token);
+        i32 length = this.length_of(token);
+        TypeRef* named = TypeRef.from_primitive_name(text, length) ?: return false;
+        bool sized = named.kind == TypeKind.INTEGER || named.kind == TypeKind.FLOAT;
+        return sized && Strings.is_digit(Strings.char_at(text, length - 1)) || str.view(text, (u32)length) == "nint";
+    }
+
+    // 'struct i32 : IIntegral;' names a number of the language: it means 'impl IIntegral for i32;', and its body adds
+    // methods and constants.
+    unsafe Node* parse_number_declaration(i32 start, i32 name) {
+        Node* node = Node.create_list(NodeKind::IMPL_DECL, start);
+        node.set_type(TypeRef.from_primitive_name(this.text_of(name), this.length_of(name)));
+        if (this.match(TokenKind::COLON)) {
+            do {
+                Node* contract = Node.create(NodeKind::PARAMETER, this.current());
+                contract.set_type(this.parse_type());
+                node.add(contract);
+            } while (this.match(TokenKind::COMMA));
+        }
+        if (this.match(TokenKind::SEMICOLON)) {
+            return node;
+        }
+        this.expect(TokenKind::LBRACE, "expected '{' to open struct body");
+        while (!this.check(TokenKind::RBRACE) && !this.at_end()) {
+            this.parse_recoverable_member(node);
+        }
+        this.expect(TokenKind::RBRACE, "expected '}' to close struct body");
+        return node;
+    }
+
     unsafe Node* parse_struct() {
         i32 start = this.advance();
         Node* node = Node.create_list(NodeKind::STRUCT_DECL, start);
         bool declares_all_fields_mutable = this.match(TokenKind::MUT);
         i32 name = this.expect(TokenKind::IDENTIFIER, "expected struct name");
+        if (!declares_all_fields_mutable && this.names_number(name)) {
+            return this.parse_number_declaration(start, name);
+        }
         node.set_text(this.copy_of(name));
 
         bool enclosing_fields_default_mutable = this.struct_fields_default_mutable;
@@ -425,6 +484,19 @@ impl Parser {
         pending!.push((ptr)members);
     }
 
+    // After 'const': the type, the name and the value.
+    Node* parse_constant(i32 start) {
+        Node* constant = Node.create(NodeKind::FIELD_DECL, start);
+        constant.set_flag(true);
+        constant.set_type(this.parse_type());
+        i32 name = this.expect(TokenKind::IDENTIFIER, "expected constant name");
+        constant.set_text(this.copy_of(name));
+        this.expect(TokenKind::EQUAL, "expected '=' in constant declaration");
+        constant.set_first(this.parse_expression());
+        this.expect(TokenKind::SEMICOLON, "expected ';' after constant");
+        return constant;
+    }
+
     void parse_struct_member(Node* owner) {
         i32 start = this.current();
         mut i32 lookahead = 0;
@@ -447,15 +519,7 @@ impl Parser {
                 this.advance();
             }
             this.advance();
-            Node* constant = Node.create(NodeKind::FIELD_DECL, head);
-            constant.set_flag(true);
-            constant.set_type(this.parse_type());
-            i32 constName = this.expect(TokenKind::IDENTIFIER, "expected constant name");
-            constant.set_text(this.copy_of(constName));
-            this.expect(TokenKind::EQUAL, "expected '=' in constant declaration");
-            constant.set_first(this.parse_expression());
-            this.expect(TokenKind::SEMICOLON, "expected ';' after constant");
-            owner.add(constant);
+            owner.add(this.parse_constant(head));
             return;
         }
 

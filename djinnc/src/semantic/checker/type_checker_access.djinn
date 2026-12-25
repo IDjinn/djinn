@@ -245,7 +245,9 @@ impl TypeChecker {
 
     unsafe StructInfo*? struct_of_base(Node* parent, Node* base) {
         mut u32 type = 0;
-        if (this.is_addressable(base)) {
+        // 'i32.BITS.toBytes()': the constant of a number is a value, with no address
+        bool constant = base.kind() == NodeKind::FIELD_ACCESS && this.primitive_constant(base.first()!, base) != null;
+        if (!constant && this.is_addressable(base)) {
             type = this.check_lvalue(base);
         } else {
             type = this.check_expression(base, 0);
@@ -346,8 +348,7 @@ impl TypeChecker {
         if (current == null || current.owner == null) {
             return null;
         }
-        SymbolTable* symbols = this.symbols;
-        return symbols.find_constant(current.owner, node.name());
+        return this.find_checked_constant(current.owner!, node.name());
     }
 
     unsafe FieldInfo*? implicit_field(Node* node) {
@@ -374,17 +375,22 @@ impl TypeChecker {
     }
 
     // 'Duration.from_millis(5)' where 'struct Duration : transparent i64 { ... }': the owner of the methods of a
-    // scalar alias.
+    // scalar alias, or of what a type parameter stands for.
     unsafe StructInfo*? alias_owner_named_by(Node* base) {
         SymbolTable* symbols = this.symbols;
-        if (symbols.find_alias(base.name(), base.name(), this.scope) == null) {
+        U32Map*? bindings = symbols.bindings;
+        bool parameter = bindings != null && bindings.find(base.name()) >= 0;
+        if (!parameter && symbols.find_alias(base.name(), base.name(), this.scope) == null) {
             return null;
         }
         u32 aliased = this.resolve_type(TypeRef.named(base.text()), base);
-        if (!Types.is_integer(aliased) && !Types.is_float(aliased) && !Types.is_pointer(aliased)) {
+        if (symbols.enum_of_type(aliased) != null) {
             return null;
         }
-        if (symbols.enum_of_type(aliased) != null) {
+        if (parameter && Types.is_struct(aliased)) {
+            return symbols.struct_at(Types.struct_index(aliased));
+        }
+        if (!Types.is_integer(aliased) && !Types.is_float(aliased) && !Types.is_pointer(aliased)) {
             return null;
         }
         return symbols.primitive_owner(aliased);
@@ -407,8 +413,7 @@ impl TypeChecker {
                 return this.primitive_constant(base, target);
             }
             StructInfo* owner = this.named_struct(base) ?: return null;
-            SymbolTable* symbols = this.symbols;
-            return symbols.find_constant(owner, target.name());
+            return this.find_checked_constant(owner, target.name());
         }
         if (kind == NodeKind::CALL && target.count() == 0 && target.first()!.kind() == NodeKind::IDENTIFIER) {
             return this.find_enum_variant(target.first()!, target, 0);
@@ -434,13 +439,13 @@ impl TypeChecker {
         SymbolTable* symbols = this.symbols;
         if (reference == null) {
             StructInfo* aliased = this.alias_owner_named_by(base) ?: return null;
-            return symbols.find_constant(aliased, member.name());
+            return this.find_checked_constant(aliased, member.name());
         }
         if (reference.kind == TypeKind.VOID || reference.kind == TypeKind.AUTO) {
             return null;
         }
         StructInfo* owner = symbols.primitive_owner(this.resolve_type(reference, base));
-        return symbols.find_constant(owner, member.name());
+        return this.find_checked_constant(owner, member.name());
     }
 
     unsafe u32 check_member(Node* node) {
@@ -464,10 +469,9 @@ impl TypeChecker {
             return primitive.value_type();
         }
         if (this.is_struct_name(base)) {
-            SymbolTable* symbols = this.symbols;
             StructInfo* info = this.named_struct(base) ?: return Types.i32_type();
             base.set_symbol(SymbolKind.STRUCT_NAME, (ptr)info);
-            Node*? constant = symbols.find_constant(info, node.name());
+            Node*? constant = this.find_checked_constant(info, node.name());
             if (constant == null) {
                 this.error_code(node, DiagnosticErrors.UNKNOWN_CONSTANT, "struct has no such constant");
                 return Types.i32_type();

@@ -1,0 +1,298 @@
+namespace djinnc;
+
+// Interfaces that extend others ('interface IFloat<TSelf> : INumber<TSelf>'), the methods they give a body and their
+// constants. A type that implements an interface gets a copy of each one it does not write, checked and compiled with the parameters
+// of the interface bound to the type, like an instance of a generic.
+impl SemanticAnalyzer {
+    unsafe void link_interfaces(Node* container) {
+        for (mut i32 i = 0; i < container.count(); i = i + 1) {
+            Node* declaration = container.child(i)!;
+            if (declaration.kind() == NodeKind::NAMESPACE_DECL) {
+                u32 saved = this.enter(declaration);
+                this.link_interfaces(declaration);
+                this.scope = saved;
+            } else if (declaration.kind() == NodeKind::INTERFACE_DECL && declaration.type() != null) {
+                SymbolTable* symbols = this.symbols;
+                InterfaceInfo*? info = symbols.find_interface(declaration.name(), declaration.name(), this.scope);
+                if (info == null || info.node != declaration) {
+                    continue;
+                }
+                this.link_base(info, declaration.type(), declaration);
+                for (mut i32 b = 0; b < declaration.count(); b = b + 1) {
+                    Node* base = declaration.child(b)!;
+                    if (base.kind() == NodeKind::PARAMETER) {
+                        this.link_base(info, base.type(), base);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe void link_base(InterfaceInfo* info, TypeRef*? reference, Node* at) {
+        if (reference == null) {
+            return;
+        }
+        SymbolTable* symbols = this.symbols;
+        InterfaceInfo*? base = symbols.find_interface(reference.full_atom, reference.name_atom, this.scope);
+        if (base == null) {
+            this.error_code(at, DiagnosticErrors.UNKNOWN_INTERFACE, "an interface can only extend another interface");
+            return;
+        }
+        if (base.includes(info)) {
+            this.error_code(at, DiagnosticErrors.UNKNOWN_INTERFACE, "an interface cannot extend itself");
+            return;
+        }
+        PointerList* bases = info.bases;
+        bases.push((ptr)base);
+    }
+
+    // The references to the interfaces that 'contract' extends and that could be linked, as TypeRef.
+    unsafe PointerList* base_references(InterfaceInfo* contract) {
+        PointerList* found = PointerList.create();
+        Node* declaration = contract.node!;
+        this.add_base_reference(contract, declaration.type(), found);
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* base = declaration.child(i)!;
+            if (base.kind() == NodeKind::PARAMETER) {
+                this.add_base_reference(contract, base.type(), found);
+            }
+        }
+        return found;
+    }
+
+    unsafe void add_base_reference(InterfaceInfo* contract, TypeRef*? reference, PointerList* found) {
+        if (reference == null) {
+            return;
+        }
+        SymbolTable* symbols = this.symbols;
+        InterfaceInfo*? base = symbols.find_interface(reference.full_atom, reference.name_atom, contract.namespace_id);
+        PointerList* linked = contract.bases;
+        if (base != null && linked.contains((ptr)base)) {
+            found.push((ptr)reference);
+        }
+    }
+
+    unsafe void check_base_interfaces(StructInfo* owner, InterfaceInfo* contract, Node*? at) {
+        PointerList* references = this.base_references(contract);
+        for (TypeRef* reference in references.items<TypeRef>()) {
+            this.check_conformance(owner, reference, at);
+        }
+    }
+
+    bool accepts_interface_arguments(Node* declaration, TypeRef* reference, Node*? at) {
+        PointerList*? given = reference.args;
+        if (given == null) {
+            return true;
+        }
+        GenericParams*? params = declaration.generics();
+        if (params == null) {
+            this.error_code(at, DiagnosticErrors.UNKNOWN_INTERFACE, "interface is not generic");
+            return false;
+        }
+        if (given.length != params.count()) {
+            this.error_code(at, DiagnosticErrors.TYPE_ARGUMENT_COUNT, "wrong number of interface type arguments");
+            return false;
+        }
+        return true;
+    }
+
+    // What the parameters of an interface stand for: the arguments written, or the implementing type for all of them.
+    unsafe U32Map* interface_bindings(Node* declaration, TypeRef* reference, StructInfo* owner, Node*? at) {
+        SymbolTable* symbols = this.symbols;
+        U32Map* bound = U32Map.create(Memory.arena(), 8);
+        GenericParams*? params = declaration.generics();
+        if (params == null) {
+            return bound;
+        }
+        IdList* names = params.names;
+        PointerList*? given = reference.args;
+        for (mut i32 a = 0; a < params.count(); a = a + 1) {
+            if (given == null) {
+                bound.put(names.get(a), owner.type_id);
+                continue;
+            }
+            TypeRef*? argument = (TypeRef*?)given.get(a);
+            bound.put(names.get(a), this.resolve(argument, at));
+            bound.put(SymbolTable.mode_key(names.get(a)), symbols.mode_of(argument, symbols.bindings));
+        }
+        return bound;
+    }
+
+    // Before any conformance or 'where' bound is checked, so that both see the methods a type gets from an interface.
+    unsafe void provide_defaults(Node* container) {
+        for (mut i32 i = 0; i < container.count(); i = i + 1) {
+            Node* declaration = container.child(i)!;
+            mut StructInfo*? owner = null;
+            if (declaration.kind() == NodeKind::NAMESPACE_DECL) {
+                u32 saved = this.enter(declaration);
+                this.provide_defaults(declaration);
+                this.scope = saved;
+            } else if (declaration.kind() == NodeKind::STRUCT_DECL && declaration.type() != null && this.is_nominal(declaration)) {
+                SymbolTable* symbols = this.symbols;
+                owner = symbols.find_struct(declaration.name(), declaration.name(), this.scope);
+                if (owner != null && !owner.is_template) {
+                    this.provide_methods(owner, declaration.type());
+                }
+            } else if (declaration.kind() == NodeKind::IMPL_DECL && declaration.count() > 0 && declaration.child(0)!.kind() == NodeKind::PARAMETER) {
+                owner = this.impl_target(declaration);
+            }
+            if (owner != null && !owner.is_template) {
+                this.provide_listed(owner, declaration);
+            }
+        }
+    }
+
+    unsafe void provide_listed(StructInfo* owner, Node* declaration) {
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* contract = declaration.child(i)!;
+            if (contract.kind() == NodeKind::PARAMETER) {
+                this.provide_methods(owner, contract.type());
+            }
+        }
+    }
+
+    // 'symbols.bindings' holds the arguments of the instance.
+    unsafe void provide_instance_defaults(StructInfo* info) {
+        Node* declaration = info.node!;
+        if (declaration.type() != null && this.is_nominal(declaration)) {
+            this.provide_methods(info, declaration.type());
+            this.provide_listed(info, declaration);
+        }
+        PointerList*? impls = info.origin!.impls;
+        if (impls == null) {
+            return;
+        }
+        SymbolTable* symbols = this.symbols;
+        U32Map*? saved = symbols.bindings;
+        for (Node* implementation in impls.items<Node>()) {
+            symbols.bindings = this.impl_bindings(implementation, info);
+            this.provide_listed(info, implementation);
+        }
+        symbols.bindings = saved;
+    }
+
+    // Mistakes in the reference are left to 'check_conformance', which reports them.
+    unsafe void provide_methods(StructInfo* owner, TypeRef*? reference) {
+        if (reference == null) {
+            return;
+        }
+        SymbolTable* symbols = this.symbols;
+        InterfaceInfo*? contract = symbols.find_interface(reference.full_atom, reference.name_atom, this.scope);
+        if (contract == null) {
+            return;
+        }
+        Node* declaration = contract.node!;
+        GenericParams*? params = declaration.generics();
+        PointerList*? given = reference.args;
+        if (given != null && (params == null || params.count() != given.length)) {
+            return;
+        }
+        U32Map* bound = this.interface_bindings(declaration, reference, owner, declaration);
+        U32Map*? saved_bindings = symbols.bindings;
+        u32 saved_scope = this.scope;
+        symbols.bindings = bound;
+        this.scope = contract.namespace_id;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i)!;
+            if (member.kind() == NodeKind::FUNCTION && member.first() != null && !this.is_built_in(owner, member) && !this.writes_method(owner, member)) {
+                this.provide_method(owner, member, bound);
+            } else if (member.kind() == NodeKind::FIELD_DECL && member.first() != null && symbols.find_constant(owner, member.name()) == null) {
+                this.provide_constant(owner, member, bound);
+            }
+        }
+        PointerList* bases = this.base_references(contract);
+        for (TypeRef* base in bases.items<TypeRef>()) {
+            this.provide_methods(owner, base);
+        }
+        this.scope = saved_scope;
+        symbols.bindings = saved_bindings;
+    }
+
+    unsafe void provide_method(StructInfo* owner, Node* member, U32Map* bound) {
+        SymbolTable* symbols = this.symbols;
+        Node* copy = Node.clone(member);
+        Attributes.copy_tree(member, copy);
+        FunctionInfo* info = this.build_function(copy, false, owner, false);
+        info.bindings = bound;
+        symbols.add_function(info);
+    }
+
+    unsafe void provide_constant(StructInfo* owner, Node* member, U32Map* bound) {
+        ProvidedConstant* provided = (ProvidedConstant*)Memory.zalloc(sizeof(ProvidedConstant));
+        provided.node = Node.clone(member);
+        provided.bindings = bound;
+        this.add_constant(owner, provided.node);
+        if (owner.provided_constants == null) {
+            owner.provided_constants = PointerList.create();
+        }
+        PointerList* list = owner.provided_constants!;
+        list.push((ptr)provided);
+    }
+
+    unsafe bool writes_method(StructInfo* owner, Node* member) {
+        SymbolTable* symbols = this.symbols;
+        mut FunctionInfo*? candidate = symbols.find_method(owner, member.name());
+        while (candidate != null) {
+            bool same = member.generics() != null ? candidate.is_template : !candidate.is_template && this.signature_matches(candidate, member);
+            if (same) {
+                return true;
+            }
+            candidate = candidate.overload;
+        }
+        return false;
+    }
+
+    // A refinement ('struct Positive : i32 where value > 0;') is used as its base type, so it satisfies what that does.
+    unsafe bool base_type_implements(StructInfo* owner, InterfaceInfo* contract) {
+        if (!owner.is_primitive || !Types.is_refined(owner.type_id)) {
+            return false;
+        }
+        SymbolTable* symbols = this.symbols;
+        StructInfo* base = symbols.primitive_owner(Types.base_of(owner.type_id));
+        PointerList*? declared = base.contracts;
+        return declared != null && declared.contains((ptr)contract);
+    }
+
+    // The operators of the integers and floats, and 'min' and 'max' of the floats, are part of the language: a number
+    // has them without declaring them.
+    public unsafe bool is_built_in(StructInfo* owner, Node* member) {
+        u32 type = owner.type_id;
+        if (!owner.is_primitive || member.kind() != NodeKind::FUNCTION || member.text() == null || Types.is_pointer(type)) {
+            return false;
+        }
+        bool integer = Types.is_integer(type) && Types.bits(type) > 1 && !Types.is_char(type) && Types.enum_index(type) < 0;
+        bool number = (integer || Types.is_float(type)) && !Types.is_opaque(type);
+        if (!number) {
+            return false;
+        }
+        if (!member.flag()) {
+            return Types.is_float(type) && FloatBuiltin.lookup(member.text()) != FloatBuiltin.NONE;
+        }
+        if (member.count() == 1) {
+            bool negates = Types.is_float(type) || Types.is_signed(type);
+            return (str)member.text() == "operator-" ? negates : (str)member.text() == "operator~" && integer;
+        }
+        if (member.count() != 2) {
+            return false;
+        }
+        switch ((str)member.text()) {
+            case "operator+": return true;
+            case "operator-": return true;
+            case "operator*": return true;
+            case "operator/": return true;
+            case "operator%": return true;
+            case "operator==": return true;
+            case "operator!=": return true;
+            case "operator<": return true;
+            case "operator<=": return true;
+            case "operator>": return true;
+            case "operator>=": return true;
+            case "operator&": return integer;
+            case "operator|": return integer;
+            case "operator^": return integer;
+            case "operator<<": return integer;
+            case "operator>>": return integer;
+            default: return false;
+        }
+    }
+}

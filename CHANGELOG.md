@@ -2,8 +2,20 @@
 
 ## [Unreleased]
 
+## [0.15.6] - 2026-12-25
+
 ### Added
 
+- An interface can extend others (`interface IFloat<TSelf> : INumber<TSelf>`), give a method a body that the types without
+  it get, and have constants computed for each type. `(TSelf)this` is the value itself in those methods.
+- `impl Iface for A, B;` and `impl T;` need no body, and `struct i32 : IIntegral;` declares the interfaces of a number.
+- std: `INumber`, `IIntegral`, `IFloat` and `ISigned` give every number `min`, `max`, `clamp`, `abs`, `sign`, `isBetween`,
+  `isZero` and more; the integers `isEven`, `isOdd`, `isPowerOfTwo`, `countOnes`, `leadingZeros`, `trailingZeros`,
+  `rotateLeft`, `rotateRight` and the constants `ZERO`, `ONE`, `BITS`, `MIN_VALUE`, `MAX_VALUE`; the floats `sqrt`, `lerp`,
+  `isInteger` and `isNear`.
+- std: the opaque types `Bits` and `Bytes`, converted with `toBytes()` and `toBits()`, and `TypeInfoKind`.
+- djinn-lsp: go to definition, hover and completion for the numbers (`i32`), the intrinsics (`float_bits`, `sizeof`), the
+  names of `type_trait`, and the members that a type gets from an interface.
 - `E3095` (opaque type converted without a cast) comes with a quick fix that writes the cast to the wanted type, and
   replaces a cast that names the wrong one (`(ByteS)this` becomes `(i64)this`).
 - std: `ByteSize` has the constants `Zero`, `KiB`, `MiB`, `GiB` (1024) and `KIB`, `MIB`, `GIB` (1000), and `*` and `/`
@@ -18,6 +30,11 @@
 
 ### Changed
 
+- **Breaking:** std: `string.EMPTY()` and `str.EMPTY` are now `string.Empty` and `str.Empty`, and `isSpace` is `isWhitespace`.
+- **Breaking:** std: `i32.BITS` and the others are of type `Bits`; `i32.BITS.count()` is the number.
+- **Breaking:** std: `i8*` is no longer `Hashable` and `Equatable`: every pointer had the same hash and the text was not
+  compared. Use `str.fromC(pointer)` as the key.
+- std: the text searches of `str` and `string` share one vectorized implementation.
 - std: `Spectre.bufSize` is now `Spectre.bufferSize`; the markup tags and `:name:` emojis are the enums `SpectreTag`
   and `SpectreEmojiCode`. The output is unchanged.
 - The value of a constant of a struct or an `impl` is checked against the declared type, as a global's is: an opaque
@@ -29,6 +46,11 @@
 
 ### Fixed
 
+- A method can be called on the constant of a number (`i32.MAX_VALUE.isOdd()`); it was error `E3002`.
+- A constant of a generic struct (`Box<i64>.SIZE`) could not be used; the compiler had no type for it.
+- `default(T)` of a number, a `bool` or a `char` can be evaluated at compile time.
+- std: `toCString` of a text of 4 GiB allocated an empty block.
+- libs/win32: the library builds again; it used the earlier `Spectre.writeNumber`.
 - A constant in the body or `impl` of an opaque type (or of a primitive) inside a namespace can name a type of that
   namespace without qualifying it; it was error `E3001`, unknown type.
 - std: `Console.write` formats its text when it is called. The task read the arguments after the caller had moved on,
