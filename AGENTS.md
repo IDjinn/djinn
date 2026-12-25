@@ -259,7 +259,8 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
   `spectre` (terminal UI: tables, trees, spinners), `terminal` (`Terminal.is_tty`, `color_enabled` with NO_COLOR /
   CLICOLOR_FORCE / TERM=dumb), and the typed platform APIs over `runtime/os.c` (`environment`,
   `arguments`, `handle`, `module`, `memory_region`, `thread`, `system_info`, `duration`, `os_error`), `instant`
-  (opaque `Instant` monotonic clock, `Clock.unix_millis`), `byte_size` (`ByteSize`)
+  (opaque `Instant` monotonic clock, `Clock.unix_millis`), `byte_size` (`ByteSize`), `locals` (`ThreadLocal<T>`,
+  `AsyncLocal<T>`, over `runtime/locals.c`), `affinity` (`CpuAffinity`: CPU and NUMA placement, over `runtime/affinity.c`)
 - `cli/` — typed command lines: `commands<T>` parses into a struct (one command) or a union of commands (groups nest),
   driven by reflection; attributes `Program`, `Command`, `Argument` (index, env, stdin, count, rest, prompt, aliases,
   deprecated), `Range`, `Exclusive`; field defaults are option defaults; `--help`/`--version` and errors with "did you

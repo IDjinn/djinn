@@ -1179,3 +1179,226 @@ task<i32> main() {
         Verify.source(source).with_std().runs(Expected.exit(42));
     }
 }
+
+struct TaskStateTests {
+    [Test]
+    void VariadicArgumentsLiveAsLongAsTheTask() {
+        str source = """
+import std::sys;
+
+async task<void> show(...args) {
+    Console.writeSync("{} ", args[0]);
+    await Task.pause();
+    Console.writeSync("{} ", args[1]);
+}
+
+[NoInline] i32 overwrite_stack(i32 seed) {
+    i64[64] cells = {};
+    unsafe { return (i32)cells[seed & 63] + seed; }
+}
+
+async task<i32> main() {
+    i32 a = 111;
+    i32 b = 222;
+    await show(a, b);
+    await show("text", [1, 2].length);
+    spawn show(5, 6);
+    i32 used = overwrite_stack(3);
+    await Task.delay(5);
+    await Task.delay(5);
+    return used - 3;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0).stdout("111 222 text 2 5 6 "));
+        Verify.source(source).with_std().optimized(2).runs(Expected.exit(0).stdout("111 222 text 2 5 6 "));
+    }
+
+    [Test]
+    void PointerInsideAStructArgumentReadsTheCallersLocal() {
+        str source = """
+import std::sys;
+
+struct Holder { ptr<i32> value; }
+
+unsafe async task<i32> read(Holder holder) {
+    await Task.pause();
+    return holder.value[0];
+}
+
+async task<i32> number(i32 n) {
+    await Task.pause();
+    return n * 2;
+}
+
+unsafe async task<i32> main() {
+    mut i32 value = await number(20) + 2;
+    Holder holder = { .value = (ptr<i32>)&value };
+    return await read(holder);
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+        Verify.source(source).with_std().optimized(2).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void AsyncLocalKeepsItsValueAcrossSuspensions() {
+        str source = """
+import std::sys;
+
+struct User { i32 id; str name; }
+
+static AsyncLocal<User> user = AsyncLocal<User>({ .id = 0, .name = "nobody" });
+unsafe static mut i32 failures = 0;
+
+void check(bool ok) { unsafe { if (!ok) { failures = failures + 1; } } }
+
+async task<void> child(i32 id) {
+    check(user.get().id == id);
+    user.set({ .id = id + 1000, .name = "child" });
+    await Task.pause();
+    check(user.get().id == id + 1000);
+}
+
+async task<void> request(i32 id) {
+    check(user.get().id == 7);
+    user.set({ .id = id, .name = "request" });
+    for (i32 i in 0..10) {
+        await Task.pause();
+        check(user.get().id == id && user.get().name == "request");
+        if (i % 5 == 0) { await child(id); }
+        check(user.get().id == id);
+    }
+    user.clear();
+    await Task.pause();
+    check(user.get().id == 0);
+}
+
+async task<i32> main() {
+    check(user.get().name == "nobody");
+    user.set({ .id = 7, .name = "main" });
+    for (i32 i in 100..150) { spawn request(i); }
+    await request(1);
+    await Task.delay(50);
+    check(user.get().id == 7);
+    unsafe { return failures; }
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+        Verify.source(source).with_std().optimized(2).runs(Expected.exit(0));
+    }
+
+    [Test]
+    void ThreadLocalHasOneValuePerThread() {
+        str source = """
+import std::sys;
+
+public extern "C" {
+    void* __djinn_thread_create(void* run, void* argument);
+    i32 __djinn_thread_start(void* thread);
+    void __djinn_thread_join(void* thread);
+}
+
+static ThreadLocal<i32> depth = ThreadLocal<i32>(5);
+
+unsafe void other(void* seen) {
+    ((i32*)seen)[0] = depth.get();
+    depth.set(77);
+}
+
+unsafe i32 main() {
+    depth.set(6);
+    mut i32 seen = 0;
+    void* thread = __djinn_thread_create((void*)&other, (void*)&seen);
+    __djinn_thread_start(thread);
+    __djinn_thread_join(thread);
+    bool apart = seen == 5 && depth.get() == 6;
+    depth.clear();
+    return apart && depth.get() == 5 ? 0 : 1;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+        Verify.source(source).with_std().optimized(2).runs(Expected.exit(0));
+    }
+
+    [Test]
+    void APinnedLoopKeepsEveryTaskOnOneCpu() {
+        str source = """
+import std::sys;
+import std::types;
+
+public extern "C" { void __djinn_background_run(void* run, void* argument, void* coro); }
+
+struct mut Seen { i64 thread; i32 cpu; }
+
+bool done(result<bool, OsError> outcome) { if (outcome is Ok pinned) { return pinned; } return false; }
+
+unsafe void look(void* argument) {
+    Seen* seen = (Seen*)argument;
+    seen.thread = CpuAffinity.of_thread().code;
+    seen.cpu = CpuAffinity.current_cpu();
+}
+
+unsafe async task<void> background(Seen* seen) {
+    __djinn_background_run((void*)&look, (void*)seen, std::builtin::coro.handle());
+    std::builtin::coro.suspend();
+}
+
+unsafe async task<bool> placed(CpuAffinity place, Seen* seen) {
+    if (!done(place.use_for_task())) { return false; }
+    await background(seen);
+    return seen.thread == place.code;
+}
+
+unsafe async task<i32> main() {
+    if (done(CpuAffinity.cpu(100000).pin_thread()) || done(CpuAffinity.cpu(-1).pin_thread())) { return 1; }
+    if (done(CpuAffinity.node(60000).pin_thread()) || done(CpuAffinity.cpu(-1).use_for_task())) { return 2; }
+    i32 cpu = CpuAffinity.current_cpu();
+    if (!done(CpuAffinity.cpu(cpu).pin_thread())) { return 3; }
+    for (i32 i in 0..20) {
+        await Task.pause();
+        if (i % 10 == 0) { await Task.delay(1); }
+        if (CpuAffinity.current_cpu() != cpu) { return 4; }
+    }
+    mut Seen seen = {};
+    await background(&seen);
+    if (seen.thread >= 0) { return 5; }
+    if (!(await placed(CpuAffinity.cpu(cpu), &seen)) || seen.cpu != cpu) { return 6; }
+    if (CpuAffinity.of_task() != CpuAffinity.any()) { return 7; }
+    if (!done(CpuAffinity.any().pin_thread())) { return 8; }
+    await background(&seen);
+    return seen.thread == 0 ? 0 : 9;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
+    void AtomicLocalKeepsItsValueAndAddressAcrossAwait() {
+        str source = """
+import std::sys;
+
+async task<void> something() {
+    await Task.pause();
+    await Task.delay(1);
+}
+
+unsafe async task<void> bump(atomic<i32>* shared) {
+    await Task.pause();
+    shared.fetchAdd(1);
+}
+
+unsafe async task<i32> main() {
+    mut atomic<i32> value = atomic<i32>(40);
+    i64 before = (i64)&value;
+    await something();
+    if (value.load() != 40 || (i64)&value != before) { return 1; }
+    spawn bump(&value);
+    await bump(&value);
+    await something();
+    return value.load();
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+        Verify.source(source).with_std().optimized(2).runs(Expected.exit(42));
+    }
+}

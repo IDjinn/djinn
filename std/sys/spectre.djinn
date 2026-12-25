@@ -58,6 +58,34 @@ enum SpectreEmojiCode(i32 codepoint, ptr<i8> name, ptr<i8> glyph) {
     Warning(0x26A0, "warning", "⚠")
 }
 
+// A line of output being built in a buffer of a fixed size. A write past the end is dropped, so a text longer than the
+// buffer (a message, a path, a wide terminal) is cut instead of overwriting the stack.
+struct SpectreBuffer {
+    ptr<i8> data;
+    i32 capacity;
+
+    [ForceInline] public static SpectreBuffer over(ptr<i8> data, i32 capacity) {
+        return { .data = data, .capacity = capacity };
+    }
+
+    [ForceInline] operator get[](SpectreBuffer buffer, i32 index) -> i8 {
+        if (index < 0 || index >= buffer.capacity) { return 0; }
+        unsafe { return buffer.data[index]; }
+    }
+
+    [ForceInline] operator set[](SpectreBuffer buffer, i32 index, i8 value) -> void {
+        if (index < 0 || index >= buffer.capacity) { return; }
+        unsafe { buffer.data[index] = value; }
+    }
+
+    public void flush(i32 length) {
+        i32 count = length > this.capacity ? this.capacity : length;
+        if (count > 0) {
+            unsafe { Console.writeAll(1, this.data, (u64)count); }
+        }
+    }
+}
+
 struct Spectre {
     const i32 RESET = 0;
     const i32 BOLD = 1;
@@ -103,28 +131,31 @@ struct Spectre {
         __djinn_raw_disable();
     }
 
+    // What readKey gives when standard input is closed or is not something keys can be read from.
+    public const i32 KEY_CLOSED = -6;
+
     public static i32 readKey() {
         return __djinn_read_key();
     }
 
-    private static unsafe i32 escStart(i8* buffer, mut i32 position) {
+    private static unsafe i32 escStart(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 27;
         buffer[position++] = 91;
         return position;
     }
 
-    private static unsafe i32 writeCode(i8* buffer, mut i32 position, i32 code) {
+    private static unsafe i32 writeCode(SpectreBuffer buffer, mut i32 position, i32 code) {
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeNumber(buffer, position, code);
         buffer[position++] = 109;
         return position;
     }
 
-    private static i32 writeReset(i8* buffer, i32 position) {
+    private static i32 writeReset(SpectreBuffer buffer, i32 position) {
         return Spectre.writeCode(buffer, position, 0);
     }
 
-    private static unsafe i32 writeCodes2(i8* buffer, mut i32 position, i32 c1, i32 c2) {
+    private static unsafe i32 writeCodes2(SpectreBuffer buffer, mut i32 position, i32 c1, i32 c2) {
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeNumber(buffer, position, c1);
         position = Spectre.writeParam(buffer, position, c2);
@@ -132,69 +163,69 @@ struct Spectre {
         return position;
     }
 
-    public static unsafe i32 writeNumber(i8* buffer, i32 position, i32 value) {
-        return position + (i32)Numbers.format_i64(buffer + position, (i64)value);
+    public static unsafe i32 writeNumber(SpectreBuffer buffer, i32 position, i32 value) {
+        i8* digits = i8[24];
+        return Spectre.writeText(buffer, position, str.view(digits, Numbers.format_i64(digits, (i64)value)));
     }
 
-    public static unsafe i32 writeParam(i8* buffer, mut i32 position, i32 value) {
+    public static unsafe i32 writeParam(SpectreBuffer buffer, mut i32 position, i32 value) {
         buffer[position++] = 59;
         return Spectre.writeNumber(buffer, position, value);
     }
 
-    public static unsafe i32 writeRgb(i8* buffer, i32 position, i32 r, i32 g, i32 b) {
+    public static unsafe i32 writeRgb(SpectreBuffer buffer, i32 position, i32 r, i32 g, i32 b) {
         return Spectre.writeParam(buffer, Spectre.writeParam(buffer, Spectre.writeNumber(buffer, position, r), g), b);
     }
 
-    [ForceInline] public static unsafe i32 writeText(i8* buffer, i32 position, str text) {
-        // The line buffers hold bufferSize bytes: longer text is cut instead of written past the end.
-        mut i32 len = (i32)text.length;
-        i32 room = bufferSize - position;
+    [ForceInline] public static unsafe i32 writeText(SpectreBuffer buffer, i32 position, str text) {
+        if (position < 0 || position >= buffer.capacity || text.length == 0u) { return position; }
+        mut size len = text.length;
+        size room = (size)(buffer.capacity - position);
         if (len > room) { len = room; }
-        if (len <= 0) { return position; }
-        memcpy(buffer + position, text.data, (u64)len);
-        return position + len;
+        memcpy(buffer.data + position, text.data, (u64)len);
+        return position + (i32)len;
     }
 
     public static void styled(str text, i32 style) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeCode(buffer, position, style);
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static void styled2(str text, i32 s1, i32 s2) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeCodes2(buffer, position, s1, s2);
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void styledLn(str text, i32 style) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeCode(buffer, position, style);
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void styled2Ln(str text, i32 s1, i32 s2) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeCodes2(buffer, position, s1, s2);
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void color256(str text, i32 color) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeText(buffer, position, "38;5;");
@@ -202,11 +233,11 @@ struct Spectre {
         buffer[position++] = 109;
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void color256bg(str text, i32 color) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeText(buffer, position, "48;5;");
@@ -214,11 +245,11 @@ struct Spectre {
         buffer[position++] = 109;
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void rgb(str text, i32 r, i32 g, i32 b) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeText(buffer, position, "38;2;");
@@ -226,11 +257,11 @@ struct Spectre {
         buffer[position++] = 109;
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void rgbBg(str text, i32 r, i32 g, i32 b) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeText(buffer, position, "48;2;");
@@ -238,13 +269,13 @@ struct Spectre {
         buffer[position++] = 109;
         position = Spectre.writeText(buffer, position, text);
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static void reset() {
-        i8* buffer = i8[8];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[8], 8);
         i32 position = Spectre.writeReset(buffer, 0);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     private static unsafe bool tagMatch(i8* tag, i32 tagLen, str keyword) {
@@ -265,7 +296,7 @@ struct Spectre {
         return -1;
     }
 
-    [ForceInline] private static unsafe i32 writeBytes(i8* buffer, mut i32 position, i32 count, i32 b0, i32 b1, i32 b2, i32 b3) {
+    [ForceInline] private static unsafe i32 writeBytes(SpectreBuffer buffer, mut i32 position, i32 count, i32 b0, i32 b1, i32 b2, i32 b3) {
         buffer[position++] = (i8)(u8)b0;
         buffer[position++] = (i8)(u8)b1;
         if (count > 2) { buffer[position++] = (i8)(u8)b2; }
@@ -273,7 +304,7 @@ struct Spectre {
         return position;
     }
 
-    private static unsafe i32 writeEmoji(i8* buffer, i32 position, i8* tag, i32 len) {
+    private static unsafe i32 writeEmoji(SpectreBuffer buffer, i32 position, i8* tag, i32 len) {
         for (auto emoji in SpectreEmojiCode.values()) {
             if (Spectre.tagMatch(tag, len, str.view(emoji.name, (size)strlen(emoji.name)))) {
                 return Spectre.writeText(buffer, position, str.view(emoji.glyph, (size)strlen(emoji.glyph)));
@@ -289,7 +320,7 @@ struct Spectre {
         return -1;
     }
 
-    private static unsafe i32 writeTrueColor(i8* buffer, mut i32 position, i32 base, i32 r, i32 g, i32 b) {
+    private static unsafe i32 writeTrueColor(SpectreBuffer buffer, mut i32 position, i32 base, i32 r, i32 g, i32 b) {
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeNumber(buffer, position, base);
         position = Spectre.writeText(buffer, position, ";2;");
@@ -298,7 +329,7 @@ struct Spectre {
         return position;
     }
 
-    private static unsafe i32 writeExtendedTag(i8* buffer, i32 position, i8* word, i32 len) {
+    private static unsafe i32 writeExtendedTag(SpectreBuffer buffer, i32 position, i8* word, i32 len) {
         mut i32 base = 38;
         mut i32 off = 0;
         mut i32 hexLen = len;
@@ -340,7 +371,7 @@ struct Spectre {
 
     public static unsafe void markup(str text) {
         i32 textLen = (i32)text.length;
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         mut i32 i = 0;
 
@@ -406,56 +437,56 @@ struct Spectre {
             }
 
             if (position >= bufferSize - 64) {
-                write(1, buffer, (u64)position);
+                buffer.flush(position);
                 position = 0;
             }
         }
 
         if (position > 0) {
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
         }
     }
 
     public static unsafe void markupLine(str text) {
         Spectre.markup(text);
-        i8* nl = i8[1];
+        SpectreBuffer nl = SpectreBuffer.over(i8[1], 1);
         nl[0] = 10;
-        write(1, nl, 1);
+        nl.flush(1);
     }
 
-    private static unsafe i32 writeBoxH(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeBoxH(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 45;
         return position;
     }
 
-    private static unsafe i32 writeBoxV(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeBoxV(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 124;
         return position;
     }
 
-    private static unsafe i32 writeBoxTL(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeBoxTL(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 43;
         return position;
     }
 
-    private static unsafe i32 writeBoxTR(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeBoxTR(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 43;
         return position;
     }
 
-    private static unsafe i32 writeBoxBL(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeBoxBL(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 43;
         return position;
     }
 
-    private static unsafe i32 writeBoxBR(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeBoxBR(SpectreBuffer buffer, mut i32 position) {
         buffer[position++] = 43;
         return position;
     }
 
     public static unsafe void rule() {
         i32 w = Spectre.width();
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         mut i32 i = 0;
         while (i < w) {
@@ -463,7 +494,7 @@ struct Spectre {
             i = i + 1;
         }
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void ruleTitle(str title) {
@@ -473,7 +504,7 @@ struct Spectre {
         i32 leftDashes = (totalWidth - titleSection) / 2;
         i32 rightDashes = totalWidth - titleSection - leftDashes;
 
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
 
         mut i32 i = 0;
@@ -493,7 +524,7 @@ struct Spectre {
         }
 
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void panel(str content, str title) {
@@ -505,7 +536,7 @@ struct Spectre {
         }
         innerWidth = innerWidth + 2;
 
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
 
         position = Spectre.writeBoxTL(buffer, position);
@@ -543,23 +574,23 @@ struct Spectre {
         position = Spectre.writeBoxBR(buffer, position);
         buffer[position++] = 10;
 
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
-    private static unsafe i32 writeCursorErase(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeCursorErase(SpectreBuffer buffer, mut i32 position) {
         position = Spectre.escStart(buffer, position);
         buffer[position++] = 50;
         buffer[position++] = 75;
         return position;
     }
 
-    private static unsafe i32 writeCursorCol1(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeCursorCol1(SpectreBuffer buffer, mut i32 position) {
         position = Spectre.escStart(buffer, position);
         buffer[position++] = 71;
         return position;
     }
 
-    private static unsafe i32 writeCursorHide(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeCursorHide(SpectreBuffer buffer, mut i32 position) {
         position = Spectre.escStart(buffer, position);
         buffer[position++] = 63;
         buffer[position++] = 50;
@@ -568,7 +599,7 @@ struct Spectre {
         return position;
     }
 
-    private static unsafe i32 writeCursorShow(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeCursorShow(SpectreBuffer buffer, mut i32 position) {
         position = Spectre.escStart(buffer, position);
         buffer[position++] = 63;
         buffer[position++] = 50;
@@ -578,21 +609,29 @@ struct Spectre {
     }
 
     private static void setCursorVisible(bool visible) {
-        i8* buffer = i8[16];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[16], 16);
         mut i32 position = 0;
         if (visible) {
             position = Spectre.writeCursorShow(buffer, position);
         } else {
             position = Spectre.writeCursorHide(buffer, position);
         }
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
+    }
+
+    // value / total of width, between 0 and width.
+    static i32 share(i32 value, i32 total, i32 width) {
+        if (value <= 0 || total <= 0 || width <= 0) { return 0; }
+        if (value >= total) { return width; }
+        return (i32)((i64)value * (i64)width / (i64)total);
     }
 
     public static unsafe void progressBar(i32 current, i32 total, i32 width) {
-        i32 filled = (current * width) / total;
+        if (total <= 0) { return; }
+        i32 filled = Spectre.share(current, total, width);
         i32 empty = width - filled;
 
-        i8* buffer = i8[256];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[256], 256);
         mut i32 position = 0;
 
         position = Spectre.writeCursorHide(buffer, position);
@@ -617,32 +656,32 @@ struct Spectre {
         buffer[position++] = 93;
         buffer[position++] = 32;
 
-        i32 pct = (current * 100) / total;
+        i32 pct = Spectre.share(current, total, 100);
         position = Spectre.writeNumber(buffer, position, pct);
         buffer[position++] = 37;
 
         position = Spectre.writeReset(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
         __djinn_console_open_line(1);
     }
 
     public static unsafe void progressFinish(i32 width) {
         Spectre.progressBar(1, 1, width);
-        i8* nl = i8[1];
+        SpectreBuffer nl = SpectreBuffer.over(i8[1], 1);
         nl[0] = 10;
-        write(1, nl, 1);
+        nl.flush(1);
         __djinn_console_open_line(0);
         Spectre.setCursorVisible(true);
     }
 
-    private static unsafe i32 writeOpenLineBreak(i8* buffer, mut i32 position) {
+    private static unsafe i32 writeOpenLineBreak(SpectreBuffer buffer, mut i32 position) {
         if (__djinn_console_open_line(0) == 0) { return position; }
         buffer[position++] = 10;
         return position;
     }
 
     public static unsafe i32 prompt(str question) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeOpenLineBreak(buffer, position);
         position = Spectre.writeCursorShow(buffer, position);
@@ -653,7 +692,7 @@ struct Spectre {
         position = Spectre.writeReset(buffer, position);
         position = Spectre.writeText(buffer, position, question);
         buffer[position++] = 32;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
 
         i8* input = i8[1024];
         i32 len = __djinn_read_line(input, 1023);
@@ -661,7 +700,7 @@ struct Spectre {
     }
 
     public static unsafe i32 promptInto(str question, i8* output) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeOpenLineBreak(buffer, position);
         position = Spectre.writeCursorShow(buffer, position);
@@ -672,7 +711,7 @@ struct Spectre {
         position = Spectre.writeReset(buffer, position);
         position = Spectre.writeText(buffer, position, question);
         buffer[position++] = 32;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
 
         i32 len = __djinn_read_line(output, 1023);
         return len;
@@ -681,7 +720,7 @@ struct Spectre {
     // A prompt whose placeholder is shown dim where the answer goes; the first typed key replaces it, and an empty
     // answer takes the placeholder as the value.
     public static unsafe i32 promptDefault(str question, str placeholder, i8* output) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeOpenLineBreak(buffer, position);
         position = Spectre.writeCursorShow(buffer, position);
@@ -692,9 +731,10 @@ struct Spectre {
         position = Spectre.writeReset(buffer, position);
         position = Spectre.writeText(buffer, position, question);
         buffer[position++] = 32;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
 
-        i32 hint = (i32)placeholder.length;
+        // output holds 1024 bytes
+        i32 hint = placeholder.length > 1022u ? 1022 : (i32)placeholder.length;
         mut i32 length = 0;
         mut bool shown = false;
         Spectre.rawEnable();
@@ -707,11 +747,11 @@ struct Spectre {
                 position = Spectre.escStart(buffer, position);
                 position = Spectre.writeNumber(buffer, position, hint);
                 buffer[position++] = 68;
-                write(1, buffer, (u64)position);
+                buffer.flush(position);
                 shown = true;
             }
             i32 key = Spectre.readKey();
-            if (key == -3) {
+            if (key == -3 || key == KEY_CLOSED) {
                 break;
             }
             if (key == -1 || key == -2 || key == -5) {
@@ -721,9 +761,9 @@ struct Spectre {
                 if (length == 0 && shown) {
                     position = Spectre.escStart(buffer, 0);
                     buffer[position++] = 75;
-                    write(1, buffer, (u64)position);
-                    write(1, placeholder.data, (u64)hint);
-                    for (mut i32 i = 0; i < hint && i < 1022; i = i + 1) {
+                    buffer.flush(position);
+                    Console.writeAll(1, placeholder.data, (u64)hint);
+                    for (mut i32 i = 0; i < hint; i = i + 1) {
                         output[i] = placeholder[(size)i];
                     }
                     length = hint;
@@ -737,7 +777,7 @@ struct Spectre {
                     buffer[0] = 8;
                     buffer[1] = 32;
                     buffer[2] = 8;
-                    write(1, buffer, 3);
+                    buffer.flush(3);
                 }
                 continue;
             }
@@ -751,32 +791,32 @@ struct Spectre {
             if (length == 0 && shown) {
                 position = Spectre.escStart(buffer, 0);
                 buffer[position++] = 75;
-                write(1, buffer, (u64)position);
+                buffer.flush(position);
                 shown = false;
             }
             output[length++] = (i8)ch;
             buffer[0] = (i8)ch;
-            write(1, buffer, 1);
+            buffer.flush(1);
         }
         Spectre.rawDisable();
         if (length == 0) {
-            for (mut i32 i = 0; i < hint && i < 1022; i = i + 1) {
+            for (mut i32 i = 0; i < hint; i = i + 1) {
                 output[i] = placeholder[(size)i];
             }
             length = hint;
             position = Spectre.escStart(buffer, 0);
             buffer[position++] = 75;
-            write(1, buffer, (u64)position);
-            write(1, placeholder.data, (u64)hint);
+            buffer.flush(position);
+            Console.writeAll(1, placeholder.data, (u64)hint);
         }
         output[length] = 0;
         buffer[0] = 10;
-        write(1, buffer, 1);
+        buffer.flush(1);
         return length;
     }
 
     public static unsafe bool confirm(str question) {
-        i8* buffer = i8[bufferSize];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[bufferSize], bufferSize);
         mut i32 position = 0;
         position = Spectre.writeOpenLineBreak(buffer, position);
         position = Spectre.writeCursorShow(buffer, position);
@@ -787,7 +827,7 @@ struct Spectre {
         position = Spectre.writeReset(buffer, position);
         position = Spectre.writeText(buffer, position, question);
         position = Spectre.writeText(buffer, position, " [y/n] ");
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
 
         i8* input = i8[16];
         i32 len = __djinn_read_line(input, 15);
@@ -841,7 +881,12 @@ struct SpectreTable {
         this.numCols = this.headerIdx;
     }
 
+    // A row past MAX_ROWS is not kept, and neither are its cells.
     public void addRow() {
+        if (this.numRows >= MAX_ROWS) {
+            this.cellIdx = this.numCols;
+            return;
+        }
         this.numRows = this.numRows + 1;
         this.cellIdx = 0;
     }
@@ -864,7 +909,7 @@ struct SpectreTable {
         this.cellIdx = col + 1;
     }
 
-    private unsafe void renderSeparator(i8* buffer) {
+    private unsafe void renderSeparator(SpectreBuffer buffer) {
         mut i32 position = 0;
         buffer[position++] = 43;
         mut i32 c = 0;
@@ -878,10 +923,10 @@ struct SpectreTable {
             c = c + 1;
         }
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
-    private unsafe void renderRow(i8* buffer, i8* rowData) {
+    private unsafe void renderRow(SpectreBuffer buffer, i8* rowData) {
         mut i32 position = 0;
         buffer[position++] = 124;
         mut i32 c = 0;
@@ -890,8 +935,7 @@ struct SpectreTable {
 
             i8* cell = rowData + c * CELL_WIDTH;
             i32 len = strlen(cell);
-            memcpy(buffer + position, cell, (u64)len);
-            position = position + len;
+            position = Spectre.writeText(buffer, position, str.view(cell, (size)len));
 
             mut i32 pad = (i32)this.colWidths[c] - len;
             while (pad > 0) {
@@ -903,11 +947,11 @@ struct SpectreTable {
             c = c + 1;
         }
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public void render() {
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
 
         this.renderSeparator(buffer);
         this.renderRow(buffer, this.headers);
@@ -953,7 +997,7 @@ struct SpectreTree {
 
     private i8 encodeParent(i32 parentIdx) {
         if (parentIdx < 0) { return -1; }
-        return (i8)parentIdx;
+        return (i8w)parentIdx;
     }
 
     private i32 decodeParent(i8 val) {
@@ -963,7 +1007,7 @@ struct SpectreTree {
 
     public unsafe i32 add(i8* label, i32 parentIdx) {
         i32 idx = this.count;
-        if (idx >= MAX_NODES) { return -1; }
+        if (idx >= MAX_NODES || parentIdx >= idx) { return -1; }
 
         i32 offset = idx * LABEL_SIZE;
         mut i32 len = strlen(label);
@@ -976,7 +1020,8 @@ struct SpectreTree {
         if (parentIdx < 0) {
             this.depthsBuf[idx] = 0;
         } else {
-            this.depthsBuf[idx] = this.depthsBuf[parentIdx] + 1;
+            i8 above = this.depthsBuf[parentIdx];
+            this.depthsBuf[idx] = above < 127 ? above + 1 : above;
         }
 
         this.count = idx + 1;
@@ -1006,7 +1051,7 @@ struct SpectreTree {
     }
 
     public unsafe void render() {
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
 
         mut i32 i = 0;
         while (i < this.count) {
@@ -1040,7 +1085,7 @@ struct SpectreTree {
                 position = Spectre.writeReset(buffer, position);
             }
             buffer[position++] = 10;
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
 
             i = i + 1;
         }
@@ -1065,7 +1110,7 @@ struct SpectreSpinner {
     }
 
     public unsafe void tick() {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
 
         position = Spectre.writeCursorHide(buffer, position);
@@ -1081,13 +1126,13 @@ struct SpectreSpinner {
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 32;
         position = Spectre.writeText(buffer, position, this.message);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
 
         this.frame = this.frame + 1;
     }
 
     public unsafe void finish(str doneMessage) {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         position = Spectre.writeCursorErase(buffer, position);
         position = Spectre.writeCursorCol1(buffer, position);
@@ -1096,16 +1141,16 @@ struct SpectreSpinner {
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 10;
         position = Spectre.writeCursorShow(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 }
 
 struct SpectreBar {
     public static unsafe void bar(str label, i32 value, i32 maxValue, i32 width, i32 color) {
-        i32 filled = (value * width) / maxValue;
+        i32 filled = Spectre.share(value, maxValue, width);
         i32 labelLen = (i32)label.length;
 
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
 
         position = Spectre.writeText(buffer, position, label);
@@ -1134,7 +1179,7 @@ struct SpectreBar {
         buffer[position++] = 32;
         position = Spectre.writeNumber(buffer, position, value);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static void chart(str title) {
@@ -1148,7 +1193,7 @@ struct SpectreAlign {
         i32 len = (i32)text.length;
         i32 pad = (w - len) / 2;
 
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
 
         mut i32 i = 0;
@@ -1158,7 +1203,7 @@ struct SpectreAlign {
         }
         position = Spectre.writeText(buffer, position, text);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void right(str text) {
@@ -1166,7 +1211,7 @@ struct SpectreAlign {
         i32 len = (i32)text.length;
         i32 pad = w - len;
 
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
 
         mut i32 i = 0;
@@ -1176,23 +1221,23 @@ struct SpectreAlign {
         }
         position = Spectre.writeText(buffer, position, text);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void repeat(i8 ch, i32 count) {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         mut i32 i = 0;
         while (i < count) {
             buffer[position++] = ch;
             i = i + 1;
             if (position >= 500) {
-                write(1, buffer, (u64)position);
+                buffer.flush(position);
                 position = 0;
             }
         }
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 }
 
@@ -1207,7 +1252,8 @@ struct SpectreGrid {
     mut i32 numRows;
     mut i32 cellIdx;
 
-    public static SpectreGrid create(i32 cols) {
+    public static SpectreGrid create(i32 wanted) {
+        i32 cols = wanted < 0 ? 0 : (wanted > MAX_COLS ? MAX_COLS : wanted);
         unsafe {
             i8* c = (i8*)__djinn_alloc_zeroed(128 * 16 * 64);
             i8* w = (i8*)__djinn_alloc_zeroed(16);
@@ -1216,7 +1262,12 @@ struct SpectreGrid {
         }
     }
 
+    // A row past MAX_ROWS is not kept, and neither are its cells.
     public void addRow() {
+        if (this.numRows >= MAX_ROWS) {
+            this.cellIdx = this.numCols;
+            return;
+        }
         this.numRows = this.numRows + 1;
         this.cellIdx = 0;
     }
@@ -1239,7 +1290,7 @@ struct SpectreGrid {
     }
 
     public unsafe void render() {
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
 
         mut i32 r = 0;
         while (r < this.numRows) {
@@ -1248,8 +1299,7 @@ struct SpectreGrid {
             while (c < this.numCols) {
                 i8* cell = this.cells + (r * MAX_COLS + c) * CELL_WIDTH;
                 i32 len = strlen(cell);
-                memcpy(buffer + position, cell, (u64)len);
-                position = position + len;
+                position = Spectre.writeText(buffer, position, str.view(cell, (size)len));
 
                 mut i32 pad = (i32)this.colWidths[c] - len + 2;
                 while (pad > 0) {
@@ -1259,7 +1309,7 @@ struct SpectreGrid {
                 c = c + 1;
             }
             buffer[position++] = 10;
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
             r = r + 1;
         }
     }
@@ -1284,15 +1334,14 @@ struct SpectreColumns {
         mut i32 numCols = termW / colW;
         if (numCols < 1) { numCols = 1; }
 
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
         mut i32 position = 0;
         i = 0;
         mut i32 col = 0;
         while (i < itemCount) {
             i8* item = items + i * itemSize;
             i32 len = strlen(item);
-            memcpy(buffer + position, item, (u64)len);
-            position = position + len;
+            position = Spectre.writeText(buffer, position, str.view(item, (size)len));
 
             mut i32 pad = colW - len;
             while (pad > 0) {
@@ -1303,7 +1352,7 @@ struct SpectreColumns {
             col = col + 1;
             if (col >= numCols) {
                 buffer[position++] = 10;
-                write(1, buffer, (u64)position);
+                buffer.flush(position);
                 position = 0;
                 col = 0;
             }
@@ -1311,7 +1360,7 @@ struct SpectreColumns {
         }
         if (position > 0) {
             buffer[position++] = 10;
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
         }
     }
 }
@@ -1319,7 +1368,7 @@ struct SpectreColumns {
 struct SpectreTextPath {
     public static unsafe void render(str path) {
         i32 len = (i32)path.length;
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
         mut i32 position = 0;
         mut i32 i = 0;
         mut i32 lastSep = -1;
@@ -1353,13 +1402,13 @@ struct SpectreTextPath {
         }
 
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 }
 
 struct SpectreEmoji {
     public static unsafe void printCheck(str message) {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         position = Spectre.writeCode(buffer, position, Spectre.FG_GREEN);
         buffer[position++] = -30;
@@ -1369,11 +1418,11 @@ struct SpectreEmoji {
         buffer[position++] = 32;
         position = Spectre.writeText(buffer, position, message);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void printCross(str message) {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         position = Spectre.writeCode(buffer, position, Spectre.FG_RED);
         buffer[position++] = -30;
@@ -1383,11 +1432,11 @@ struct SpectreEmoji {
         buffer[position++] = 32;
         position = Spectre.writeText(buffer, position, message);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void printWarning(str message) {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         position = Spectre.writeCode(buffer, position, Spectre.FG_YELLOW);
         buffer[position++] = -30;
@@ -1397,11 +1446,11 @@ struct SpectreEmoji {
         buffer[position++] = 32;
         position = Spectre.writeText(buffer, position, message);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void printInfo(str message) {
-        i8* buffer = i8[512];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[512], 512);
         mut i32 position = 0;
         position = Spectre.writeCode(buffer, position, Spectre.FG_BLUE);
         buffer[position++] = -30;
@@ -1411,7 +1460,7 @@ struct SpectreEmoji {
         buffer[position++] = 32;
         position = Spectre.writeText(buffer, position, message);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 }
 
@@ -1423,7 +1472,7 @@ struct SpectreLive {
         return l;
     }
 
-    private unsafe i32 writeCursorUp(i8* buffer, mut i32 position, i32 n) {
+    private unsafe i32 writeCursorUp(SpectreBuffer buffer, mut i32 position, i32 n) {
         position = Spectre.escStart(buffer, position);
         position = Spectre.writeNumber(buffer, position, n);
         buffer[position++] = 65;
@@ -1431,7 +1480,7 @@ struct SpectreLive {
     }
 
     public unsafe void update(str content) {
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
         mut i32 position = 0;
 
         position = Spectre.writeCursorHide(buffer, position);
@@ -1448,6 +1497,10 @@ struct SpectreLive {
             position = Spectre.writeCursorCol1(buffer, position);
 
             while (i < contentLen && content[i] != 10) {
+                if (position >= 3800) {
+                    buffer.flush(position);
+                    position = 0;
+                }
                 buffer[position++] = content[i];
                 i = i + 1;
             }
@@ -1459,20 +1512,20 @@ struct SpectreLive {
             }
 
             if (position >= 3800) {
-                write(1, buffer, (u64)position);
+                buffer.flush(position);
                 position = 0;
             }
         }
 
         if (position > 0) {
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
         }
         this.lineCount = lines;
     }
 
     public unsafe void clear() {
         if (this.lineCount <= 0) { return; }
-        i8* buffer = i8[1024];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[1024], 1024);
         mut i32 position = 0;
         position = this.writeCursorUp(buffer, position, this.lineCount);
         mut i32 i = 0;
@@ -1484,7 +1537,7 @@ struct SpectreLive {
         }
         position = this.writeCursorUp(buffer, position, this.lineCount);
         position = Spectre.writeCursorShow(buffer, position);
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
         this.lineCount = 0;
     }
 }
@@ -1520,7 +1573,7 @@ struct SpectreSelect {
         this.count = idx + 1;
     }
 
-    private unsafe void renderOptions(i8* buffer, i8* prompt, i32 selected) {
+    private unsafe void renderOptions(SpectreBuffer buffer, i8* prompt, i32 selected) {
         mut i32 position = 0;
 
         position = Spectre.writeCursorErase(buffer, position);
@@ -1551,10 +1604,10 @@ struct SpectreSelect {
             i = i + 1;
         }
 
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
-    private unsafe void renderMultiOptions(i8* buffer, i8* prompt, i32 cursor, i8* selected) {
+    private unsafe void renderMultiOptions(SpectreBuffer buffer, i8* prompt, i32 cursor, i8* selected) {
         mut i32 position = 0;
 
         position = Spectre.writeCursorErase(buffer, position);
@@ -1595,13 +1648,13 @@ struct SpectreSelect {
             i = i + 1;
         }
 
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public unsafe i32 prompt(i8* promptText) {
         Spectre.rawEnable();
         Spectre.setCursorVisible(false);
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
         mut i32 selected = 0;
 
         this.renderOptions(buffer, promptText, selected);
@@ -1615,19 +1668,19 @@ struct SpectreSelect {
                 selected = selected + 1;
             } else if (key == -3) {
                 done = true;
-            } else if (key == -5) {
+            } else if (key == -5 || key == Spectre.KEY_CLOSED) {
                 selected = -1;
                 done = true;
             }
 
             if (!done) {
-                i8* up = i8[16];
+                SpectreBuffer up = SpectreBuffer.over(i8[16], 16);
                 mut i32 upPosition = 0;
                 upPosition = Spectre.escStart(up, upPosition);
                 i32 lines = this.count + 1;
                 upPosition = Spectre.writeNumber(up, upPosition, lines);
                 up[upPosition++] = 65;
-                write(1, up, (u64)upPosition);
+                up.flush(upPosition);
                 this.renderOptions(buffer, promptText, selected);
             }
         }
@@ -1635,7 +1688,7 @@ struct SpectreSelect {
         Spectre.setCursorVisible(true);
         Spectre.rawDisable();
 
-        i8* clearBuffer = i8[512];
+        SpectreBuffer clearBuffer = SpectreBuffer.over(i8[512], 512);
         mut i32 clearPosition = 0;
         clearPosition = Spectre.escStart(clearBuffer, clearPosition);
         i32 clines = this.count + 1;
@@ -1650,17 +1703,17 @@ struct SpectreSelect {
         clearPosition = Spectre.escStart(clearBuffer, clearPosition);
         clearPosition = Spectre.writeNumber(clearBuffer, clearPosition, clines);
         clearBuffer[clearPosition++] = 65;
-        write(1, clearBuffer, (u64)clearPosition);
+        clearBuffer.flush(clearPosition);
 
         if (selected >= 0) {
-            i8* result = i8[256];
+            SpectreBuffer result = SpectreBuffer.over(i8[256], 256);
             mut i32 resultPosition = 0;
             resultPosition = Spectre.writeCode(result, resultPosition, Spectre.FG_GREEN);
             resultPosition = Spectre.writeText(result, resultPosition, "  > ");
             resultPosition = Spectre.writeText(result, resultPosition, this.options + selected * OPTION_SIZE);
             resultPosition = Spectre.writeReset(result, resultPosition);
             result[resultPosition++] = 10;
-            write(1, result, (u64)resultPosition);
+            result.flush(resultPosition);
         }
 
         return selected;
@@ -1669,7 +1722,7 @@ struct SpectreSelect {
     public unsafe void multiPrompt(i8* promptText, i8* results) {
         Spectre.rawEnable();
         Spectre.setCursorVisible(false);
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
         mut i32 cursor = 0;
         i8* selected = i8[32];
         memset(selected, 0, 32);
@@ -1689,18 +1742,18 @@ struct SpectreSelect {
                 } else {
                     selected[cursor] = 0;
                 }
-            } else if (key == -3) {
+            } else if (key == -3 || key == Spectre.KEY_CLOSED) {
                 done = true;
             }
 
             if (!done) {
-                i8* up = i8[16];
+                SpectreBuffer up = SpectreBuffer.over(i8[16], 16);
                 mut i32 upPosition = 0;
                 upPosition = Spectre.escStart(up, upPosition);
                 i32 lines = this.count + 1;
                 upPosition = Spectre.writeNumber(up, upPosition, lines);
                 up[upPosition++] = 65;
-                write(1, up, (u64)upPosition);
+                up.flush(upPosition);
                 this.renderMultiOptions(buffer, promptText, cursor, selected);
             }
         }
@@ -1710,7 +1763,7 @@ struct SpectreSelect {
 
         memcpy(results, selected, (u64)this.count);
 
-        i8* clearBuffer = i8[512];
+        SpectreBuffer clearBuffer = SpectreBuffer.over(i8[512], 512);
         mut i32 clearPosition = 0;
         clearPosition = Spectre.escStart(clearBuffer, clearPosition);
         i32 clines = this.count + 1;
@@ -1725,19 +1778,19 @@ struct SpectreSelect {
         clearPosition = Spectre.escStart(clearBuffer, clearPosition);
         clearPosition = Spectre.writeNumber(clearBuffer, clearPosition, clines);
         clearBuffer[clearPosition++] = 65;
-        write(1, clearBuffer, (u64)clearPosition);
+        clearBuffer.flush(clearPosition);
 
         mut i32 si = 0;
         while (si < this.count) {
             if (selected[si] != 0) {
-                i8* result = i8[256];
+                SpectreBuffer result = SpectreBuffer.over(i8[256], 256);
                 mut i32 resultPosition = 0;
                 resultPosition = Spectre.writeCode(result, resultPosition, Spectre.FG_GREEN);
                 resultPosition = Spectre.writeText(result, resultPosition, "  [x] ");
                 resultPosition = Spectre.writeText(result, resultPosition, this.options + si * OPTION_SIZE);
                 resultPosition = Spectre.writeReset(result, resultPosition);
                 result[resultPosition++] = 10;
-                write(1, result, (u64)resultPosition);
+                result.flush(resultPosition);
             }
             si = si + 1;
         }
@@ -1755,7 +1808,7 @@ struct SpectreText {
     const i32 JUSTIFY = 3;
 
     private static unsafe void emitLine(i8* start, i32 len, i32 width, i32 align, bool last) {
-        i8* buffer = i8[1024];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[1024], 1024);
         mut i32 position = 0;
 
         mut i32 lead = 0;
@@ -1795,12 +1848,11 @@ struct SpectreText {
                 i = i + 1;
             }
         } else {
-            memcpy(buffer + position, start, (u64)len);
-            position = position + len;
+            position = Spectre.writeText(buffer, position, str.view(start, (size)len));
         }
 
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void wrap(str text, i32 width, i32 align) {
@@ -1878,7 +1930,7 @@ struct SpectreBreakdown {
         }
         if (total <= 0) { return; }
 
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
         mut i32 position = 0;
         mut i32 used = 0;
         i = 0;
@@ -1915,7 +1967,7 @@ struct SpectreBreakdown {
             i = i + 1;
         }
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public void destroy() {
@@ -1964,10 +2016,11 @@ struct SpectreCalendar {
     }
 
     public static unsafe void render(i32 year, i32 month, i32 highlightDay) {
-        i8* buffer = i8[1024];
+        if (month < 1 || month > 12) { return; }
+        SpectreBuffer buffer = SpectreBuffer.over(i8[1024], 1024);
         mut i32 position = 0;
 
-        i8* title = i8[64];
+        SpectreBuffer title = SpectreBuffer.over(i8[64], 64);
         mut i32 titleLen = Spectre.writeText(title, 0, SpectreCalendar.monthName(month));
         title[titleLen] = 32;
         titleLen = Spectre.writeNumber(title, titleLen + 1, year);
@@ -1978,7 +2031,7 @@ struct SpectreCalendar {
             pad = pad - 1;
         }
         position = Spectre.writeCode(buffer, position, Spectre.BOLD);
-        position = Spectre.writeText(buffer, position, title);
+        position = Spectre.writeText(buffer, position, str.view(title.data, (size)titleLen));
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 10;
 
@@ -2022,7 +2075,7 @@ struct SpectreCalendar {
         if (col != 0) {
             buffer[position++] = 10;
         }
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 }
 
@@ -2075,7 +2128,7 @@ struct SpectreFiglet {
 
     public static unsafe void render(i8* text, i32 color) {
         i32 len = strlen(text);
-        i8* buffer = i8[4096];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[4096], 4096);
 
         mut i32 row = 0;
         while (row < 5) {
@@ -2103,7 +2156,7 @@ struct SpectreFiglet {
             }
             position = Spectre.writeReset(buffer, position);
             buffer[position++] = 10;
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
             row = row + 1;
         }
     }
@@ -2193,7 +2246,7 @@ struct SpectreCanvas {
     }
 
     public unsafe void render() {
-        i8* buffer = i8[8192];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[8192], 8192);
         mut i32 y = 0;
         while (y < this.height) {
             mut i32 position = 0;
@@ -2220,14 +2273,14 @@ struct SpectreCanvas {
                 buffer[position++] = 109;
                 position = Spectre.writeBytes(buffer, position, 3, 0xE2, 0x96, 0x80, 0);
                 if (position >= 8000) {
-                    write(1, buffer, (u64)position);
+                    buffer.flush(position);
                     position = 0;
                 }
                 x = x + 1;
             }
             position = Spectre.writeReset(buffer, position);
             buffer[position++] = 10;
-            write(1, buffer, (u64)position);
+            buffer.flush(position);
             y = y + 2;
         }
     }
@@ -2248,7 +2301,7 @@ struct SpectreException {
         return found;
     }
 
-    private static unsafe i32 writeSplit(i8* buffer, mut i32 position, i8* text, i32 sep1, i32 sep2, i32 tailStyle) {
+    private static unsafe i32 writeSplit(SpectreBuffer buffer, mut i32 position, i8* text, i32 sep1, i32 sep2, i32 tailStyle) {
         i32 len = strlen(text);
         i32 lastSep = SpectreException.lastIndexOf(text, len, sep1, sep2);
         i32 cut = lastSep + 1;
@@ -2266,7 +2319,7 @@ struct SpectreException {
     }
 
     public static unsafe void header(str typeName, str message) {
-        i8* buffer = i8[2048];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[2048], 2048);
         mut i32 position = 0;
         position = SpectreException.writeSplit(buffer, position, typeName, 46, 46, Spectre.BOLD);
         position = Spectre.writeText(buffer, position, ": ");
@@ -2274,11 +2327,11 @@ struct SpectreException {
         position = Spectre.writeText(buffer, position, message);
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 
     public static unsafe void frame(str method, str file, i32 line) {
-        i8* buffer = i8[2048];
+        SpectreBuffer buffer = SpectreBuffer.over(i8[2048], 2048);
         mut i32 position = 0;
         position = Spectre.writeText(buffer, position, "  ");
         position = Spectre.writeCode(buffer, position, Spectre.DIM);
@@ -2295,7 +2348,7 @@ struct SpectreException {
         position = Spectre.writeNumber(buffer, position, line);
         position = Spectre.writeReset(buffer, position);
         buffer[position++] = 10;
-        write(1, buffer, (u64)position);
+        buffer.flush(position);
     }
 }
 

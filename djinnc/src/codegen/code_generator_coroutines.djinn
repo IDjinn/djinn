@@ -87,8 +87,83 @@ impl CodeGenerator {
         arr<ptr> begin_args = [coro_id, frame_phi];
         function_context.handle = this.coro_intrinsic("llvm.coro.begin", null, 0, begin_args.data, 2, "coro.handle");
         function_context.coro_id = coro_id;
+        this.own_arguments(info);
 
         this.suspend_switch(body, "coro.init");
+    }
+
+    // The caller builds '...args' on its stack, which may be gone when the task runs. This part of the coroutine still runs
+    // inside the call, so it copies the arguments into memory that lives as long as the frame.
+    unsafe void own_arguments(FunctionInfo* info) {
+        if (!info.packs_variadic) {
+            return;
+        }
+        i32 index = info.param_types!.length - 1;
+        u32 element = this.symbols.pack_element(info.param_types!.get(index));
+        ptr given = this.body_parameter(info, index);
+        ptr data = LLVMBuildExtractValue(this.builder, given, 0, "args.data");
+        ptr length = LLVMBuildExtractValue(this.builder, given, 1, "args.length");
+        ptr i64_type = LLVMIntTypeInContext(this.context, 64);
+        ptr count = LLVMBuildIntCast2(this.builder, length, i64_type, 0, "args.count");
+        mut ptr copy = (ptr)0;
+        if (element == this.symbols_core_type("object")) {
+            arr<ptr> args = [data, count];
+            copy = this.call_reflection("copy_boxed", args.data, 2);
+        } else {
+            ptr stride = LLVMConstInt(i64_type, LLVMABISizeOfType(this.layout_data, this.llvm_type(element)), 0);
+            arr<ptr> args = [data, LLVMBuildMul(this.builder, count, stride, "args.bytes")];
+            copy = this.call_reflection("copy_bytes", args.data, 2);
+        }
+        FunctionContext* function_context = this.function_context;
+        function_context.pack = LLVMBuildInsertValue(this.builder, given, copy, 0, "args.owned");
+    }
+
+    unsafe void release_arguments() {
+        FunctionContext* function_context = this.function_context;
+        if (function_context.pack == null) {
+            return;
+        }
+        arr<ptr> params = [LLVMPointerTypeInContext(this.context, 0)];
+        arr<ptr> args = [LLVMBuildExtractValue(this.builder, function_context.pack, 0, "args.memory")];
+        this.call_runtime("__djinn_free", LLVMVoidTypeInContext(this.context), params.data, args.data, 1);
+    }
+
+    // LLVM moves a local into the coroutine frame when its address escapes, but it does not follow an address inside a
+    // struct passed by value (a view, or a struct with a pointer): the local would stay on a stack that is gone when the
+    // callee's task, or this function after an 'await', reads it. An empty inline asm that takes the address shows the escape.
+    unsafe void keep_views_in_frame(ptr<ptr> args, i32 count) {
+        FunctionContext* function_context = this.function_context;
+        if (!function_context.is_async) {
+            return;
+        }
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            if (LLVMGetTypeKind(LLVMTypeOf(args[i])) == LlvmConst.TYPE_STRUCT) {
+                this.expose_pointers(args[i]);
+            }
+        }
+    }
+
+    unsafe void expose_pointers(ptr value) {
+        if (LLVMIsConstant(value) != 0) {
+            return;
+        }
+        ptr type = LLVMTypeOf(value);
+        i32 kind = LLVMGetTypeKind(type);
+        if (kind == LlvmConst.TYPE_STRUCT) {
+            u32 fields = LLVMCountStructElementTypes(type);
+            for (mut u32 i = 0u; i < fields; i = i + 1u) {
+                i32 field_kind = LLVMGetTypeKind(LLVMStructGetTypeAtIndex(type, i));
+                if (field_kind == LlvmConst.TYPE_STRUCT || field_kind == LlvmConst.TYPE_POINTER) {
+                    this.expose_pointers(LLVMBuildExtractValue(this.builder, value, i, "view.part"));
+                }
+            }
+        } else if (kind == LlvmConst.TYPE_POINTER) {
+            arr<ptr> params = [type];
+            ptr asm_type = LLVMFunctionType(LLVMVoidTypeInContext(this.context), params.data, 1, 0);
+            ptr escape = LLVMGetInlineAsm(asm_type, "", 0, "r", 1, 1, 0, 0, 0);
+            arr<ptr> args = [value];
+            LLVMBuildCall2(this.builder, asm_type, escape, args.data, 1, "");
+        }
     }
 
     unsafe void finish_coroutine() {
@@ -111,6 +186,7 @@ impl CodeGenerator {
 
         ptr release_block = LLVMAppendBasicBlockInContext(this.context, this.current_function().function, "coro.release");
         LLVMPositionBuilderAtEnd(this.builder, function_context.cleanup_block);
+        this.release_arguments();
         arr<ptr> free_args = [function_context.coro_id, function_context.handle];
         ptr memory = this.coro_intrinsic("llvm.coro.free", null, 0, free_args.data, 2, "coro.memory");
         ptr has_memory = LLVMBuildICmp(this.builder, LlvmConst.INT_NE, memory, LLVMConstNull(pointer_llvm), "coro.owned");

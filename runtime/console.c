@@ -41,20 +41,20 @@ static int __djinn_raw_saved = 0;
 
 void __djinn_raw_enable(void)
 {
+    // a second call would save the raw mode as the original one, and the terminal would stay raw
+    if (__djinn_raw_saved) return;
 #ifdef _WIN32
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
-    GetConsoleMode(h, &__djinn_original_console_mode);
+    if (!GetConsoleMode(h, &__djinn_original_console_mode)) return;
     __djinn_raw_saved = 1;
     DWORD mode = __djinn_original_console_mode;
     mode &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT);
     SetConsoleMode(h, mode);
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD outMode;
-    GetConsoleMode(out, &outMode);
-    outMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-    SetConsoleMode(out, outMode);
+    if (GetConsoleMode(out, &outMode)) SetConsoleMode(out, outMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 #else
-    tcgetattr(STDIN_FILENO, &__djinn_original_termios);
+    if (tcgetattr(STDIN_FILENO, &__djinn_original_termios) != 0) return;
     __djinn_raw_saved = 1;
     struct termios raw = __djinn_original_termios;
     raw.c_lflag &= ~(ICANON | ECHO);
@@ -89,14 +89,26 @@ int32_t __djinn_console_open_line(int32_t set)
 int32_t __djinn_read_line(char* buf, int32_t maxLen)
 {
     if (!buf || maxLen <= 0) return 0;
+    buf[0] = '\0';
 #ifdef _WIN32
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode;
-    GetConsoleMode(h, &mode);
-    SetConsoleMode(h, mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
     DWORD bytesRead = 0;
-    ReadConsoleA(h, buf, (DWORD)(maxLen - 1), &bytesRead, NULL);
-    SetConsoleMode(h, mode);
+    if (GetConsoleMode(h, &mode))
+    {
+        SetConsoleMode(h, mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+        if (!ReadConsoleA(h, buf, (DWORD)(maxLen - 1), &bytesRead, NULL)) bytesRead = 0;
+        SetConsoleMode(h, mode);
+    }
+    else
+    {
+        // a file or a pipe: one byte at a time, so nothing after the line is taken
+        DWORD got = 0;
+        while (bytesRead < (DWORD)(maxLen - 1) && ReadFile(h, buf + bytesRead, 1, &got, NULL) && got == 1)
+        {
+            if (buf[bytesRead++] == '\n') break;
+        }
+    }
     buf[bytesRead] = '\0';
     int32_t len = (int32_t)bytesRead;
 #else
@@ -111,6 +123,7 @@ int32_t __djinn_read_line(char* buf, int32_t maxLen)
     return len;
 }
 
+/* A character, or: -1 up, -2 down, -3 enter, -4 space, -5 escape, -6 when the input is closed or is not a console. */
 int32_t __djinn_read_key(void)
 {
 #ifdef _WIN32
@@ -119,7 +132,8 @@ int32_t __djinn_read_key(void)
     DWORD count;
     while (1)
     {
-        if (!ReadConsoleInputA(h, &rec, 1, &count) || count == 0) continue;
+        if (!ReadConsoleInputA(h, &rec, 1, &count)) return -6;
+        if (count == 0) continue;
         if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
         WORD vk = rec.Event.KeyEvent.wVirtualKeyCode;
         char ch = rec.Event.KeyEvent.uChar.AsciiChar;
@@ -170,13 +184,13 @@ int32_t __djinn_read_key(void)
         if (ch != 0)
         {
             DJINN_TRACE("read_key: -> char %d", (int)ch);
-            return (int32_t)ch;
+            return (int32_t)(unsigned char)ch; // signed, a byte over 127 would look like one of the codes above
         }
         DJINN_TRACE("read_key: -> ignored (ch=0, vk=0x%04X)", vk);
     }
 #else
     unsigned char c;
-    if (read(STDIN_FILENO, &c, 1) != 1) return -5;
+    if (read(STDIN_FILENO, &c, 1) != 1) return -6;
     if (c == 27)
     {
         unsigned char seq[2];

@@ -336,7 +336,7 @@ static djinn_coro_entry_t* insert_coro(void* handle)
 
 static void release_coro(djinn_coro_entry_t* entry)
 {
-    if (entry->parent || entry->waiting) return;
+    if (entry->parent || entry->waiting || entry->context) return;
     const size_t mask = coro_table_capacity - 1;
     size_t hole = (size_t)(entry - coro_table);
     // Backward-shift deletion: an entry moves into the hole when the hole lies between its home slot and its slot.
@@ -352,11 +352,13 @@ static void release_coro(djinn_coro_entry_t* entry)
     coro_table[hole].handle = NULL;
     coro_table[hole].parent = NULL;
     coro_table[hole].waiting = 0;
+    coro_table[hole].context = NULL;
     coro_table_count--;
 }
 
 static void release_coro_table(void)
 {
+    for (size_t i = 0; i < coro_table_capacity; i++) djinn_context_release(coro_table[i].context);
     free(coro_table);
     coro_table = NULL;
     coro_table_capacity = 0;
@@ -398,11 +400,52 @@ static void* pop_continuation(void* child)
     return parent;
 }
 
+/* A task that starts gets the task-local values of the one that starts it (AsyncLocal). An entry left by a coroutine that
+ * was destroyed at the same address is overwritten too. */
+static void inherit_context(void* handle)
+{
+    if (!djinn_contexts_used() || djinn_is_in_waiting_set(handle)) return;
+    djinn_context_t* context = djinn_context_current();
+    djinn_coro_entry_t* entry = context ? insert_coro(handle) : find_coro(handle);
+    if (!entry) return;
+    djinn_context_release(entry->context);
+    entry->context = context;
+    if (!context) release_coro(entry);
+}
+
+/* Runs a coroutine until it suspends or ends, with its own task-local values as the current ones. */
+static void resume_coro(void* handle)
+{
+    djinn_context_t* outer = NULL;
+    if (djinn_contexts_used())
+    {
+        djinn_coro_entry_t* entry = find_coro(handle);
+        djinn_context_t* context = entry ? entry->context : NULL;
+        if (entry)
+        {
+            entry->context = NULL;
+            release_coro(entry);
+        }
+        outer = djinn_context_swap(context);
+    }
+    __djinn_task_depth++;
+    __djinn_coro_resume(handle);
+    __djinn_task_depth--;
+    // the first value may have been set just now, by this coroutine
+    if (djinn_contexts_used())
+    {
+        djinn_context_t* context = djinn_context_swap(outer);
+        if (context && !__djinn_coro_done(handle)) insert_coro(handle)->context = context;
+        else djinn_context_release(context);
+    }
+}
+
 void __djinn_await(void* child_handle, void* parent_handle)
 {
     DJINN_ASSERT(child_handle, "child handle is NULL");
     DJINN_ASSERT(parent_handle, "parent handle is NULL");
 
+    inherit_context(child_handle);
     insert_coro(child_handle)->parent = parent_handle;
     __djinn_mark_waiting(parent_handle);
 
@@ -430,9 +473,7 @@ DWORD WINAPI djinn_worker_thread(LPVOID arg)
 
         if (!__djinn_coro_done(handle))
         {
-            __djinn_task_depth++;
-            __djinn_coro_resume(handle);
-            __djinn_task_depth--;
+            resume_coro(handle);
             if (!__djinn_coro_done(handle))
             {
                 djinn_enqueue_task(&pool->queue, handle);
@@ -626,6 +667,8 @@ void __djinn_runtime_init(int num_threads)
     pthread_create(&djinn_rt.socket_poller_thread, NULL, djinn_socket_poller_thread_func, NULL);
 #endif
 
+    djinn_affinity_start();
+
     DJINN_TRACE("runtime initialized (threads=%d, iocp/epoll=active)", num_threads);
 }
 
@@ -692,6 +735,7 @@ void __djinn_runtime_shutdown(void)
     djinn_destroy_queue(&djinn_rt.pool.queue);
     release_coro_table();
     release_frame_cache();
+    djinn_locals_thread_end();
 
 #ifdef _WIN32
     EnterCriticalSection(&djinn_rt.file_io_mutex);
@@ -730,6 +774,7 @@ void __djinn_spawn(void* coro_handle)
 {
     DJINN_ASSERT(coro_handle, "coro handle is NULL");
     __djinn_runtime_ensure();
+    inherit_context(coro_handle);
     djinn_enqueue_task(&djinn_rt.ready_queue, coro_handle);
 }
 
@@ -879,9 +924,7 @@ static void drain_ready_queue(void* main_handle)
     {
         if (!__djinn_coro_done(remaining))
         {
-            __djinn_task_depth++;
-            __djinn_coro_resume(remaining);
-            __djinn_task_depth--;
+            resume_coro(remaining);
             if (!__djinn_coro_done(remaining))
             {
                 if (!djinn_is_waiting(remaining))
@@ -899,6 +942,7 @@ static void run_event_loop_core(void* main_handle)
 {
     DJINN_ASSERT(main_handle, "main handle is NULL");
 
+    inherit_context(main_handle);
     if (!djinn_is_in_waiting_set(main_handle))
     {
         djinn_enqueue_task(&djinn_rt.ready_queue, main_handle);
@@ -911,9 +955,7 @@ static void run_event_loop_core(void* main_handle)
         {
             if (!__djinn_coro_done(handle))
             {
-                __djinn_task_depth++;
-                __djinn_coro_resume(handle);
-                __djinn_task_depth--;
+                resume_coro(handle);
                 if (!__djinn_coro_done(handle))
                 {
                     if (djinn_is_waiting(handle))
@@ -990,9 +1032,7 @@ static void step_coro(void* handle)
 {
     if (!__djinn_coro_done(handle))
     {
-        __djinn_task_depth++;
-        __djinn_coro_resume(handle);
-        __djinn_task_depth--;
+        resume_coro(handle);
         if (!__djinn_coro_done(handle))
         {
             if (!djinn_is_waiting(handle)) djinn_enqueue_task(&djinn_rt.ready_queue, handle);
@@ -1054,6 +1094,8 @@ typedef struct djinn_job
     void (*run)(void*);
     void* argument;
     void* coro;
+    djinn_context_t* context;
+    int64_t affinity;
     struct djinn_job* next;
 } djinn_job_t;
 
@@ -1093,9 +1135,26 @@ static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 #define DJINN_YIELD() sched_yield()
 #endif
 
+/* Work moved to another thread sees the task-local values of the task that asked for it; what it changes stays there. */
+static void run_with_context(void (*run)(void*), void* argument, djinn_context_t* context)
+{
+    if (!context && !djinn_contexts_used())
+    {
+        run(argument);
+        if (!djinn_contexts_used()) return;
+    }
+    else
+    {
+        djinn_context_release(djinn_context_swap(context));
+        run(argument);
+    }
+    djinn_context_release(djinn_context_swap(NULL));
+}
+
 static DJINN_THREAD_FN(djinn_background_thread)
 {
     (void)arg;
+    djinn_affinity_follow_loop();
     for (;;)
     {
         JOBS_LOCK();
@@ -1103,13 +1162,15 @@ static DJINN_THREAD_FN(djinn_background_thread)
         if (jobs_stop)
         {
             JOBS_UNLOCK();
+            djinn_locals_thread_end();
             break;
         }
         djinn_job_t* job = jobs_head;
         jobs_head = job->next;
         if (!jobs_head) jobs_tail = NULL;
         JOBS_UNLOCK();
-        job->run(job->argument);
+        djinn_affinity_apply(job->affinity);
+        run_with_context(job->run, job->argument, job->context);
         if (job->coro)
         {
             djinn_post_ready(job->coro);
@@ -1164,6 +1225,7 @@ static void stop_background_workers(void)
     while (jobs_head)
     {
         djinn_job_t* next = jobs_head->next;
+        djinn_context_release(jobs_head->context);
         free(jobs_head);
         jobs_head = next;
     }
@@ -1181,6 +1243,8 @@ static void push_job(void (*run)(void*), void* argument, void* coro, int urgent)
     job->run = run;
     job->argument = argument;
     job->coro = coro;
+    job->context = djinn_context_current();
+    job->affinity = djinn_affinity_for_work(coro == NULL);
     JOBS_LOCK();
     if (urgent)
     {
@@ -1222,13 +1286,18 @@ typedef struct
     void (*run)(void*);
     void* argument;
     void* coro;
+    djinn_context_t* context;
+    int64_t affinity;
 } djinn_own_thread_t;
 
 static DJINN_THREAD_FN(djinn_own_thread)
 {
     djinn_own_thread_t job = *(djinn_own_thread_t*)arg;
     free(arg);
-    job.run(job.argument);
+    djinn_affinity_follow_loop();
+    djinn_affinity_apply(job.affinity);
+    run_with_context(job.run, job.argument, job.context);
+    djinn_locals_thread_end();
     djinn_post_ready(job.coro);
     __atomic_sub_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
     return 0;
@@ -1247,6 +1316,8 @@ void __djinn_thread_run(void (*run)(void*), void* argument, void* coro)
     job->run = run;
     job->argument = argument;
     job->coro = coro;
+    job->context = djinn_context_current();
+    job->affinity = djinn_affinity_for_work(0);
     __atomic_add_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
 #ifdef _WIN32
     HANDLE thread = CreateThread(NULL, 0, djinn_own_thread, job, 0, NULL);
@@ -1263,6 +1334,7 @@ void __djinn_thread_run(void (*run)(void*), void* argument, void* coro)
         return;
     }
 #endif
+    djinn_context_release(job->context);
     free(job);
     __atomic_sub_fetch(&background_jobs, 1, __ATOMIC_ACQ_REL);
     run(argument);
