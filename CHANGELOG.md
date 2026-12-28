@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An enum variant with the largest `i64` value made the parser panic (R10008) while counting the next value; a variant after it
+  without a value is now a syntax error. Found by
+  the `djinnc_parser` fuzzer.
+
 ## [0.15.6] - 2026-12-25
 
 ### Added
