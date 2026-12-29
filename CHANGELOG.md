@@ -4,8 +4,17 @@
 
 ## [0.15.7] - 2026-12-29
 
+### Added
+
+- `default(T?)` is an optional that holds the default of `T`, and `default(T*?)` is null.
+- Hint E6027: a cast of a variable or field to the type it already has.
+- std: constants in `char` for the invisible and control characters of Unicode: spaces, line breaks, zero-width
+  characters and text direction marks.
+
 ### Changed
 
+- `default` of an enum or union is an error (E3100), also when a generic is instantiated with one: the zero value does not
+  have to be a variant. Write the variant wanted. A union shaped like an optional counts as one.
 - std: the hash of a `str` or `string` is now 28 bits, the width cached in literals, so a literal and a text built at run
   time with the same bytes hash alike. A hash computed at compile time matches it.
 - std: a `string` keeps the hash it calculates, in its `meta`; `StringMeta.hash_of` calculates it.
