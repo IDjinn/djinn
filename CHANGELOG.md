@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `default(T?)` is an optional that holds the default of `T`, and `default(T*?)` is null.
+- Hint E6027: a cast of a variable or field to the type it already has.
+- std: constants in `char` for the invisible and control characters of Unicode: spaces, line breaks, zero-width
+  characters and text direction marks.
+
+### Changed
+
+- `default` of an enum or union is an error (E3100), also when a generic is instantiated with one: the zero value does not
+  have to be a variant. Write the variant wanted. A union shaped like an optional counts as one.
+
 ### Fixed
 
 - An enum variant with the largest `i64` value made the parser panic (R10008) while counting the next value; a variant after it
