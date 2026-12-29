@@ -1,0 +1,142 @@
+namespace djinnc;
+
+// 'value.switch' in the completion list of a value of an enum or a union: it becomes a switch with every variant.
+//   - in a value position, the switch expression;
+//   - as a statement, 'switch (value)' for an enum without payloads, and an 'if' chain of 'is' for a union, which the
+//     switch statement does not take.
+struct SwitchSnippet {
+    // The number of payload values of a variant of a union, from its declaration 'Name(T, U)'.
+    static unsafe i32 payloads(ptr<i8> detail) {
+        mut i32 depth = 0;
+        mut i32 count = 0;
+        mut bool content = false;
+        for (mut i32 i = 0; detail != null && detail[i] != 0; i = i + 1) {
+            char c = (char)detail[i];
+            if (c == ')' || c == '>') {
+                depth = depth - 1;
+            }
+            if (depth == 1 && c == ',') {
+                count = count + 1;
+            } else if (depth >= 1 && c != ' ') {
+                content = true;
+            }
+            if (c == '(' || c == '<') {
+                depth = depth + 1;
+            }
+        }
+        return content ? count + 1 : 0;
+    }
+
+    static unsafe void bindings(ByteBuffer* text, i32 count) {
+        for (mut i32 i = 0; i < count; i = i + 1) {
+            text.append(" value");
+            if (count > 1) {
+                text.append_int((i64)(i + 1));
+            }
+        }
+    }
+
+    // The first code token of the name chain that ends at 'last' ('a', 'this.a.b'), or -1.
+    static unsafe i32 receiver(Unit* u, i32 last) {
+        mut i32 first = last;
+        if (!u.is_name(first) && !u.is_word(first, "this")) {
+            return 0 - 1;
+        }
+        while (u.is_punct(first - 1, 46) && (u.is_name(first - 2) || u.is_word(first - 2, "this"))) {
+            first = first - 2;
+        }
+        return first;
+    }
+
+    // `dot` is the code token of the '.', `offset` the cursor.
+    public static unsafe void item(ByteBuffer* out, Unit* u, i32 dot, i32 offset, ptr<i8> owner, bool* any) {
+        i32 first = SwitchSnippet.receiver(u, dot - 1);
+        Sym* type = owner == null ? (Sym*)0 : Resolve.type_named(u, Resolve.without_suffixes(owner));
+        if (first < 0 || type == null || type.kind != SK.ENUM) {
+            return;
+        }
+        i32 from = u.tstart[u.code[first]];
+        i32 line = u.line_of(offset);
+        if (u.line_of(from) != line) {
+            return;
+        }
+        PointerList* variants = PointerList.create();
+        for (mut i32 i = 0; i < type.unit.syms.length; i = i + 1) {
+            Sym* sym = (Sym*)type.unit.syms.get(i);
+            if (sym.parent == type && sym.kind == SK.ENUM_MEMBER) {
+                variants.push((ptr)sym);
+            }
+        }
+        if (variants.length == 0) {
+            return;
+        }
+        bool is_union = type.detail != null && Paths.contains(type.detail, "union ");
+        ByteBuffer* subject = ByteBuffer.create();
+        subject.append_slice(u.text + from, u.tend[u.code[dot - 1]] - from);
+        i32 before = first - 1;
+        bool statement = before < 0 || u.is_punct(before, 123) || u.is_punct(before, 125) || u.is_punct(before, 59) || u.is_punct(before, 58) || u.is_punct(before, 41) || u.is_word(before, "else");
+        ByteBuffer* text = ByteBuffer.create();
+        if (!statement) {
+            text.append("switch ");
+            text.append(subject.cstr());
+            text.append(" {\n");
+        } else if (!is_union) {
+            text.append("switch (");
+            text.append(subject.cstr());
+            text.append(") {\n");
+        }
+        for (mut i32 i = 0; i < variants.length; i = i + 1) {
+            Sym* variant = (Sym*)variants.get(i);
+            i32 values = is_union ? SwitchSnippet.payloads(variant.detail) : 0;
+            if (!statement) {
+                text.append("\t");
+                text.append(variant.name);
+                SwitchSnippet.bindings(text, values);
+                text.append(" -> $");
+                text.append_int((i64)(i + 1));
+                text.append(i + 1 < variants.length ? ",\n" : "\n");
+            } else if (!is_union) {
+                text.append("\tcase ");
+                text.append(type.name);
+                text.append("::");
+                text.append(variant.name);
+                text.append(": {\n\t\t$");
+                text.append_int((i64)(i + 1));
+                text.append("\n\t}\n");
+            } else {
+                text.append(i == 0 ? "if (" : " else if (");
+                text.append(subject.cstr());
+                text.append(" is ");
+                text.append(type.name);
+                text.append("::");
+                text.append(variant.name);
+                SwitchSnippet.bindings(text, values);
+                text.append(") {\n\t$");
+                text.append_int((i64)(i + 1));
+                text.append("\n}");
+            }
+        }
+        if (!statement || !is_union) {
+            text.append("}");
+        }
+        if (any[0]) {
+            out.append(",");
+        }
+        any[0] = true;
+        ByteBuffer* filter = ByteBuffer.create();
+        filter.append(subject.cstr());
+        filter.append(".switch");
+        out.append("{\"label\":\"switch\",\"kind\":15,\"detail\":");
+        ByteBuffer* detail = ByteBuffer.create();
+        detail.append("every variant of ");
+        detail.append(type.name);
+        out.append_json_string(detail.cstr());
+        out.append(",\"filterText\":");
+        out.append_json_string(filter.cstr());
+        out.append(",\"insertTextFormat\":2,\"insertTextMode\":2,\"textEdit\":{\"range\":");
+        Lsp.range(out, u, from, offset);
+        out.append(",\"newText\":");
+        out.append_json_string(text.cstr());
+        out.append("}}");
+    }
+}
