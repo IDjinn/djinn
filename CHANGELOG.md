@@ -2,8 +2,21 @@
 
 ## [Unreleased]
 
+## [0.15.7] - 2026-12-29
+
+### Changed
+
+- std: the hash of a `str` or `string` is now 28 bits, the width cached in literals, so a literal and a text built at run
+  time with the same bytes hash alike. A hash computed at compile time matches it.
+- std: a `string` keeps the hash it calculates, in its `meta`; `StringMeta.hash_of` calculates it.
+- std: `==` on `object` compares values: a `str` and a `string` by their text, numbers, pointers and enums of the same
+  type by their bytes. Other values are equal only when they are the same value.
+- std: `==` on `str` and `string` compares the lengths before the cached hashes.
+
 ### Fixed
 
+- std: `object.hash()` mixed only the type, so every value of a type had the same hash. It now follows the value, as
+  `==` does, and an `object` with null data no longer crashes.
 - An enum variant with the largest `i64` value made the parser panic (R10008) while counting the next value; a variant after it
   without a value is now a syntax error. Found by
   the `djinnc_parser` fuzzer.
