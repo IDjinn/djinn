@@ -1,0 +1,244 @@
+namespace djinnc;
+
+// Hints about a shorter way to write the same thing.
+// H6028: a zero cast to a pointer, which 'null' says.
+// H6029: a variable declared only to be returned by the next statement.
+// H6030: the elements of a new array written one by one, which an array literal says once.
+// H6031: a string literal with a line break inside its quotes, which '\n' says.
+// H6032: the fields of a new struct assigned one by one, which an initializer says once.
+struct LintSuggestions {
+    static const i32 MINIMUM_ELEMENTS = 3;
+    static const i32 MINIMUM_FIELDS = 3;
+
+    // Only where the other side gives 'null' its type: an 'auto' or an argument of a generic call would not.
+    static unsafe void null_cast(LintWarnings* lint, Node* node, Node* parent) {
+        Node*? operand = node.first();
+        if (node.op() != CastForm.PLAIN || operand == null || operand.kind() != NodeKind::INT_LITERAL || operand.int_value() != 0
+            || node.value_type() == 0 || !Types.is_pointer(node.value_type())) {
+            return;
+        }
+        if (!LintSuggestions.types_null(parent)) {
+            return;
+        }
+        NodeSpan span = NodeSpan.extent(node);
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = span.file;
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        fixes.add("Write 'null'", true, file, tokens.start(span.low), NodeSpan.end_of(file, span.high), "null");
+        lint.report_fix(node, DiagnosticWarnings.NULL_SUGGESTED, "write 'null' instead of casting zero to a pointer", fixes);
+    }
+
+    static bool types_null(Node* parent) {
+        NodeKind kind = parent.kind();
+        if (kind == NodeKind::VAR_DECL) {
+            TypeRef*? written = parent.type();
+            return written != null && written.kind != TypeKind.AUTO;
+        }
+        if (kind == NodeKind::BINARY) {
+            return parent.op_kind() == TokenKind::EQUAL_EQUAL || parent.op_kind() == TokenKind::BANG_EQUAL;
+        }
+        return kind == NodeKind::RETURN || kind == NodeKind::ASSIGN || kind == NodeKind::FIELD_INIT;
+    }
+
+    static unsafe void block(LintWarnings* lint, Node* node) {
+        for (mut i32 i = 0; i + 1 < node.count(); i = i + 1) {
+            Node* declaration = node.child(i)!;
+            if (declaration.kind() != NodeKind::VAR_DECL) {
+                continue;
+            }
+            LintSuggestions.returned_local(lint, declaration, node.child(i + 1)!);
+            LintSuggestions.filled_array(lint, node, i);
+            LintSuggestions.filled_struct(lint, node, i);
+        }
+    }
+
+    static unsafe void returned_local(LintWarnings* lint, Node* declaration, Node* next) {
+        Node*? initializer = declaration.first();
+        if (next.kind() != NodeKind::RETURN || initializer == null) {
+            return;
+        }
+        Node*? returned = next.first();
+        ptr<i8> name = declaration.text();
+        FunctionInfo* info = lint.function;
+        // a conversion on the way out would be lost with the declared type
+        if (returned == null || returned.kind() != NodeKind::IDENTIFIER || returned.name() != declaration.name()
+            || returned.value_type() != info.return_type || name == null || Strings.starts_with(name, 0, (i32)strlen(name), "__")) {
+            return;
+        }
+        lint.report_fix(returned, DiagnosticWarnings.RETURNED_LOCAL,
+            LintWarnings.named_message("'", name, "' is declared only to be returned: return the value"),
+            LintSuggestions.inline_return(declaration, initializer, next, returned));
+    }
+
+    // 'T x = value; return x;' becomes 'return value;'. None when a comment between them would be lost.
+    static unsafe DiagnosticFixes* inline_return(Node* declaration, Node* initializer, Node* next, Node* returned) {
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(next.token);
+        NodeSpan value = NodeSpan.extent(initializer);
+        mut u32 start = tokens.start(declaration.token);
+        u32 value_start = tokens.start(value.low);
+        u32 value_end = NodeSpan.end_of(file, value.high);
+        NodeSpan last = NodeSpan.extent(returned);
+        mut u32 end = NodeSpan.end_of(file, last.high);
+        while (end < file.length && file.text[end - 1u] != 59) {
+            end = end + 1u;
+        }
+        if (LintSuggestions.has_comment(file, start, value_start) || LintSuggestions.has_comment(file, value_end, end)) {
+            return fixes;
+        }
+        ByteBuffer* text = ByteBuffer.create();
+        text.append("return ");
+        text.append_slice(file.text + value_start, (i32)(value_end - value_start));
+        text.append(";");
+        fixes.add("Return the value directly", true, file, start, end, text.cstr());
+        return fixes;
+    }
+
+    static unsafe bool has_comment(SourceFile* file, u32 start, u32 end) {
+        for (mut u32 i = start; i + 1u < end; i = i + 1u) {
+            if (file.text[i] == 47 && (file.text[i + 1u] == 47 || file.text[i + 1u] == 42)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The run of 'x[0] = a; x[1] = b; ...' right after the declaration of 'x'.
+    static unsafe void filled_array(LintWarnings* lint, Node* block, i32 at) {
+        Node* declaration = block.child(at)!;
+        mut i32 elements = 0;
+        for (mut i32 i = at + 1; i < block.count(); i = i + 1) {
+            if (!LintSuggestions.writes_element(block.child(i)!, declaration.name(), elements)) {
+                break;
+            }
+            elements = elements + 1;
+        }
+        if (elements < LintSuggestions.MINIMUM_ELEMENTS) {
+            return;
+        }
+        lint.report(block.child(at + 1)!.first(), DiagnosticWarnings.ARRAY_LITERAL_SUGGESTED,
+            LintWarnings.named_message("the elements of '", declaration.text(),
+                "' are written one by one: build it with an array literal '[a, b, c]'"));
+    }
+
+    static unsafe bool writes_element(Node* statement, u32 name, i32 index) {
+        if (statement.kind() != NodeKind::EXPR_STMT) {
+            return false;
+        }
+        Node* assign = statement.first()!;
+        if (assign.kind() != NodeKind::ASSIGN || assign.first() == null || assign.second() == null) {
+            return false;
+        }
+        Node* target = assign.first()!;
+        if (target.kind() != NodeKind::INDEX || target.symbol_kind() == SymbolKind.OPERATOR) {
+            return false;
+        }
+        Node* holder = target.first()!;
+        Node* position = target.second()!;
+        if (holder.kind() != NodeKind::IDENTIFIER || holder.name() != name || position.kind() != NodeKind::INT_LITERAL
+            || position.int_value() != (i64)index) {
+            return false;
+        }
+        u32 type = holder.value_type();
+        if (type == 0 || (!Types.is_pointer(type) && !Types.is_array(type))) {
+            return false;
+        }
+        // a value read from the array itself needs the elements before it
+        return !LintVisitor.any(assign.second(), (n) => n.kind() == NodeKind::IDENTIFIER && n.name() == name);
+    }
+
+    // The run of 'x.a = 1; x.b = 2; ...' right after 'x' is made empty. A value that reads 'x' ends the run: it has to
+    // stay after the initializer.
+    static unsafe void filled_struct(LintWarnings* lint, Node* block, i32 at) {
+        Node* declaration = block.child(at)!;
+        if (!LintSuggestions.starts_empty(declaration.first())) {
+            return;
+        }
+        mut i32 fields = 0;
+        for (mut i32 i = at + 1; i < block.count(); i = i + 1) {
+            if (!LintSuggestions.writes_field(block.child(i)!, declaration.name())) {
+                break;
+            }
+            fields = fields + 1;
+        }
+        if (fields < LintSuggestions.MINIMUM_FIELDS) {
+            return;
+        }
+        lint.report(block.child(at + 1)!.first(), DiagnosticWarnings.INITIALIZER_SUGGESTED,
+            LintWarnings.named_message("the fields of '", declaration.text(),
+                "' are assigned one by one: set them with an initializer '{ .field = value, ... }'"));
+    }
+
+    // Nothing, '{}', 'new T' or a cast of zeroed memory.
+    static unsafe bool starts_empty(Node*? initializer) {
+        if (initializer == null) {
+            return true;
+        }
+        NodeKind kind = initializer.kind();
+        if (kind == NodeKind::STRUCT_INIT || kind == NodeKind::NEW_EXPR) {
+            return initializer.count() == 0;
+        }
+        if (kind != NodeKind::CAST || initializer.first() == null || initializer.first()!.kind() != NodeKind::CALL) {
+            return false;
+        }
+        Node*? callee = initializer.first()!.first();
+        ptr<i8> name = callee == null ? (ptr<i8>)null : callee.text();
+        return name != null && (Strings.same(name, "zalloc") || Strings.same(name, "__djinn_alloc_zeroed"));
+    }
+
+    static unsafe bool writes_field(Node* statement, u32 name) {
+        if (statement.kind() != NodeKind::EXPR_STMT) {
+            return false;
+        }
+        Node* assign = statement.first()!;
+        if (assign.kind() != NodeKind::ASSIGN || assign.first() == null || assign.second() == null) {
+            return false;
+        }
+        Node* target = assign.first()!;
+        if (target.kind() != NodeKind::FIELD_ACCESS || target.symbol_kind() != SymbolKind.FIELD) {
+            return false;
+        }
+        Node* holder = target.first()!;
+        return holder.kind() == NodeKind::IDENTIFIER && holder.name() == name
+            && !LintVisitor.any(assign.second(), (n) => n.kind() == NodeKind::IDENTIFIER && n.name() == name);
+    }
+
+    static unsafe void line_break(LintWarnings* lint, Node* node) {
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(node.token);
+        u32 start = tokens.start(node.token);
+        // a '"""' literal is written over several lines on purpose
+        if (start + 2u > file.length || file.text[start] != 34 || file.text[start + 1u] == 34) {
+            return;
+        }
+        mut u32 closing = start + 1u;
+        while (closing < file.length && file.text[closing] != 34) {
+            closing = closing + (file.text[closing] == 92 ? 2u : 1u);
+        }
+        if (closing >= file.length) {
+            return;
+        }
+        u32 end = closing + 1u;
+        ByteBuffer* text = ByteBuffer.create();
+        mut bool broken = false;
+        for (mut u32 i = start; i < end; i = i + 1u) {
+            if (file.text[i] == 13 && file.text[i + 1u] == 10) {
+                continue;
+            }
+            if (file.text[i] == 10) {
+                text.append("\\n");
+                broken = true;
+            } else {
+                text.append_slice(file.text + i, 1);
+            }
+        }
+        if (!broken) {
+            return;
+        }
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        fixes.add("Write the line break as '\\n'", true, file, start, end, text.cstr());
+        lint.report_fix(node, DiagnosticWarnings.LINE_BREAK_IN_STRING,
+            "this string has a line break inside its quotes: write it as '\\n'", fixes);
+    }
+}

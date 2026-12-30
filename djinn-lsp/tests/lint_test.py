@@ -46,7 +46,7 @@ for d in diagnostics:
 check("unclosed bracket is reported on its line", any(d["range"]["start"]["line"] == 3 for d in by_code.get("unclosed-bracket", [])), diagnostics)
 check("unmatched bracket is reported on its line", any(d["range"]["start"]["line"] == 9 for d in by_code.get("unmatched-bracket", [])), diagnostics)
 check("unterminated string is reported on its line", any(d["range"]["start"]["line"] == 12 for d in by_code.get("unterminated-literal", [])), diagnostics)
-check("lexical findings are errors from djinn-lsp", all(d["severity"] == 1 and d["source"] == "djinn-lsp" for d in diagnostics), diagnostics)
+check("lexical findings are errors from djinn-lsp", all(d["severity"] == 1 and d["source"] == "djinn-lsp" for d in diagnostics if d.get("code") != "naming"), diagnostics)
 
 
 def fix_for(code):

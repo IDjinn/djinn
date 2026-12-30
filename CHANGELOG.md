@@ -9,6 +9,11 @@
 - Language server: Format Document for `.djinn` code, using the compiler's parser to find the statements.
 - Language server: the hint `redundant-braces`, with a quick fix, on an `if` whose block only leaves.
 - Language server: `value.switch` completes into every variant of an enum or a union.
+- Hints E6028 to E6032: write `null` for a zero cast to a pointer, return a value without a variable, build an array
+  with a literal, write `\n` instead of a line break inside a string, and set the fields of a new struct with an
+  initializer.
+- Language server: the hint `naming`, for the C# conventions (PascalCase; camelCase for private fields, parameters and
+  locals).
 
 ### Changed
 
