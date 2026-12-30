@@ -1,0 +1,379 @@
+namespace djinnc;
+
+// An open bracket while formatting.
+struct FormatFrame {
+    i32 opener;
+    // the indent of the line that the bracket belongs to: its closer goes back there
+    i32 base;
+    // the braces of a 'switch' statement: what follows a 'case' goes one step further
+    bool cases;
+    // how far in its 'case' labels are
+    i32 labels;
+}
+
+// textDocument/formatting for the code itself (the bodies of 'css!' and 'html!' are in ext/format.djinn). Only the white
+// space between tokens changes, so the meaning cannot:
+//   - the first line of a statement is indented by the braces around it; the other lines of the statement move with it;
+//   - '{' joins the header it belongs to, '} else' is one line, and a '}' that ends a block of several lines has its own;
+//   - 'if (', ') {' and the operator declarations ('operator < (') get their space.
+// A file with lexical errors or unbalanced brackets, and the bodies of macros, are left as they are.
+struct CodeFormat {
+    Unit* u;
+    ByteBuffer* out;
+    bool* any;
+    i32 step;
+    bool spaces;
+
+    FormatFrame* frames;
+    i32 depth;
+    // for each code token, the indent its line ends up with
+    ptr<i32> indents;
+    // by raw token: inside a macro, or the '(' of an operator declaration
+    ptr<i8> frozen;
+    ptr<i8> operator_paren;
+    // by byte offset: where the compiler's parser started a declaration, a member or a statement
+    ptr<i8> starts;
+
+    // the indent of the current line, and how far it moved
+    i32 line_indent;
+    i32 shift;
+
+    public static unsafe void append_edits(ByteBuffer* out, bool* any, Unit* u, i32 tab_size, bool spaces) {
+        if (u.token_count == 0 || !CodeFormat.balanced(u)) {
+            return;
+        }
+        ptr<i8> starts = Statements.of(u);
+        if (starts == null) {
+            return;
+        }
+        CodeFormat* format = (CodeFormat*)Memory.zalloc(sizeof(CodeFormat));
+        format.u = u;
+        format.starts = starts;
+        format.out = out;
+        format.any = any;
+        format.step = tab_size > 0 ? tab_size : 4;
+        format.spaces = spaces;
+        format.frames = (FormatFrame*)Memory.zalloc(sizeof(FormatFrame) * (u64)(u.code_count + 1));
+        format.indents = (ptr<i32>)Memory.zalloc((u64)(u.code_count + 1) * 4);
+        format.frozen = (ptr<i8>)Memory.zalloc((u64)(u.token_count + 1));
+        format.operator_paren = (ptr<i8>)Memory.zalloc((u64)(u.token_count + 1));
+        format.mark();
+        for (mut i32 i = 0; i < u.token_count; i = i + 1) {
+            format.token(i);
+        }
+    }
+
+    static unsafe bool balanced(Unit* u) {
+        for (mut i32 i = 0; i < u.token_count; i = i + 1) {
+            if (u.tkind[i] == Tk.ERROR) {
+                return false;
+            }
+        }
+        for (mut i32 c = 0; c < u.code_count; c = c + 1) {
+            bool bracket = u.is_punct(c, 40) || u.is_punct(c, 91) || u.is_punct(c, 123) || u.is_punct(c, 41) || u.is_punct(c, 93) || u.is_punct(c, 125);
+            if (bracket && u.match[c] < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    unsafe void mark() {
+        Unit* u = this.u;
+        for (mut i32 c = 0; c < u.code_count; c = c + 1) {
+            mut i32 open = 0 - 1;
+            if (u.is_name(c) && u.is_punct(c + 1, 33) && (u.is_punct(c + 2, 40) || u.is_punct(c + 2, 91) || u.is_punct(c + 2, 123))) {
+                open = c + 2;
+            } else if (u.is_word(c, "macro")) {
+                mut i32 at = c + 1;
+                while (at < u.code_count && !u.is_punct(at, 123) && !u.is_punct(at, 59)) {
+                    at = at + 1;
+                }
+                open = u.is_punct(at, 123) ? at : 0 - 1;
+            } else if (u.is_word(c, "operator")) {
+                mut i32 at = c + 1;
+                // 'operator ()('
+                if (u.is_punct(at, 40) && u.is_punct(at + 1, 41)) {
+                    at = at + 2;
+                }
+                while (at < c + 6 && at < u.code_count && !u.is_punct(at, 40)) {
+                    at = at + 1;
+                }
+                // 'get[](' and 'set[](' stay as they are
+                if (u.is_punct(at, 40) && u.kind_at(at - 1) == Tk.PUNCT && !u.is_punct(at - 1, 93)) {
+                    this.operator_paren[u.code[at]] = 1;
+                }
+            }
+            if (open >= 0 && u.match[open] > open) {
+                for (mut i32 i = u.code[open] + 1; i <= u.code[u.match[open]]; i = i + 1) {
+                    this.frozen[i] = 1;
+                }
+            }
+        }
+    }
+
+    // The columns of the white space that starts the line of 'offset'.
+    unsafe i32 columns(i32 offset) {
+        Unit* u = this.u;
+        mut i32 at = u.line_starts[u.line_of(offset)];
+        mut i32 columns = 0;
+        while (at < u.length && (u.text[at] == 32 || u.text[at] == 9)) {
+            columns = columns + (u.text[at] == 9 ? this.step : 1);
+            at = at + 1;
+        }
+        return columns;
+    }
+
+    unsafe void indent(ByteBuffer* text, mut i32 columns) {
+        while (!this.spaces && columns >= this.step) {
+            text.append_char((char)(9));
+            columns = columns - this.step;
+        }
+        for (mut i32 i = 0; i < columns; i = i + 1) {
+            text.append_char((char)(32));
+        }
+    }
+
+    unsafe bool newline_between(i32 from, i32 to) {
+        for (mut i32 i = from; i < to; i = i + 1) {
+            if (this.u.text[i] == 10) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Replaces the bytes [from, to), which hold white space only, when 'text' differs from them.
+    unsafe void replace(i32 from, i32 to, ByteBuffer* text) {
+        Unit* u = this.u;
+        if (Format.same(u, from, to, text)) {
+            return;
+        }
+        if (this.any[0]) {
+            this.out.append(",");
+        }
+        this.any[0] = true;
+        this.out.append("{\"range\":");
+        Lsp.range(this.out, u, from, to);
+        this.out.append(",\"newText\":");
+        this.out.append_json_string(text.cstr());
+        this.out.append("}");
+    }
+
+    // The code token before the raw token 'i', or -1.
+    unsafe i32 code_before(i32 i) {
+        mut i32 at = i - 1;
+        while (at >= 0 && this.u.code_of[at] < 0) {
+            at = at - 1;
+        }
+        return at < 0 ? 0 - 1 : this.u.code_of[at];
+    }
+
+    // Whether the '{' at 'c' belongs to what is before it, so it goes on that line.
+    unsafe bool joins(i32 c) {
+        Unit* u = this.u;
+        i32 before = c - 1;
+        // after a 'where' clause the brace keeps its own line
+        for (mut i32 at = before; at >= 0 && !u.is_punct(at, 59) && !u.is_punct(at, 123) && !u.is_punct(at, 125); at = at - 1) {
+            if (u.is_word(at, "where")) {
+                return false;
+            }
+        }
+        if (u.is_punct(before, 41) || u.is_word(before, "else") || u.is_word(before, "do") || u.is_word(before, "try") || u.is_word(before, "unsafe")) {
+            return true;
+        }
+        if (!u.is_name(before) && !u.is_punct(before, 62)) {
+            return false;
+        }
+        for (mut i32 at = before; at >= 0; at = at - 1) {
+            if (u.is_punct(at, 59) || u.is_punct(at, 123) || u.is_punct(at, 125)) {
+                return false;
+            }
+            if (u.is_word(at, "struct") || u.is_word(at, "union") || u.is_word(at, "enum") || u.is_word(at, "interface") || u.is_word(at, "impl")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the braces that the '}' at 'c' closes are on different lines.
+    unsafe bool spans_lines(i32 c) {
+        Unit* u = this.u;
+        i32 open = u.match[c];
+        return open >= 0 && this.newline_between(u.tstart[u.code[open]], u.tstart[u.code[c]]);
+    }
+
+    // Whether the code token 'c' starts a statement, a member or an item of a braced list.
+    unsafe bool starts_statement(i32 c, i32 before) {
+        Unit* u = this.u;
+        if (c >= 0 && this.starts[u.tstart[u.code[c]]] != 0) {
+            return true;
+        }
+        // what the parser does not record: the items of a braced list (variants, initializers), 'case' labels, and the
+        // comments of a block
+        bool in_braces = this.depth == 0 || u.is_punct(this.frames[this.depth - 1].opener, 123);
+        if (!in_braces) {
+            return false;
+        }
+        if (c < 0) {
+            return before < 0 || u.is_punct(before, 123) || u.is_punct(before, 59) || u.is_punct(before, 125) || u.is_punct(before, 44) || u.is_punct(before, 58);
+        }
+        if (u.is_word(c, "case") || u.is_word(c, "default")) {
+            return true;
+        }
+        return before >= 0 && (u.is_punct(before, 123) || u.is_punct(before, 44)) && u.kind_at(c) != Tk.PUNCT;
+    }
+
+    // The indent of a statement of the innermost braces; 'label' for a 'case' or a 'default'.
+    unsafe i32 block_indent(bool label) {
+        if (this.depth == 0) {
+            return 0;
+        }
+        FormatFrame* frame = &this.frames[this.depth - 1];
+        if (!frame.cases) {
+            return frame.base + this.step;
+        }
+        return frame.base + frame.labels + (label ? 0 : this.step);
+    }
+
+    // The indent of the raw token 'i', which starts a line.
+    unsafe i32 wanted(i32 i) {
+        Unit* u = this.u;
+        i32 c = u.code_of[i];
+        i32 old = this.columns(u.tstart[i]);
+        if (c >= 0 && (u.is_punct(c, 41) || u.is_punct(c, 93) || u.is_punct(c, 125)) && this.depth > 0) {
+            return this.frames[this.depth - 1].base;
+        }
+        i32 before = this.code_before(i);
+        if (this.starts_statement(c, before)) {
+            mut i32 next = c;
+            for (mut i32 at = i + 1; next < 0 && at < u.token_count; at = at + 1) {
+                next = u.code_of[at];
+            }
+            bool label = u.is_word(next, "case") || u.is_word(next, "default");
+            return this.block_indent(label);
+        }
+        i32 moved = old + this.shift;
+        return moved < 0 ? 0 : moved;
+    }
+
+    unsafe void token(i32 i) {
+        Unit* u = this.u;
+        i32 c = u.code_of[i];
+        mut i32 from = i == 0 ? 0 : u.tend[i - 1];
+        if (i == 0 && u.length >= 3 && (i32)(u8)u.text[0] == 239) {
+            from = 3;
+        }
+        i32 to = u.tstart[i];
+        mut i32 newlines = 0;
+        mut bool carriage = false;
+        for (mut i32 at = from; at < to; at = at + 1) {
+            if (u.text[at] == 10) {
+                newlines = newlines + 1;
+            } else if (u.text[at] == 13) {
+                carriage = true;
+            }
+        }
+        bool frozen = this.frozen[i] != 0;
+        mut bool space = false;
+        if (!frozen && c > 0 && u.code_of[i - 1] == c - 1) {
+            bool header = u.is_punct(c, 123) && this.joins(c);
+            bool chained = u.is_word(c, "else") && u.is_punct(c - 1, 125) && this.spans_lines(c - 1);
+            bool symbol = u.is_word(c - 1, "operator") && u.kind_at(c) == Tk.PUNCT;
+            if (newlines > 0) {
+                if (header || chained) {
+                    newlines = 0;
+                    space = true;
+                }
+            } else if (to == from) {
+                bool condition = u.is_punct(c, 40) && (u.is_word(c - 1, "if") || u.is_word(c - 1, "for") || u.is_word(c - 1, "while") || u.is_word(c - 1, "switch"));
+                bool otherwise = u.is_word(c, "else") && u.is_punct(c - 1, 125);
+                space = header || otherwise || condition || symbol || this.operator_paren[i] != 0;
+            }
+        }
+        // a '}' that ends a block of several lines goes on its own line
+        if (!frozen && newlines == 0 && c > 0 && u.is_punct(c, 125) && u.match[c] >= 0 && u.match[c] < c - 1) {
+            i32 open = u.code[u.match[c]];
+            if (open + 1 < u.token_count && this.newline_between(u.tend[open], u.tstart[open + 1])) {
+                newlines = 1;
+                space = false;
+            }
+        }
+        bool first = i == 0;
+        mut i32 moved = 0;
+        if (first || newlines > 0) {
+            bool broken = newlines > 0 && !this.newline_between(from, to);
+            i32 old = broken ? 0 : this.columns(to);
+            mut i32 indent = old;
+            if (!frozen) {
+                indent = broken ? this.frames[this.depth - 1].base : this.wanted(i);
+                ByteBuffer* text = ByteBuffer.create();
+                for (mut i32 n = 0; n < newlines; n = n + 1) {
+                    // a line comment keeps the '\r' of its own line
+                    if (carriage && (n > 0 || from == 0 || u.text[from - 1] != 13)) {
+                        text.append_char((char)(13));
+                    }
+                    text.append_char((char)(10));
+                }
+                this.indent(text, indent);
+                this.replace(from, to, text);
+            }
+            moved = indent - old;
+            this.line_indent = indent;
+            if (c >= 0 && this.starts_statement(c, this.code_before(i))) {
+                this.shift = broken ? 0 : moved;
+            }
+        } else if (space) {
+            ByteBuffer* text = ByteBuffer.create();
+            text.append(" ");
+            this.replace(from, to, text);
+        }
+        if (c < 0) {
+            if (!frozen && moved != 0) {
+                this.comment(i, moved);
+            }
+            return;
+        }
+        this.indents[c] = this.line_indent;
+        if (u.is_punct(c, 40) || u.is_punct(c, 91) || u.is_punct(c, 123)) {
+            FormatFrame* frame = &this.frames[this.depth];
+            frame.opener = c;
+            frame.base = this.line_indent;
+            frame.cases = false;
+            // the braces after a header over several lines line up with its first one
+            if (u.is_punct(c, 123) && u.is_punct(c - 1, 41) && u.match[c - 1] >= 0) {
+                i32 open = u.match[c - 1];
+                frame.base = this.indents[open];
+                frame.cases = u.is_word(open - 1, "switch");
+                // both styles are kept: 'case' one step in, or in line with its 'switch'
+                bool level = frame.cases && this.newline_between(u.tend[u.code[c]], u.tstart[u.code[c] + 1]) && this.columns(u.tstart[u.code[c + 1]]) <= this.columns(u.tstart[u.code[open - 1]]);
+                frame.labels = level ? 0 : this.step;
+            }
+            this.depth = this.depth + 1;
+        } else if ((u.is_punct(c, 41) || u.is_punct(c, 93) || u.is_punct(c, 125)) && this.depth > 0) {
+            this.depth = this.depth - 1;
+        }
+    }
+
+    // The other lines of a block comment move as its first one did.
+    unsafe void comment(i32 i, i32 moved) {
+        Unit* u = this.u;
+        for (mut i32 at = u.tstart[i]; at < u.tend[i]; at = at + 1) {
+            if (u.text[at] != 10) {
+                continue;
+            }
+            i32 from = at + 1;
+            mut i32 to = from;
+            while (to < u.tend[i] && (u.text[to] == 32 || u.text[to] == 9)) {
+                to = to + 1;
+            }
+            if (to >= u.tend[i] || u.text[to] == 10 || u.text[to] == 13) {
+                continue;
+            }
+            i32 wanted = this.columns(from) + moved;
+            ByteBuffer* text = ByteBuffer.create();
+            this.indent(text, wanted < 0 ? 0 : wanted);
+            this.replace(from, to, text);
+        }
+    }
+}

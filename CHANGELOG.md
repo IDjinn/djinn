@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- std: `isNear(other)` on floating-point numbers, with a relative tolerance for each type, and
+  `isNearRelative(other, relative, absolute)`.
+- Language server: Format Document for `.djinn` code, using the compiler's parser to find the statements.
+- Language server: the hint `redundant-braces`, with a quick fix, on an `if` whose block only leaves.
+- Language server: `value.switch` completes into every variant of an enum or a union.
+
+### Changed
+
+- std: `object.hash()` and the hash of a `string` are written more simply.
+
 ## [0.15.7] - 2026-12-29
 
 ### Added

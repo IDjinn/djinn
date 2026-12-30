@@ -22,5 +22,9 @@ llvm-ar rcs "$lib" "${objects[@]}" 2>/dev/null || ar rcs "$lib" "${objects[@]}"
 if "$djinnc" --help 2>/dev/null | grep -q -- '--release'; then
     extra+=(--release)
 fi
-"$djinnc" "$here" -o "$out" --runtime-dir "$runtime" --runtime-lib "$lib" "${extra[@]}"
+# The compiler's front end is compiled into the server, and it only builds against a prebuilt std: compiled along with
+# it, the std takes over the compiler's 'str.view' and 'Target' (E3052, E3017).
+bash "$here/../tools/build_std.sh" "$djinnc" "$here/build/libs/std.djlib" "${extra[@]}" \
+    --runtime-dir "$runtime" --runtime-lib "$lib"
+"$djinnc" "$here" -o "$out" --lib-dir "$here/build/libs" --runtime-dir "$runtime" --runtime-lib "$lib" "${extra[@]}"
 echo "built $out"
