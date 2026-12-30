@@ -6,11 +6,137 @@ public extern "C" {
     i64 __djinn_async_sleep(i64 milliseconds, void* coro_handle);
 }
 
+/// <summary>Lets async code wait: give up its turn, or sleep for a time.</summary>
+/// <remarks>
+/// <para><b>Async functions.</b> A function that returns <c>task&lt;T&gt;</c> and uses <c>await</c> is async. It can stop in the
+/// middle, let other code run, and continue later from the same line, with its local variables intact.</para>
+/// <para><b>When a task runs.</b> Calling an async function only creates the task. Nothing in it runs until one of these:</para>
+/// <list type="table">
+/// <item><term><c>await work()</c></term><description>runs it and waits for the result;</description></item>
+/// <item><term><c>spawn work()</c></term><description>runs it on its own; the caller continues and gets no result;</description></item>
+/// <item><term><c>work().sync</c></term><description>runs it from code that is not async, blocking until it ends.</description></item>
+/// </list>
+/// <para>So two tasks created and then awaited one after the other run one after the other. Use <c>spawn</c> to make them
+/// overlap.</para>
+/// <para><b>The scheduler.</b> All tasks take turns on one thread. A task keeps that thread until it reaches an <c>await</c>
+/// that has to wait. A long loop or <see cref="Thread.sleep"/> inside one task stops all the others.</para>
+/// <para><b>The end of the program.</b> When <c>main</c> ends, tasks that are ready to run still do so. Tasks waiting on a
+/// timer or on I/O are dropped without finishing.</para>
+/// </remarks>
+/// <example>
+/// Sequential: the second task starts only after the first ends, about 90 ms in total.
+/// <code>
+/// task&lt;i32&gt; load(i64 milliseconds) {
+///     await Task.delay(milliseconds);
+///     return (i32)milliseconds;
+/// }
+///
+/// task&lt;i32&gt; main() {
+///     i32 first = await load(60);
+///     i32 second = await load(30);
+///     return first + second;
+/// }
+/// </code>
+/// Overlapping: both wait at the same time.
+/// <code>
+/// task&lt;void&gt; report(str name, i64 milliseconds) {
+///     await Task.delay(milliseconds);
+///     printf("%.*s done\n", (i32)name.length, name.data);
+/// }
+///
+/// task&lt;void&gt; main() {
+///     spawn report("slow", 60);
+///     spawn report("fast", 30);
+///     await Task.delay(100);   // without this wait, neither would finish
+/// }
+/// </code>
+/// </example>
+/// <seealso cref="Duration"/>
 struct Task {
+    /// <summary>Gives up the turn, so other ready tasks can run, and continues right after them.</summary>
+    /// <returns>A task to <c>await</c>. It has no value.</returns>
+    /// <remarks>
+    /// <para>The current task goes to the end of the queue of ready tasks. No time is waited: with no other task ready, it
+    /// continues at once.</para>
+    /// <para>Use it in long work, so that one task does not hold the thread until it ends.</para>
+    /// <para>It must be awaited. <c>Task.pause();</c> alone creates a task that never runs.</para>
+    /// </remarks>
+    /// <example>
+    /// Two tasks taking turns. It prints <c>a0 b0 a1 b1 a2 b2</c>.
+    /// <code>
+    /// task&lt;void&gt; count(str name) {
+    ///     for (i32 i in 0..3) {
+    ///         printf("%.*s%d ", (i32)name.length, name.data, i);
+    ///         await Task.pause();
+    ///     }
+    /// }
+    ///
+    /// task&lt;void&gt; main() {
+    ///     spawn count("a");
+    ///     spawn count("b");
+    /// }
+    /// </code>
+    /// Long work that lets others run now and then:
+    /// <code>
+    /// task&lt;i64&gt; sum(i64 count) {
+    ///     mut i64 total = 0;
+    ///     for (mut i64 i = 0; i &lt; count; i = i + 1) {
+    ///         total = total + i;
+    ///         if (i % 10000 == 0) {
+    ///             await Task.pause();
+    ///         }
+    ///     }
+    ///     return total;
+    /// }
+    /// </code>
+    /// </example>
     public static async task<void> pause() {
         std::builtin::coro.suspend();
     }
 
+    /// <summary>Waits for a number of milliseconds. Only the current task waits: the others keep running.</summary>
+    /// <param name="milliseconds">How long to wait. With zero or less there is no wait and the turn is not given up; use
+    /// <see cref="pause"/> for that.</param>
+    /// <returns>A task to <c>await</c>. It has no value.</returns>
+    /// <remarks>
+    /// <para>The task is parked on a timer of the scheduler and uses no CPU meanwhile. When the time is up, it goes back to the
+    /// queue of ready tasks.</para>
+    /// <para>The wait is never shorter than asked. It is longer when another task holds the thread at that moment.</para>
+    /// <para>The timer uses the monotonic clock, so changing the date of the computer does not affect it.</para>
+    /// <para>A delay cannot be cancelled.</para>
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// task&lt;void&gt; main() {
+    ///     printf("waiting\n");
+    ///     await Task.delay(500);
+    ///     printf("half a second later\n");
+    /// }
+    /// </code>
+    /// Trying again, waiting longer each time:
+    /// <code>
+    /// async task&lt;bool&gt; connect() { return false; }   // your operation here
+    ///
+    /// task&lt;bool&gt; connect_with_retry() {
+    ///     mut i64 wait = 100;
+    ///     for (i32 attempt in 0..5) {
+    ///         if (await connect()) {
+    ///             return true;
+    ///         }
+    ///         await Task.delay(wait);
+    ///         wait = wait * 2;
+    ///     }
+    ///     return false;
+    /// }
+    /// </code>
+    /// From code that is not async, <c>.sync</c> blocks until the wait ends:
+    /// <code>
+    /// i32 main() {
+    ///     Task.delay(100).sync;
+    ///     return 0;
+    /// }
+    /// </code>
+    /// </example>
     public static async task<void> delay(i64 milliseconds) {
         if (milliseconds <= (i64)0) {
             return;
@@ -20,6 +146,21 @@ struct Task {
         std::builtin::coro.suspend();
     }
 
+    /// <summary>The same as <see cref="delay"/>, with the time given as a <see cref="Duration"/>.</summary>
+    /// <param name="duration">How long to wait. Only its whole milliseconds are used: less than one millisecond does not wait.</param>
+    /// <returns>A task to <c>await</c>. It has no value.</returns>
+    /// <remarks>
+    /// <para>It suspends the task, not the thread. <see cref="Thread.sleep"/> is the one that stops the thread, and every task with it.</para>
+    /// <para>Not available on the JavaScript target.</para>
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// task&lt;void&gt; main() {
+    ///     await Task.sleep(Duration.from_seconds(2));
+    /// }
+    /// </code>
+    /// </example>
+    /// <seealso cref="Duration"/>
     [Platform(native)]
     public static async task<void> sleep(Duration duration) {
         await Task.delay(duration.whole_millis());
