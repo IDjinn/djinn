@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.10] - 2026-12-31
+
 ### Added
 
 - A quick fix for hint E6032, which moves the field assignments into an initializer.
