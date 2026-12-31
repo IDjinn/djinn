@@ -547,6 +547,10 @@ declares, always before its types (`slice<'a, T>`). They are erased: they change
   the parts apart.
 - `E5012`: the body returns a borrow of another lifetime than the signature says. `where 'a : 'b` (or `<'a : 'b, 'b>`)
   lets an `'a` go where a `'b` is expected. `E5013`: a lifetime that is not declared, or the wrong number of them.
+- A local that owns memory and is moved or assigned ends the borrows of it: using one of them afterwards is `E5003`.
+- A `Disposable` struct that keeps a field of a type with lifetimes (`array<T>` and its `allocator<'a>`) borrows what
+  that field borrows, so it cannot outlive the arena or pool its memory comes from. A function that returns one is read
+  to know which argument it borrows.
 - A value stored in a container (`list.push(s)`) is borrowed by the container, and a pointer or a view field of a
   `Disposable` struct lasts as long as the struct (`list.as_slice()`).
 - In `unsafe` code the same rules hold. A pointer that is known to live longer is taken out of them with a cast through

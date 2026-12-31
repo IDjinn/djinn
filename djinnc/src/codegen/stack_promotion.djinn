@@ -1,0 +1,150 @@
+namespace djinnc;
+
+// Moves a small block of '__djinn_alloc' that never leaves its function to the stack and drops its '__djinn_free'. It
+// runs after the optimizer, where inlining has put the allocation, its uses and the free in one function. LLVM's own
+// heap-to-stack is not used: it also takes allocations in loops, which grows the stack without bound.
+struct StackPromotion {
+    const u64 MAX_BLOCK = 512;
+    const u64 MAX_PER_FUNCTION = 2048;
+    const u64 ALIGNMENT = 16;
+
+    public static unsafe i32 run(ptr module) {
+        mut i32 promoted = 0;
+        for (mut ptr function = LLVMGetFirstFunction(module); function != null; function = LLVMGetNextFunction(function)) {
+            if (LLVMIsDeclaration(function) == 0) {
+                promoted = promoted + StackPromotion.run_function(module, function);
+            }
+        }
+        return promoted;
+    }
+
+    static unsafe i32 run_function(ptr module, ptr function) {
+        PointerList* calls = PointerList.create();
+        for (mut ptr block = LLVMGetFirstBasicBlock(function); block != null; block = LLVMGetNextBasicBlock(block)) {
+            for (mut ptr instruction = LLVMGetFirstInstruction(block); instruction != null; instruction = LLVMGetNextInstruction(instruction)) {
+                if (StackPromotion.calls(instruction, "__djinn_alloc") || StackPromotion.calls(instruction, "__djinn_alloc_zeroed")) {
+                    calls.push(instruction);
+                }
+            }
+        }
+        mut u64 used = 0;
+        mut i32 promoted = 0;
+        for (mut i32 i = 0; i < calls.length; i = i + 1) {
+            ptr call = calls.get(i);
+            ptr size = LLVMGetOperand(call, 0);
+            if (LLVMIsAConstantInt(size) == null) {
+                continue;
+            }
+            u64 bytes = LLVMConstIntGetZExtValue(size);
+            if (bytes == 0 || bytes > StackPromotion.MAX_BLOCK || used + bytes > StackPromotion.MAX_PER_FUNCTION) {
+                continue;
+            }
+            PointerList* frees = PointerList.create();
+            PointerList* passed_on = PointerList.create();
+            if (StackPromotion.in_cycle(LLVMGetInstructionParent(call)) || !StackPromotion.stays_inside(call, call, frees, passed_on)) {
+                continue;
+            }
+            StackPromotion.replace(module, function, call, bytes, frees, passed_on);
+            used = used + bytes;
+            promoted = promoted + 1;
+        }
+        return promoted;
+    }
+
+    static unsafe bool calls(ptr instruction, str name) {
+        if (LLVMGetInstructionOpcode(instruction) != LlvmConst.OP_CALL) {
+            return false;
+        }
+        ptr callee = LLVMGetCalledValue(instruction);
+        if (LLVMIsAFunction(callee) == null) {
+            return false;
+        }
+        u64 length = 0;
+        return (str)LLVMGetValueName2(callee, &length) == name;
+    }
+
+    static unsafe bool is_memory_intrinsic(ptr instruction) {
+        ptr callee = LLVMGetCalledValue(instruction);
+        if (LLVMIsAFunction(callee) == null) {
+            return false;
+        }
+        u64 length = 0;
+        ptr<i8> name = LLVMGetValueName2(callee, &length);
+        return Strings.starts_with(name, 0, (i32)length, "llvm.memset.") || Strings.starts_with(name, 0, (i32)length, "llvm.memcpy.")
+            || Strings.starts_with(name, 0, (i32)length, "llvm.memmove.");
+    }
+
+    // A block of a loop would be allocated once for all the iterations, which may keep more than one of them alive.
+    static unsafe bool in_cycle(ptr start) {
+        PointerList* pending = PointerList.create();
+        PointerList* seen = PointerList.create();
+        pending.push(start);
+        for (mut i32 next = 0; next < pending.length; next = next + 1) {
+            ptr terminator = LLVMGetBasicBlockTerminator(pending.get(next));
+            for (mut u32 i = 0; i < LLVMGetNumSuccessors(terminator); i = i + 1) {
+                ptr successor = LLVMGetSuccessor(terminator, i);
+                if (successor == start) {
+                    return true;
+                }
+                if (!seen.contains(successor)) {
+                    seen.push(successor);
+                    pending.push(successor);
+                }
+            }
+        }
+        return false;
+    }
+
+    // Only the uses known to keep the address in the function are accepted; anything else, a phi included, leaves the
+    // block on the heap.
+    static unsafe bool stays_inside(ptr block, ptr value, PointerList* frees, PointerList* passed_on) {
+        for (mut ptr use = LLVMGetFirstUse(value); use != null; use = LLVMGetNextUse(use)) {
+            ptr user = LLVMGetUser(use);
+            i32 opcode = LLVMGetInstructionOpcode(user);
+            if (opcode == LlvmConst.OP_LOAD || opcode == LlvmConst.OP_ICMP) {
+                continue;
+            }
+            if (opcode == LlvmConst.OP_STORE && LLVMGetOperand(user, 0) != value) {
+                continue;
+            }
+            if (opcode == LlvmConst.OP_GEP && StackPromotion.stays_inside(block, user, frees, passed_on)) {
+                continue;
+            }
+            if (opcode == LlvmConst.OP_CALL) {
+                if (value == block && StackPromotion.calls(user, "__djinn_free")) {
+                    frees.push(user);
+                    continue;
+                }
+                if (StackPromotion.is_memory_intrinsic(user)) {
+                    passed_on.push(user);
+                    continue;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    static unsafe void replace(ptr module, ptr function, ptr call, u64 bytes, PointerList* frees, PointerList* passed_on) {
+        ptr context = LLVMGetModuleContext(module);
+        ptr builder = LLVMCreateBuilderInContext(context);
+        ptr byte = LLVMIntTypeInContext(context, 8u);
+        LLVMPositionBuilderBefore(builder, LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(function)));
+        ptr slot = LLVMBuildAlloca(builder, LLVMArrayType2(byte, bytes), "promoted");
+        LLVMSetAlignment(slot, (u32)StackPromotion.ALIGNMENT);
+        if (StackPromotion.calls(call, "__djinn_alloc_zeroed")) {
+            LLVMPositionBuilderBefore(builder, call);
+            LLVMBuildMemSet(builder, slot, LLVMConstInt(byte, 0u, 0), LLVMConstInt(LLVMIntTypeInContext(context, 64u), bytes, 0), (u32)StackPromotion.ALIGNMENT);
+        }
+        // 'tail' promises that the callee does not touch the stack of the caller
+        for (mut i32 i = 0; i < passed_on.length; i = i + 1) {
+            LLVMSetTailCall(passed_on.get(i), 0);
+        }
+        for (mut i32 i = 0; i < frees.length; i = i + 1) {
+            LLVMInstructionEraseFromParent(frees.get(i));
+        }
+        LLVMReplaceAllUsesWith(call, slot);
+        LLVMInstructionEraseFromParent(call);
+        LLVMDisposeBuilder(builder);
+    }
+}
