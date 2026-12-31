@@ -165,9 +165,148 @@ struct LintSuggestions {
         if (fields < LintSuggestions.MINIMUM_FIELDS) {
             return;
         }
-        lint.report(block.child(at + 1)!.first(), DiagnosticWarnings.INITIALIZER_SUGGESTED,
+        lint.report_fix(block.child(at + 1)!.first(), DiagnosticWarnings.INITIALIZER_SUGGESTED,
             LintWarnings.named_message("the fields of '", declaration.text(),
-                "' are assigned one by one: set them with an initializer '{ .field = value, ... }'"));
+                "' are assigned one by one: set them with an initializer '{ .field = value, ... }'"),
+            LintSuggestions.initialize(lint, block, at, fields));
+    }
+
+    // Moves the 'fields' assignments after the declaration at 'at' into one initializer: the '{}' of the declaration,
+    // a new one when it has none, or '*x = { ... };' for zeroed memory. None when that could change a value or lose a
+    // comment.
+    static unsafe DiagnosticFixes* initialize(LintWarnings* lint, Node* block, i32 at, i32 fields) {
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        TokenList* tokens = TokenList.get();
+        Node* declaration = block.child(at)!;
+        Node*? initializer = declaration.first();
+        Node* first = block.child(at + 1)!.first()!.first()!;
+        SourceFile* file = Sources.of_token(first.token);
+        NodeSpan head = NodeSpan.extent(first);
+        u32 start = tokens.start(head.low);
+        bool cast = initializer != null && initializer.kind() == NodeKind::CAST;
+        u32 type = first.first()!.value_type();
+        // a field default is not the zero that zeroed memory holds
+        if (cast && (!Types.is_pointer(type) || LintSuggestions.has_defaults(lint, Types.element(type)))) {
+            return fixes;
+        }
+        if (initializer == null && Types.is_pointer(type)) {
+            return fixes;
+        }
+        mut ptr<i8> newline = "\n";
+        for (mut u32 i = 0u; i < start; i = i + 1u) {
+            if (file.text[i] == 13) {
+                newline = "\r\n";
+                break;
+            }
+        }
+        mut u32 line = start;
+        while (line > 0u && (file.text[line - 1u] == 32 || file.text[line - 1u] == 9)) {
+            line = line - 1u;
+        }
+        ByteBuffer* body = ByteBuffer.create();
+        U32Map* written = U32Map.create(Memory.arena(), 16);
+        body.append("{");
+        mut u32 end = start;
+        for (mut i32 i = 0; i < fields; i = i + 1) {
+            Node* assign = block.child(at + 1 + i)!.first()!;
+            Node* target = assign.first()!;
+            // a field written twice cannot be named twice
+            if (written.find(target.name()) >= 0) {
+                return fixes;
+            }
+            written.put(target.name(), 1u);
+            NodeSpan value = NodeSpan.extent(assign.second()!);
+            end = NodeSpan.end_of(file, value.high);
+            while (end < file.length && file.text[end - 1u] != 59) {
+                end = end + 1u;
+            }
+            mut u32 equals = tokens.start(NodeSpan.extent(target).low);
+            while (equals < end && file.text[equals] != 61) {
+                equals = equals + 1u;
+            }
+            u32 name_end = LintSuggestions.before_space(file, equals);
+            mut u32 name_start = name_end;
+            while (name_start > 0u && file.text[name_start - 1u] != 46) {
+                name_start = name_start - 1u;
+            }
+            mut u32 value_start = equals + 1u;
+            while (value_start < end && LintSuggestions.is_space(file.text[value_start])) {
+                value_start = value_start + 1u;
+            }
+            u32 value_end = LintSuggestions.before_space(file, end - 1u);
+            body.append(i == 0 ? "" : ",");
+            body.append(newline);
+            body.append_slice(file.text + line, (i32)(start - line));
+            body.append("    .");
+            body.append_slice(file.text + name_start, (i32)(name_end - name_start));
+            body.append(" = ");
+            body.append_slice(file.text + value_start, (i32)(value_end - value_start));
+        }
+        body.append(newline);
+        body.append_slice(file.text + line, (i32)(start - line));
+        body.append("};");
+
+        ByteBuffer* text = ByteBuffer.create();
+        mut u32 from = start;
+        if (cast) {
+            text.append("*");
+            text.append(declaration.text());
+            text.append(" = ");
+        } else {
+            // back over the ';' of the declaration, and over its '{}' when it has one
+            u32 semicolon = LintSuggestions.before_space(file, start);
+            if (semicolon == 0u || file.text[semicolon - 1u] != 59) {
+                return fixes;
+            }
+            from = semicolon - 1u;
+            if (initializer == null) {
+                text.append(" = ");
+            } else {
+                u32 close = LintSuggestions.before_space(file, from);
+                if (close == 0u || file.text[close - 1u] != 125) {
+                    return fixes;
+                }
+                u32 open = LintSuggestions.before_space(file, close - 1u);
+                if (open == 0u || file.text[open - 1u] != 123) {
+                    return fixes;
+                }
+                from = open - 1u;
+            }
+        }
+        if (LintSuggestions.has_comment(file, from, end)) {
+            return fixes;
+        }
+        text.append(body.cstr());
+        fixes.add("Set the fields with an initializer", true, file, from, end, text.cstr());
+        return fixes;
+    }
+
+    static bool is_space(i8 c) {
+        return c == 32 || c == 9 || c == 10 || c == 13;
+    }
+
+    static unsafe u32 before_space(SourceFile* file, mut u32 offset) {
+        while (offset > 0u && LintSuggestions.is_space(file.text[offset - 1u])) {
+            offset = offset - 1u;
+        }
+        return offset;
+    }
+
+    static unsafe bool has_defaults(LintWarnings* lint, u32 type) {
+        SymbolTable* symbols = lint.symbols;
+        if (!Types.is_struct(type)) {
+            return true;
+        }
+        StructInfo* info = symbols.struct_at(Types.struct_index(type));
+        PointerList* fields = info.fields ?: return true;
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            Node*? member = field.node;
+            if (member != null && member.second() != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Nothing, '{}', 'new T' or a cast of zeroed memory.
