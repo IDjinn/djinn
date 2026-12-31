@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
-## [0.15.9] - 2026-12-31
-
 ### Added
 
 - A quick fix for hint E6032, which moves the field assignments into an initializer.
 - Language server: "Fix all" applies the quick fixes of one code to the file, the folder or the project.
+
+## [0.15.9] - 2026-12-31
+
+### Added
+
 - Object literals: where an `object` is expected, `{ .user = { .name = "Ada" } }` builds a reflected struct from its
   shape.
 - The language server shows the fields of an object literal: hover on `.name` and on reads of it, and completion after the `.`.
