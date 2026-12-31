@@ -175,7 +175,7 @@ method               = [ attributes ] [ modifiers ] [ "abstract" ] [ "async" | "
 constructor          = IDENTIFIER "(" [ param_list ] ")" block ;
 operator_decl        = [ modifiers ] type "operator" operator_symbol "(" [ param_list ] ")" ( "=>" expression ";" | block ) ;
 operator_symbol      = "+" | "-" | "*" | "/" | "%" | "==" | "<" | "~" | "!" | "&&" | "||" | "get[]" | "set[]" ;
-modifiers            = { "public" | "private" | "static" | "unsafe" } ;
+modifiers            = { "public" | "private" | "static" | "unsafe" | "mut" } ;   (* "mut": methods only, see "Mut methods" *)
 
 impl                 = "impl" [ type { "," type } "for" ] type { "," type } ( ";" | "{" { member } "}" ) ;
 number_decl          = "struct" number_type [ ":" type { "," type } ] ( ";" | "{" { member } "}" ) ;   (* struct i32 : IIntegral; *)
@@ -572,8 +572,44 @@ declares, always before its types (`slice<'a, T>`). They are erased: they change
   the parts apart.
 - `E5012`: the body returns a borrow of another lifetime than the signature says. `where 'a : 'b` (or `<'a : 'b, 'b>`)
   lets an `'a` go where a `'b` is expected. `E5013`: a lifetime that is not declared, or the wrong number of them.
+- A local that owns memory and is moved or assigned ends the borrows of it: using one of them afterwards is `E5003`.
+- A `Disposable` struct that keeps a field of a type with lifetimes (`array<T>` and its `allocator<'a>`) borrows what
+  that field borrows, so it cannot outlive the arena or pool its memory comes from. A function that returns one is read
+  to know which argument it borrows.
+- A `Disposable` struct with a `T*` or a view field and no lifetime borrows what an initializer, a constructor or an
+  assignment put there: it cannot be returned while it points at a local (`E5006`). A constructor that only reads its
+  argument lends nothing.
+- Locals are disposed in reverse order, so a holder whose `disposable()` may read a borrow is declared after what it
+  borrows from (`E5006`): the pool first, then the value that releases into it.
 - A value stored in a container (`list.push(s)`) is borrowed by the container, and a pointer or a view field of a
   `Disposable` struct lasts as long as the struct (`list.as_slice()`).
+
+### Mut methods
+
+`public mut void push(T value)` is a method that changes `this`, as `&mut self` in Rust. `mut` always parses; the rules
+below come with the feature `mutable-this` (on from language 0.16, `language-features: ['mutable-this']` before) in a file
+that also has `lifetimes`. The file that calls decides, not the one that declares the method.
+
+```djinn
+unsafe i32 main() {
+    mut array<i32> list = array<i32>();
+    list.push(1);
+    slice<i32> view = list.as_slice();
+    list.push(2);        // may move the elements
+    return view[0u];     // E5003
+}
+```
+
+- `E5014`: a `mut` method is called on, a field is assigned in, or a `mut T*` parameter is given a variable that is not
+  `mut`, a parameter that is not `mut T*`, or `this` in a method that is not `mut`. Constructors and `disposable()` may
+  change `this`. A static method cannot be `mut`.
+- In `unsafe` code a method may assign its own fields, and a function what a pointer points at, without `mut`; calling a
+  `mut` method needs it there too.
+- A change ends the borrows of the memory the value owns: `list.as_slice()`, `region.alloc(…)`, a container that takes its
+  memory from the arena. Using one afterwards is `E5003`. Changing `this.a` leaves the borrows of `this.b`.
+- An allocation is not a change: `arena.alloc` and `pool.acquire` are not `mut`. `arena.reset()` and `reset_to(mark)` are,
+  and `reset_to` ends every pointer from the arena, also those older than the mark.
+- An `interface` method may be `mut`. An implementation cannot be `mut` when the interface method is not.
 - In `unsafe` code the same rules hold. A pointer that is known to live longer is taken out of them with a cast through
   `void*`: `(i8*)(void*)text.data`.
 

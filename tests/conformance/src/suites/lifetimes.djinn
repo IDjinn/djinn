@@ -6,6 +6,611 @@ import djinnc;
 
 // Borrows that outlive what they point at, and the lifetimes that say what a result borrows from (issue 327).
 struct LifetimeTests {
+    void is_rejected_with_std(str source, i32 code) {
+        Verify.source(source).with_std().with_flag("--lang=0.15").diagnostics(Expected.error(code));
+    }
+
+    // --- an owner that is moved or assigned while something still looks at its memory
+
+    [Test]
+    void view_of_a_moved_string() {
+        this.is_rejected_with_std("""
+void eat(string s) { }
+i32 main() {
+    string s = $"v {1}";
+    str v = s;
+    eat(s);
+    return (i32)v.length;
+}
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void slice_of_a_moved_array() {
+        this.is_rejected_with_std("""
+import std::collections;
+void eat(array<i32> a) { }
+i32 main() {
+    array<i32> a = array<i32>();
+    unsafe { a.push(1); }
+    slice<i32> s = a.as_slice();
+    eat(a);
+    return s[0u];
+}
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void slice_of_an_assigned_array() {
+        this.is_rejected_with_std("""
+import std::collections;
+i32 main() {
+    mut array<i32> a = array<i32>();
+    unsafe { a.push(1); }
+    slice<i32> s = a.as_slice();
+    a = array<i32>();
+    return s[0u];
+}
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void array_that_outlives_its_arena() {
+        this.is_rejected_with_std("""
+import std::collections;
+import std::memory;
+array<i32> make() {
+    arena region = arena(64u);
+    unsafe {
+        array<i32> made = array<i32>(allocator.from_arena(&region));
+        made.push(1);
+        return made;
+    }
+}
+i32 main() { return 0; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void allocator_that_outlives_its_arena() {
+        this.is_rejected_with_std("""
+import std::memory;
+allocator make() {
+    arena region = arena(64u);
+    unsafe { return allocator.from_arena(&region); }
+}
+i32 main() { return 0; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void containers_of_a_callers_arena_and_reused_owners_are_accepted() {
+        this.runs_with_std("""
+import std::collections;
+import std::memory;
+array<i32> make(arena* region) {
+    array<i32> made = array<i32>(allocator.from_arena(region));
+    unsafe { made.push(40); }
+    return made;
+}
+array<i32> pass(array<i32> a) { return a; }
+i32 main() {
+    arena region = arena(64u);
+    array<i32> from_arena = make(&region);
+    mut array<i32> heap = array<i32>();
+    unsafe { heap.push(2); }
+    heap = pass(heap);
+    unsafe { return from_arena.get(0u) + heap.get(0u); }
+}
+""", 42);
+    }
+
+    // --- a type that frees memory and keeps a pointer no lifetime tells about
+
+    [Test]
+    void disposable_struct_that_points_at_a_local() {
+        this.is_rejected_with_std("""
+import std::types;
+struct Holder : Disposable { i32* at; public void disposable() { } }
+Holder make() {
+    i32 x = 7;
+    Holder made = { .at = &x };
+    return made;
+}
+i32 main() { return *make().at; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void disposable_struct_whose_constructor_keeps_a_local() {
+        this.is_rejected_with_std("""
+import std::types;
+struct Holder : Disposable { i32* at; Holder(i32* given) { this.at = given; } public void disposable() { } }
+Holder wrap(i32* given) { return Holder(given); }
+Holder make() {
+    i32 x = 7;
+    return wrap(&x);
+}
+i32 main() { return *make().at; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void disposable_struct_that_copies_what_it_is_given() {
+        this.runs_with_std("""
+import std::types;
+struct Copy : Disposable {
+    i32* at;
+    Copy(i32* given) { unsafe { this.at = (i32*)__djinn_alloc(4u); *this.at = *given; } }
+    public void disposable() { __djinn_free(this.at); }
+}
+Copy make() {
+    i32 x = 7;
+    return Copy(&x);
+}
+i32 main() {
+    Copy made = make();
+    return *made.at;
+}
+""", 7);
+    }
+
+    // --- a holder is disposed after what it borrows from
+
+    [Test]
+    void holder_declared_before_its_pool() {
+        this.is_rejected_with_std("""
+import std::types;
+import std::memory;
+struct Lease : Disposable {
+    pool* home;
+    i8* block;
+    public void disposable() { unsafe { this.home.release(this.block); } }
+}
+unsafe i32 main() {
+    pool spare = pool(64u, 4u);
+    mut Lease lease = { .home = &spare, .block = spare.acquire() };
+    pool blocks = pool(64u, 4u);
+    lease = { .home = &blocks, .block = blocks.acquire() };
+    return 0;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void holder_of_a_pool_of_an_inner_scope() {
+        this.is_rejected_with_std("""
+import std::types;
+import std::memory;
+struct Lease : Disposable {
+    pool* home;
+    i8* block;
+    public void disposable() { unsafe { this.home.release(this.block); } }
+}
+unsafe i32 main() {
+    pool spare = pool(64u, 4u);
+    mut Lease lease = { .home = &spare, .block = spare.acquire() };
+    {
+        pool blocks = pool(64u, 4u);
+        lease = { .home = &blocks, .block = blocks.acquire() };
+    }
+    return 0;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void container_declared_before_its_pool() {
+        this.is_rejected_with_std("""
+import std::collections;
+import std::memory;
+i32 main() {
+    mut array<i32> list = array<i32>();
+    pool blocks = pool(64u, 4u);
+    unsafe {
+        list = array<i32>(allocator.from_pool(&blocks));
+        list.push(1);
+    }
+    return 0;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void holders_in_order_and_views_disposal_does_not_read_are_accepted() {
+        this.runs_with_std("""
+import std::collections;
+import std::memory;
+string name(i32 n) { return $"n{n}"; }
+void eat(array<i32> list) { }
+i32 main() {
+    array<str> names = array<str>();
+    mut array<i32> moved = array<i32>();
+    string late = name(1);
+    pool blocks = pool(64u, 4u);
+    array<i32> list = array<i32>(allocator.from_pool(&blocks));
+    unsafe {
+        names.push(late);
+        list.push(3);
+        moved = array<i32>(allocator.from_pool(&blocks));
+        eat(moved);
+        return (i32)names.get(0u).length + list.get(0u);
+    }
+}
+""", 5);
+    }
+
+    // --- 'mut' methods (feature 'mutable-this')
+
+    void ends_a_borrow(str source, i32 line, i32 column) {
+        Verify.source(source).with_std().with_flag("--lang=0.15").with_flag("--lang-feature=mutable-this").diagnostics(Expected.error(DiagnosticErrors.BORROW_CONFLICT).at(line, column));
+    }
+
+    void needs_mut(str source, i32 line, i32 column) {
+        Verify.source(source).with_std().with_flag("--lang=0.15").with_flag("--lang-feature=mutable-this").diagnostics(Expected.error(DiagnosticErrors.NEEDS_MUT).at(line, column));
+    }
+
+    [Test]
+    void a_slice_of_an_array_that_grew() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 main() {
+    mut array<i32> list = array<i32>();
+    list.push(1);
+    slice<i32> view = list.as_slice();
+    list.push(2);
+    return view[0u];
+}
+""", 9, 12);
+    }
+
+    [Test]
+    void a_slice_of_an_array_that_reserved() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 main() {
+    mut array<i32> list = array<i32>();
+    slice<i32> view = list.as_slice();
+    list.reserve(64u);
+    return (i32)view.length;
+}
+""", 8, 17);
+    }
+
+    [Test]
+    void a_pointer_into_a_map_that_grew() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 first(mut map<i32, i32>* table) {
+    i32* key = table.keys;
+    table.set(1, 2);
+    return *key;
+}
+i32 main() { return 0; }
+""", 7, 13);
+    }
+
+    [Test]
+    void an_array_that_grows_in_another_function() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe void fill(mut array<i32>* list) { list.push(1); }
+unsafe i32 main() {
+    mut array<i32> list = array<i32>();
+    slice<i32> view = list.as_slice();
+    fill(&list);
+    return (i32)view.length;
+}
+""", 9, 17);
+    }
+
+    [Test]
+    void an_array_that_grows_in_a_loop() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 sum(mut array<i32>* list) {
+    slice<i32> view = list.as_slice();
+    mut i32 total = 0;
+    for (mut i32 i = 0; i < 3; i = i + 1) {
+        total = total + view[0u];
+        list.push(i);
+    }
+    return total;
+}
+i32 main() { return 0; }
+""", 8, 25);
+    }
+
+    [Test]
+    void a_field_that_grows_through_a_method() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Bag {
+    array<i32> items;
+    public unsafe mut void add(i32 value) { this.items.push(value); }
+}
+unsafe i32 first(mut Bag* bag) {
+    slice<i32> view = bag.items.as_slice();
+    bag.add(1);
+    return view[0u];
+}
+i32 main() { return 0; }
+""", 11, 12);
+    }
+
+    [Test]
+    void memory_of_an_arena_that_was_reset() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 main() {
+    mut arena region = arena(64u);
+    i32* number = (i32*)region.alloc(4u);
+    *number = 3;
+    region.reset();
+    return *number;
+}
+""", 9, 13);
+    }
+
+    [Test]
+    void memory_of_an_arena_that_went_back_to_a_mark() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 use(mut arena* region) {
+    arena_mark point = region.mark();
+    i32* number = (i32*)region.alloc(4u);
+    region.reset_to(point);
+    return *number;
+}
+i32 main() { return 0; }
+""", 8, 13);
+    }
+
+    [Test]
+    void memory_an_allocator_took_from_an_arena_that_was_reset() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 use(mut arena* region) {
+    allocator source = allocator.from_arena(region);
+    i32* number = (i32*)source.alloc(4u);
+    region.reset();
+    return *number;
+}
+i32 main() { return 0; }
+""", 8, 13);
+    }
+
+    [Test]
+    void a_container_in_an_arena_that_was_reset() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 main() {
+    mut arena region = arena(64u);
+    array<i32> list = array<i32>(allocator.from_arena(&region));
+    region.reset();
+    return (i32)list.length();
+}
+""", 8, 17);
+    }
+
+    [Test]
+    void a_field_that_was_assigned() {
+        this.ends_a_borrow("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Bag { array<i32> items; }
+unsafe i32 first(mut Bag* bag) {
+    slice<i32> view = bag.items.as_slice();
+    bag.items = array<i32>();
+    return (i32)view.length;
+}
+i32 main() { return 0; }
+""", 8, 17);
+    }
+
+    [Test]
+    void a_mut_method_needs_a_mut_variable() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe i32 main() {
+    array<i32> list = array<i32>();
+    list.push(1);
+    return 0;
+}
+""", 6, 5);
+    }
+
+    [Test]
+    void a_mut_method_needs_a_mut_parameter() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe void fill(array<i32>* list) { list.push(1); }
+i32 main() { return 0; }
+""", 4, 38);
+    }
+
+    [Test]
+    void a_mut_parameter_needs_a_mut_variable() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+unsafe void fill(mut array<i32>* list) { list.push(1); }
+unsafe i32 main() {
+    array<i32> list = array<i32>();
+    fill(&list);
+    return 0;
+}
+""", 7, 10);
+    }
+
+    [Test]
+    void a_method_that_changes_a_field_is_mut() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Counter {
+    i32 value;
+    public void add() { this.value = this.value + 1; }
+}
+i32 main() { return 0; }
+""", 6, 25);
+    }
+
+    [Test]
+    void a_method_that_calls_a_mut_method_is_mut() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Counter {
+    i32 value;
+    public mut void add() { this.value++; }
+    public void twice() { this.add(); }
+}
+i32 main() { return 0; }
+""", 7, 27);
+    }
+
+    [Test]
+    void a_field_of_an_immutable_variable() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Counter { i32 value; }
+i32 main() {
+    Counter counter = { .value = 1 };
+    counter.value = 2;
+    return counter.value;
+}
+""", 7, 5);
+    }
+
+    [Test]
+    void a_static_method_has_nothing_to_change() {
+        this.needs_mut("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Counter { public static mut void add() { } }
+i32 main() { return 0; }
+""", 4, 32);
+    }
+
+    [Test]
+    void changes_that_no_borrow_sees_are_accepted() {
+        Verify.source("""
+import std::types;
+import std::collections;
+import std::memory;
+struct Pair {
+    array<i32> left;
+    array<i32> right;
+    i32 count;
+    public unsafe mut i32 grow() {
+        slice<i32> view = this.left.as_slice();
+        this.right.push(1);
+        this.count = this.count + 1;
+        return view[0u];
+    }
+}
+unsafe i32 sum(mut array<i32>* list) {
+    mut i32 total = 0;
+    for (mut i32 i = 0; i < 3; i = i + 1) {
+        slice<i32> view = list.as_slice();
+        total = total + view[0u];
+        list.push(i);
+    }
+    return total;
+}
+unsafe i32 bump(mut arena* region) {
+    allocator source = allocator.from_arena(region);
+    i32* a = (i32*)region.alloc(4u);
+    i32* b = (i32*)source.alloc(4u);
+    *a = 3;
+    *b = 4;
+    i32 total = *a + *b;
+    arena_mark point = region.mark();
+    for (mut i32 i = 0; i < 2; i = i + 1) {
+        region.alloc(16u);
+        region.reset_to(point);
+    }
+    region.reset();
+    i32* c = (i32*)source.alloc(4u);
+    *c = 10;
+    return total + *c;
+}
+unsafe i32 main() {
+    mut Pair pair = { .left = array<i32>(), .right = array<i32>(), .count = 0 };
+    pair.left.push(5);
+    mut array<i32> list = array<i32>();
+    list.push(1);
+    mut arena region = arena(64u);
+    return pair.grow() + pair.count + sum(&list) + bump(&region);
+}
+""").with_std().with_flag("--lang=0.15").with_flag("--lang-feature=mutable-this").runs(Expected.exit(26));
+    }
+
+    [Test]
+    void an_interface_decides_whether_a_method_is_mut() {
+        Verify.source("""
+interface Step { mut void next(); }
+struct Counter : Step { i32 value; public mut void next() { this.value = this.value + 1; } }
+i32 main() {
+    mut Counter counter = { .value = 1 };
+    counter.next();
+    return counter.value;
+}
+""").with_flag("--lang-feature=lifetimes,mutable-this").runs(Expected.exit(2));
+        Verify.source("""
+interface Step { void next(); }
+struct Counter : Step { i32 value; public mut void next() { this.value = this.value + 1; } }
+i32 main() { return 0; }
+""").diagnostics(Expected.error(DiagnosticErrors.INTERFACE_NOT_IMPLEMENTED));
+    }
+
+    [Test]
+    void without_the_feature_mut_methods_ask_nothing() {
+        this.runs_with_std("""
+import std::collections;
+struct Counter { i32 value; public mut void add() { this.value = this.value + 1; } }
+unsafe i32 main() {
+    array<i32> list = array<i32>();
+    list.push(4);
+    Counter counter = { .value = 1 };
+    counter.add();
+    return list.get(0u) + counter.value;
+}
+""", 6);
+    }
+
     void is_dangling(str source, i32 line, i32 column) {
         Verify.source(source).with_flag("--lang=0.15").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE).at(line, column));
     }
