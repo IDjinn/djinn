@@ -42,6 +42,7 @@ implemented): `djinnc/GUARANTEES.md`, `djinnc/WEB_API.md` (the `std::web` API fr
   `Restrict`, `Align`, `Unroll`, `Vectorize`, `Export`, ...). Unknown name is an error. `attribute X(targets);` declares new ones.
   `[Suppress]` (`WarningScopes`), `[Assume]` and the version of `[Obsolete]` are taken apart in `parser_promises.djinn`; the
   warnings at uses are in `usage_warnings.djinn`; what an `assume` proves to callers is in `semantic/flow/path_facts.djinn`.
+  `[TailCall(mode)]` and `[AsyncElision(mode)]` are answered in `semantic/async/optimization_requests.djinn`.
 - **Macros**: token templates expanded and re-parsed (`parser/parser_macros.djinn`), multi-rule, pattern matched
   (`expression`/`identifier`/`literal`/`type`/`block`/`statement`/`tokens` fragments, variadic `expression... xs` with
   `$for`, `local` for single evaluation), hygienic template locals, `name!(...)`/`name![...]`/`name!{...}`, namespaced

@@ -90,6 +90,7 @@ attributes           = { "[" attribute { "," attribute } "]" } ;
 attribute            = IDENTIFIER [ "(" [ attr_arg { "," attr_arg } ] ")" ] ;
 suppress             = "[" "Suppress" "(" WARNING_CODE { "," WARNING_CODE } [ "," "reason" ":" STRING_LITERAL ] ")" "]" ;   (* E6016 *)
 assume_attribute     = "[" "Assume" "(" expression ")" "]" ;
+optimization         = "[" ( "TailCall" | "AsyncElision" ) [ "(" ( "default" | "on" | "off" | "warn" ) ")" ] "]" ;   (* "on" when left out *)
 attr_arg             = [ IDENTIFIER ( "=" | ":" ) ] ( INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | "true" | "false" | qualified_name ) ;
 attribute_decl       = "attribute" IDENTIFIER "(" targets ")" ( ";" | "{" { field } "}" ) ;
 ```
@@ -106,6 +107,11 @@ before an operand only that operand. It takes no code of an error (`E8005`). `[G
 `[Assume(condition)]` goes on a parameter, a local variable or a function, where `result` is the returned value: the
 condition is known from there on, as after `assume(condition)`. A debug build checks it (`R10013`), in a release build a
 false one is undefined behavior, and an argument that is known to break it is an error (`E7020`).
+`[TailCall(mode)]` asks for the recursion of a function to run in constant stack, and `[AsyncElision(mode)]` for an `async`
+function to be compiled as a plain one. `on` makes it an error with the reason when that is not possible (`E8008`), `warn`
+a warning (`E6036`), `off` forbids it and `default` is the same as no attribute. A guaranteed tail call is a whole
+`return f(...)` (or `return await f(...)`) between functions with the same signature of numbers, `bool` and `char`, with
+nothing left to clean up. `--no-async-elision` wins over `[AsyncElision]`. The web target has no guaranteed tail calls.
 `[ReflectTypeArguments]` on a generic struct reflects the type arguments of each of its instances, and every type they
 reach through fields, variant payloads and type arguments (`std::cli::commands<T>` reads `T` this way).
 On a parameter of a function or a lambda, `[Reflect]` reflects the type of what each call passes, the same way. An
@@ -396,6 +402,7 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | `E6033` | a use of something `[Obsolete]` | a use inside what is marked |
 | `E6034` | a use of something `[Experimental]` | a use inside what is marked |
 | `E6035` | a call statement that drops the result of a `[MustUse]` function, or a `[MustUse]` struct | |
+| `E6036` | an optimization asked for with `[TailCall(warn)]` or `[AsyncElision(warn)]` that is not possible, with the reason | |
 
 ### Native errors (`[NativeError]`)
 

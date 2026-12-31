@@ -14,9 +14,14 @@
 - `nameof(x)`: the name of a variable, member, function or type as a `str` constant.
 - `[AllowFallthrough]` before a `switch`: its arms run on into the next one until a `break`.
 - `[Generated]` is reserved for the compiler (`E8007`).
+- `[TailCall(mode)]` and `[AsyncElision(mode)]` control these optimizations for one function, with the modes `on` (an error
+  with the reason when it is not possible, `E8008`), `warn` (a warning, `E6036`), `off` and `default`. `[TailCall]` also
+  works on functions that are not `async`.
 
 ### Changed
 
+- Attributes that say nothing about the async form, such as `[NoInline]` and `[Cold]`, no longer keep an `async` function a
+  coroutine.
 - `assume(condition)` tells djinnc itself, not only LLVM: after `assume(x != null)` the pointer is not null. The same goes
   for a function that assumes its parameter (`Debug.assert(x != null, "...")`, `Assert.is_true`), also from a library, for
   `likely(...)` and `unlikely(...)`, and after a branch that ends in a `[NoReturn]` call.

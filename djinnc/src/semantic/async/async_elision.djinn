@@ -5,7 +5,7 @@ namespace djinnc;
 // an await on anything but a direct call to a function that never suspends either (a fixpoint over the awaits).
 // The coroutine ABI stays wherever it can be observed: recursion keeps its frames on the heap instead of the native
 // stack, a task used other than by an immediate await keeps its handle, and libraries, async main, attributed
-// functions and the methods of reflected types are left alone. The one recursion that is converted is a cycle whose
+// functions with an attribute about their symbol and the methods of reflected types are left alone. The one recursion that is converted is a cycle whose
 // calls among its members are all 'return await g(...)' with identical register-sized signatures and nothing to dispose:
 // codegen turns those into guaranteed tail calls, so the stack stays constant.
 struct AsyncElision {
@@ -26,15 +26,26 @@ struct AsyncElision {
     ptr<bool> stacked;
     IdList* stack;
     i32 counter;
+    // Which functions are used other than by 'await f(...)'.
+    ptr<bool> escapes;
+    i32 lambda_depth;
+    i32 reflect_mode;
+    // The whole build keeps its coroutines: because it is a library, or because of --no-async-elision.
+    bool library;
+    bool keep_async;
 
-    public static unsafe void run(SymbolTable* symbols, Diagnostics* diagnostics, bool disabled, i32 reflect_mode) {
-        if (disabled) {
-            return;
-        }
+    public static unsafe void run(SymbolTable* symbols, Diagnostics* diagnostics, bool library, bool keep_async, i32 reflect_mode) {
         AsyncElision* elision = (AsyncElision*)Memory.zalloc(sizeof(AsyncElision));
         elision.symbols = symbols;
         elision.functions = symbols.functions;
-        if (!elision.collect(reflect_mode)) {
+        elision.library = library;
+        elision.keep_async = keep_async;
+        elision.reflect_mode = reflect_mode;
+        bool requested = elision.collect_requests();
+        if ((library || keep_async) && !requested) {
+            return;
+        }
+        if (!elision.collect() && !requested) {
             return;
         }
         elision.exclude_escaping();
@@ -42,21 +53,23 @@ struct AsyncElision {
         elision.find_cycles();
         elision.admit_tail_cycles();
         elision.settle();
+        elision.check_requests(diagnostics);
         elision.report(diagnostics);
     }
 
-    unsafe bool collect(i32 reflect_mode) {
+    unsafe bool collect() {
         PointerList* functions = this.functions;
         i32 count = functions.length;
         this.excluded = (ptr<bool>)__djinn_alloc_zeroed(((u64)count + 1) * 1);
         this.suspends = (ptr<bool>)__djinn_alloc_zeroed(((u64)count + 1) * 1);
         this.disposes = (ptr<bool>)__djinn_alloc_zeroed(((u64)count + 1) * 1);
+        this.escapes = (ptr<bool>)__djinn_alloc_zeroed(((u64)count + 1) * 1);
         this.group = (ptr<i32>)__djinn_alloc_zeroed(((u64)count + 1) * 4);
         mut bool any = false;
         for (mut i32 i = 0; i < count; i = i + 1) {
             FunctionInfo* info = (FunctionInfo*)functions.get(i);
             info.graph_index = i + 1;
-            if (AsyncElision.eligible(info, reflect_mode)) {
+            if (!this.library && !this.keep_async && AsyncElision.eligible(info, this.reflect_mode)) {
                 any = true;
             } else {
                 this.excluded[i] = true;
@@ -80,8 +93,25 @@ struct AsyncElision {
         if (declaration == null || declaration.kind() != NodeKind::FUNCTION || declaration.first() == null || declaration.is_library_interface()) {
             return false;
         }
-        PointerList* uses = Attributes.of(declaration);
-        return uses.length == 0;
+        for (AttributeUse* use in Attributes.of(declaration).items<AttributeUse>()) {
+            if (!AsyncElision.allows_elision(use)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether an attribute still means the same on the plain function. The others are about the symbol, the runtime or
+    // reflection, which see the coroutine.
+    static unsafe bool allows_elision(AttributeUse* use) {
+        switch ((str)use.name) {
+            case "AsyncElision": return use.int_arg != OptimizationMode.OFF;
+            case "TailCall": case "ForceInline": case "NoInline": case "Inline": case "InlineHint": case "Hot": case "Cold":
+            case "OptSize": case "MinSize": case "NoMerge": case "Obsolete": case "Deprecated": case "Experimental": case "MustUse":
+            case "Assume":
+                return true;
+        }
+        return false;
     }
 
     static bool reflected(StructInfo*? owner, i32 reflect_mode) {
@@ -141,6 +171,7 @@ struct AsyncElision {
             FunctionInfo*? target = AsyncElision.referenced(node);
             if (target != null) {
                 this.excluded[target.graph_index - 1] = true;
+                this.escapes[target.graph_index - 1] = true;
             }
         }
         __djinn_free((ptr)allowed);
@@ -190,14 +221,25 @@ struct AsyncElision {
         if (kind == NodeKind::SPAWN_STMT) {
             this.suspends[owner] = true;
         }
+        // leaving an 'atomic' region is work after the call
+        if (kind == NodeKind::ATOMIC_STMT) {
+            this.disposes[owner] = true;
+        }
+        if (kind == NodeKind::LAMBDA) {
+            this.lambda_depth = this.lambda_depth + 1;
+        }
         if (kind == NodeKind::AWAIT_EXPR) {
             PointerList* awaits = this.awaits;
             PointerList* awaited = (PointerList*)awaits.get(owner);
             awaited.push((ptr)AsyncElision.awaited_call(node));
         }
-        if (kind == NodeKind::RETURN) {
+        if (kind == NodeKind::RETURN && this.lambda_depth == 0) {
             mut FunctionInfo*? continued = null;
             Node*? returned = node.first();
+            if (returned != null && returned.kind() == NodeKind::CALL && returned.first() != null) {
+                this.tail_callee[Ast.id_of(returned.first())] = true;
+                continued = AsyncElision.referenced(returned.first()!);
+            }
             if (returned != null && returned.kind() == NodeKind::AWAIT_EXPR && AsyncElision.awaited_call(returned) != null) {
                 Node* call = returned.first()!;
                 this.tail_callee[Ast.id_of(call.first())] = true;
@@ -239,6 +281,9 @@ struct AsyncElision {
             for (mut i32 i = 0; i < node.count(); i = i + 1) {
                 this.scan(node.child(i), owner);
             }
+        }
+        if (kind == NodeKind::LAMBDA) {
+            this.lambda_depth = this.lambda_depth - 1;
         }
     }
 
@@ -326,11 +371,11 @@ struct AsyncElision {
         PointerList* groups = this.groups;
         for (mut i32 g = 0; g < groups.length; g = g + 1) {
             IdList* members = (IdList*)groups.get(g);
-            mut bool accepted = this.has_exit(members, g + 1);
-            for (mut i32 m = 0; m < members.length && accepted; m = m + 1) {
-                accepted = this.tail_safe((i32)members.get(m));
+            if (this.is_plain(members)) {
+                this.admit_plain_cycle(members, g + 1);
+                continue;
             }
-            if (accepted) {
+            if (this.has_exit(members, g + 1) && this.cycle_problem(members) == null) {
                 continue;
             }
             for (mut i32 m = 0; m < members.length; m = m + 1) {
@@ -357,13 +402,29 @@ struct AsyncElision {
         return false;
     }
 
-    // A member may reach its own cycle only through 'return await' of a function with the same scalar signature: the
-    // caller's frame is gone during a tail call, so no argument may point into it, and nothing may need a dispose.
-    unsafe bool tail_safe(i32 index) {
+    // Why a member of a cycle cannot reach the others through guaranteed tail calls, or null. It may only do so by
+    // returning the result of a function with the same scalar signature: the caller's frame is gone during a tail call,
+    // so no argument may point into it, and nothing may need a dispose.
+    unsafe ptr<i8> tail_problem(i32 index) {
         PointerList* functions = this.functions;
         FunctionInfo* info = (FunctionInfo*)functions.get(index);
-        if (this.excluded[index] || this.disposes[index] || !AsyncElision.scalar_parameters(info) || !this.register_result(info)) {
-            return false;
+        if (info.is_async && this.excluded[index]) {
+            return this.coroutine_reason(index);
+        }
+        if (OptimizationMode.of(info.tail_request) == OptimizationMode.OFF) {
+            return AsyncElision.about(info, "has [TailCall(off)]");
+        }
+        if (info.is_instance || Attributes.has(info.node, "Abi")) {
+            return AsyncElision.about(info, info.is_instance ? "is a method with 'this'" : "has a calling convention of its own");
+        }
+        if (this.disposes[index]) {
+            return AsyncElision.about(info, "has something to clean up after the call: a value that owns memory, or an 'atomic' region");
+        }
+        if (!AsyncElision.scalar_parameters(info)) {
+            return AsyncElision.about(info, "takes a parameter that is not a number, bool or char of at most 64 bits");
+        }
+        if (!this.register_result(info)) {
+            return AsyncElision.about(info, "does not return a number, bool or char of at most 64 bits, or throws an error that is not that small");
         }
         PointerList* calls = this.calls;
         PointerList* edges = (PointerList*)calls.get(index);
@@ -374,11 +435,14 @@ struct AsyncElision {
             if (this.group[callee.graph_index - 1] != this.group[index]) {
                 continue;
             }
-            if (positions.get(e) == 0 || !AsyncElision.same_signature(info, callee)) {
-                return false;
+            if (positions.get(e) == 0) {
+                return AsyncElision.about(info, "makes a call of the recursion that is not the whole value of a 'return'");
+            }
+            if (!AsyncElision.same_signature(info, callee)) {
+                return AsyncElision.about(info, "calls a function of the recursion that has another signature");
             }
         }
-        return true;
+        return null;
     }
 
     static bool scalar_parameters(FunctionInfo* info) {
@@ -532,7 +596,8 @@ struct AsyncElision {
                 continue;
             }
             info.is_async = false;
-            if (info.tail_group != 0 || this.in_std(info)) {
+            bool asked = AsyncElision.wants(info.elision_request);
+            if (info.tail_group != 0 || asked || this.in_std(info)) {
                 continue;
             }
             Node*? declaration = info.node;
