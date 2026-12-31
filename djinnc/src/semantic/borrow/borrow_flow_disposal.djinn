@@ -1,0 +1,223 @@
+namespace djinnc;
+
+// The end of the locals that free something: 'disposable()' runs after the locals declared later are gone, so it cannot
+// read what the value borrows from them. Also what tells the memory a value owns from the value itself.
+impl BorrowFlow {
+    // The locals opened after 'mark' are disposed, the last one first.
+    unsafe void dispose_locals(i32 mark) {
+        if (this.function.borrows_parameters() && mark == 0) {
+            return;
+        }
+        for (mut i32 i = this.open.length - 1; i >= mark; i = i - 1) {
+            this.check_disposal((LocalVariable*)this.open.get(i), i + 1);
+        }
+    }
+
+    // Disposes a local while the ones opened from 'gone' on do not exist anymore.
+    unsafe void check_disposal(LocalVariable* holder, i32 gone) {
+        BorrowSet*? set = this.held_by(holder);
+        if (this.state.ended || set == null || !Ownership.needs_dispose(this.symbols, holder.type)) {
+            return;
+        }
+        i32 known = this.origins!.length;
+        for (mut i32 i = 0; i < known; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
+            if (!BorrowSet.has(set, i) || !entry.is_local() || entry.variable == holder) {
+                continue;
+            }
+            if (entry.kind == BorrowOrigin.LOCAL && !BorrowFlow.opened_after(this.open, gone, entry.variable!)) {
+                continue;
+            }
+            if (this.disposal_reads(holder.type, entry)) {
+                this.report_disposal(holder, entry);
+                return;
+            }
+        }
+    }
+
+    unsafe void report_disposal(LocalVariable* holder, BorrowOrigin* entry) {
+        Node* at = holder.node ?: return;
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("'");
+        message.append(holder.name);
+        message.append("' borrows '");
+        message.append(entry.variable!.name);
+        if (entry.kind == BorrowOrigin.INVALIDATED) {
+            message.append("', which was moved or assigned before '");
+        } else {
+            message.append("', which ends before '");
+        }
+        message.append(holder.name);
+        message.append("' is disposed");
+        if (entry.kind != BorrowOrigin.INVALIDATED) {
+            message.append(": declare '");
+            message.append(entry.variable!.name);
+            message.append("' first");
+        }
+        this.error(at, DiagnosticErrors.BORROW_OUTLIVES_VALUE, message.cstr());
+    }
+
+    // Whether disposing a value of the type may read something it borrows from the local of 'entry'.
+    unsafe bool disposal_reads(u32 type, BorrowOrigin* entry) {
+        StructInfo* info = this.types.struct_of(type) ?: return false;
+        PointerList* fields = info.fields ?: return false;
+        SymbolTable* symbols = this.symbols;
+        bool disposable = Ownership.is_disposable(info);
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            if (Ownership.needs_dispose(symbols, field.type)) {
+                if (this.disposal_reads(field.type, entry)) {
+                    return true;
+                }
+                continue;
+            }
+            i32 slot = this.slot_of_field(field);
+            if (!disposable || (slot >= 0 && entry.slot >= BorrowOrigin.SLOT && entry.slot != slot)) {
+                continue;
+            }
+            if (this.may_point(field, entry) && this.disposal_mentions(info, field)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether a field may hold the borrow, by its type.
+    unsafe bool may_point(FieldInfo* field, BorrowOrigin* entry) {
+        u32 type = field.type;
+        if (Types.is_pointer(type)) {
+            if (!BorrowTypes.is_reference(type)) {
+                return false;
+            }
+            u32 pointee = Types.element(type);
+            if (pointee == entry.variable!.type) {
+                return true;
+            }
+            // 'T*' in a container is its own memory, and nothing makes a pointer to an arena out of the bytes of another value
+            return !BorrowFlow.is_own_memory(field) && !Ownership.needs_dispose(this.symbols, pointee);
+        }
+        if (this.types.is_view(type)) {
+            return true;
+        }
+        StructInfo* inside = this.types.struct_of(type) ?: return Types.is_array(type) && this.types.holds_borrow(type);
+        PointerList* fields = inside.fields ?: return this.types.holds_borrow(type);
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            if (this.may_point((FieldInfo*)fields.get(i), entry)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A 'T*' or 'node<T>*' in a type with the parameter 'T'.
+    static unsafe bool is_own_memory(FieldInfo* field) {
+        StructInfo* owner = field.owner ?: return false;
+        if (field.node == null || owner.origin == null) {
+            return false;
+        }
+        GenericParams* params = owner.origin!.generics ?: return false;
+        for (mut i32 i = 0; i < params.names.length; i = i + 1) {
+            if (BorrowSignature.mentions(field.node!.type(), params.names.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether 'disposable()' names the field, or calls something of the type that may.
+    unsafe bool disposal_mentions(StructInfo* info, FieldInfo* field) {
+        SymbolTable* symbols = this.symbols;
+        FunctionInfo*? method = symbols.find_method(info, Ast.intern_base_name("disposable", 10));
+        if (method == null || !BorrowFlow.has_body(method)) {
+            return true;
+        }
+        return BorrowFlow.mentions_field(method.node!.first()!, info, field);
+    }
+
+    static unsafe bool mentions_field(Node* node, StructInfo* info, FieldInfo* field) {
+        i32 kind = node.symbol_kind();
+        bool named = node.kind() == NodeKind::IDENTIFIER || node.kind() == NodeKind::FIELD_ACCESS;
+        if (named && (kind == SymbolKind.FIELD || kind == SymbolKind.IMPLICIT_FIELD) && node.symbol() != null) {
+            FieldInfo* used = (FieldInfo*)node.symbol();
+            if (used.name_atom == field.name_atom) {
+                return true;
+            }
+        }
+        if (named && kind == SymbolKind.INSTANCE_METHOD && node.symbol() != null) {
+            FunctionInfo* called = (FunctionInfo*)node.symbol();
+            if (called.owner == info) {
+                return true;
+            }
+        }
+        for (mut i32 at = NodeField.FIRST; at <= NodeField.FOURTH; at = at + 1) {
+            u32 stored = node.get_field(at);
+            if (stored != 0u && BorrowFlow.mentions_field(Ast.at((i32)stored)!, info, field)) {
+                return true;
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (BorrowFlow.mentions_field(node.child(i)!, info, field)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The same borrows, of the memory the values own instead of the values.
+    unsafe BorrowSet*? owned_memory(BorrowSet*? set, BorrowPath*? path) {
+        mut BorrowSet*? result = null;
+        i32 total = set == null ? 0 : this.origins!.length;
+        for (mut i32 i = 0; i < total; i = i + 1) {
+            if (BorrowSet.has(set, i)) {
+                mut BorrowOrigin owned = *(BorrowOrigin*)this.origins!.get(i);
+                if (!owned.owned) {
+                    owned.owned = true;
+                    owned.path = path;
+                }
+                result = this.with_origin(result, &owned);
+            }
+        }
+        return result;
+    }
+
+    // What a call gives out of a value that frees its memory is part of that memory, unless the result can be a pointer to
+    // the value: 'arena*', or the 'allocator' that keeps one.
+    unsafe BorrowSet*? owned_through(BorrowSet*? set, u32 result) {
+        mut BorrowSet*? given = null;
+        i32 total = set == null ? 0 : this.origins!.length;
+        for (mut i32 i = 0; i < total; i = i + 1) {
+            if (!BorrowSet.has(set, i)) {
+                continue;
+            }
+            mut BorrowOrigin entry = *(BorrowOrigin*)this.origins!.get(i);
+            u32 owner = entry.variable == null ? 0u : entry.variable!.type;
+            // a value that frees its memory keeps what it was given in it
+            bool frees = owner == 0u ? Ownership.needs_dispose(this.symbols, result) : Ownership.needs_dispose(this.symbols, owner);
+            entry.owned = entry.owned || (frees && !this.points_at_owner(result, owner));
+            given = this.with_origin(given, &entry);
+        }
+        return given;
+    }
+
+    // Whether a value of the type may be, or keep, a pointer to an 'owner' (any type that frees memory when it is 0).
+    unsafe bool points_at_owner(u32 type, u32 owner) {
+        if (Types.is_pointer(type)) {
+            u32 pointee = Types.element(type);
+            return owner == 0u ? Ownership.needs_dispose(this.symbols, pointee) : pointee == owner;
+        }
+        if (Ownership.needs_dispose(this.symbols, type)) {
+            return false;
+        }
+        StructInfo* info = this.types.struct_of(type) ?: return false;
+        PointerList* fields = info.fields ?: return false;
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            if (this.points_at_owner(field.type, owner)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

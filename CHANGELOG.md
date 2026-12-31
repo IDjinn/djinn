@@ -6,6 +6,19 @@
 
 - A quick fix for hint E6032, which moves the field assignments into an initializer.
 - Language server: "Fix all" applies the quick fixes of one code to the file, the folder or the project.
+- `mut` methods: `public mut void push(T value)` says that a method changes `this`. With the language feature
+  `mutable-this` (on from 0.16, by name before), changing a variable, a `T*` parameter or `this` needs `mut` (E5014), and
+  a view or a pointer into an `array`, a `map` or an `arena` cannot be used after the container grew or was reset (E5003).
+- The std declares its `mut` methods, and `mut` on the pointers it writes through.
+- `MemorySource`, the interface that `arena` and `pool` share.
+- Optimized builds put small blocks of `__djinn_alloc` that do not leave their function on the stack.
+
+### Changed
+
+- Using a view of a local that was moved or assigned since is an error (E5003).
+- `array<T>` and `map` cannot outlive the arena or pool their `allocator` takes memory from (E5006).
+- A `Disposable` struct that keeps a pointer to a local cannot be returned, and a value cannot be disposed after what its
+  `disposable()` reads, as a holder declared before its pool (E5006).
 
 ## [0.15.9] - 2026-12-31
 

@@ -1,0 +1,303 @@
+namespace djinnc;
+
+// The 'mutable-this' feature: a 'mut' method changes 'this' and a 'mut T*' parameter what it points at. Only a value
+// that is 'mut' can be changed, and the change ends the borrows of the memory the value owns.
+impl BorrowFlow {
+    static bool is_mutating(FunctionInfo* info) {
+        Node* declaration = info.node ?: return false;
+        if (declaration.kind() != NodeKind::FUNCTION) {
+            return false;
+        }
+        if ((declaration.op() & FunctionModifier.MUTATING) != 0) {
+            return true;
+        }
+        ptr<i8> name = declaration.text();
+        return name != null && Strings.starts_with(name, 0, strlen(name), "set:") && declaration.has_feature(LanguageFeature.MUTABLE_THIS);
+    }
+
+    // A constructor and 'disposable()' own the value they get.
+    static bool may_change_this(FunctionInfo* info) {
+        return BorrowFlow.is_mutating(info) || info.name_atom == Ast.intern_base_name(".ctor", 5)
+            || info.name_atom == Ast.intern_base_name("disposable", 10);
+    }
+
+    // --- places
+
+    unsafe BorrowPath*? inner_path(BorrowPath*? outer, u32 atom) {
+        if (outer != null && outer.is_open()) {
+            return outer;
+        }
+        i32 length = outer == null ? 1 : outer.length + 1;
+        u32 named = length > BorrowPath.LONGEST ? 0u : atom;
+        PointerList* paths = this.paths;
+        for (mut i32 i = 0; i < paths.length; i = i + 1) {
+            BorrowPath* known = (BorrowPath*)paths.get(i);
+            if (known.outer == outer && known.atom == named) {
+                return known;
+            }
+        }
+        BorrowPath* added = (BorrowPath*)Memory.zalloc(sizeof(BorrowPath));
+        *added = { .outer = outer, .atom = named, .length = length };
+        paths.push((ptr)added);
+        return added;
+    }
+
+    unsafe BorrowPath*? path_of(Node*? node) {
+        if (node == null) {
+            return this.inner_path(null, 0u);
+        }
+        NodeKind kind = node.kind();
+        if (kind == NodeKind::CAST || (kind == NodeKind::UNARY && node.op_kind() == TokenKind::AMPERSAND)) {
+            return this.path_of(node.first());
+        }
+        if (kind == NodeKind::IDENTIFIER && node.symbol_kind() == SymbolKind.IMPLICIT_FIELD) {
+            return this.inner_path(null, node.name());
+        }
+        if (kind == NodeKind::IDENTIFIER && node.symbol_kind() == SymbolKind.LOCAL) {
+            return this.names_its_value((LocalVariable*)node.symbol()) ? null : this.inner_path(null, 0u);
+        }
+        if (kind == NodeKind::INDEX && Types.is_array(node.first()!.value_type())) {
+            return this.inner_path(this.path_of(node.first()), 0u);
+        }
+        if (kind == NodeKind::FIELD_ACCESS && node.symbol_kind() == SymbolKind.FIELD) {
+            Node* base = node.first()!;
+            bool direct = !Types.is_pointer(base.value_type()) || (base.kind() == NodeKind::IDENTIFIER && base.symbol_kind() == SymbolKind.LOCAL);
+            return this.inner_path(direct ? this.path_of(base) : this.inner_path(null, 0u), node.name());
+        }
+        return this.inner_path(null, 0u);
+    }
+
+    // A pointer that came from elsewhere may point at a value that has another name.
+    bool names_its_value(LocalVariable* variable) {
+        if (!Types.is_pointer(variable.type) || variable == this.function.this_variable) {
+            return true;
+        }
+        Node* declaration = variable.node ?: return false;
+        return declaration.kind() == NodeKind::PARAMETER && variable.flow_reseated != this.run;
+    }
+
+    // What a receiver or an argument points at, out of what it holds: a pointer read from a field has no entry of its own.
+    unsafe BorrowSet*? pointed(BorrowSet*? held) {
+        BorrowSet*? outer = this.project(held, BorrowOrigin.OUTER, BorrowOrigin.OUTER);
+        mut bool direct = false;
+        for (mut i32 i = 0; outer != null && i < this.origins!.length; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
+            direct = direct || (BorrowSet.has(held, i) && entry.slot == BorrowOrigin.OUTER);
+        }
+        return direct ? outer : held;
+    }
+
+    // The memory a value of type 'owner' at 'place' owns, when that is what a 'result' of a call on it can point at.
+    unsafe BorrowSet*? lent_memory(BorrowSet*? place, u32 owner, BorrowPath*? path, u32 result) {
+        bool frees = Ownership.needs_dispose(this.symbols, owner);
+        bool handle = !frees && this.points_at_owner(owner, 0u);
+        if ((!frees && !handle) || this.points_at_owner(result, frees ? owner : 0u)) {
+            return place;
+        }
+        mut BorrowSet*? memory = null;
+        for (mut i32 i = 0; place != null && i < this.origins!.length; i = i + 1) {
+            if (!BorrowSet.has(place, i)) {
+                continue;
+            }
+            mut BorrowOrigin entry = *(BorrowOrigin*)this.origins!.get(i);
+            if (!entry.owned) {
+                entry.owned = true;
+                entry.path = frees ? path : null;
+            }
+            memory = this.with_origin(memory, &entry);
+        }
+        return memory;
+    }
+
+    // --- changes
+
+    // 'at' changes the value at 'place', which 'path' leads to.
+    unsafe void change(Node* at, BorrowSet*? place, BorrowPath*? path, ptr<i8> what) {
+        if (!this.follows_changes || this.state.ended) {
+            return;
+        }
+        this.require_mutable(at, place, what);
+        this.end_borrows(place, path);
+    }
+
+    unsafe void end_borrows(BorrowSet*? place, BorrowPath*? path) {
+        i32 known = place == null ? 0 : this.origins!.length;
+        for (mut i32 p = 0; p < known; p = p + 1) {
+            if (!BorrowSet.has(place, p)) {
+                continue;
+            }
+            BorrowOrigin* root = (BorrowOrigin*)this.origins!.get(p);
+            // memory inside another owner is reached through a path of its own
+            BorrowPath*? reached = root.owned ? this.inner_path(root.path, 0u) : path;
+            for (mut i32 i = 0; i < known; i = i + 1) {
+                BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
+                if (entry.owned && entry.same_root(root) && BorrowPath.overlap(entry.path, reached)) {
+                    this.end_borrow(i, entry);
+                }
+            }
+        }
+    }
+
+    unsafe void end_borrow(i32 id, BorrowOrigin* entry) {
+        i32 own = entry.variable == null ? -1 : entry.variable!.flow_slot;
+        mut BorrowOrigin changed = *entry;
+        changed.kind = BorrowOrigin.CHANGED;
+        PointerList* held = this.state.held;
+        for (mut i32 h = 0; h < held.length; h = h + 1) {
+            if (h != own && BorrowSet.has((BorrowSet*?)held.get(h), id)) {
+                this.state.put(h, this.with_origin((BorrowSet*?)held.get(h), &changed));
+            }
+        }
+    }
+
+    unsafe void require_mutable(Node* at, BorrowSet*? place, ptr<i8> what) {
+        for (mut i32 i = 0; place != null && i < this.origins!.length; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
+            if (!BorrowSet.has(place, i) || entry.owned || entry.slot != BorrowOrigin.OUTER) {
+                continue;
+            }
+            if (entry.kind == BorrowOrigin.LOCAL) {
+                LocalVariable* variable = entry.variable!;
+                bool declared = variable.node != null && (variable.node!.kind() == NodeKind::VAR_DECL || variable.node!.kind() == NodeKind::PARAMETER);
+                if (declared && !variable.is_mutable) {
+                    this.report_immutable(at, variable.name, what, "declare it with 'mut'");
+                    return;
+                }
+                continue;
+            }
+            if (entry.kind != BorrowOrigin.PARAMETER && entry.kind != BorrowOrigin.NAMED) {
+                continue;
+            }
+            if (this.function.is_instance && (entry.kind == BorrowOrigin.PARAMETER ? entry.index == 0 : !this.is_named_by_parameter(entry.atom))) {
+                if (!BorrowFlow.may_change_this(this.function)) {
+                    this.report_immutable(at, "this", what, "declare the method with 'mut'");
+                    return;
+                }
+                continue;
+            }
+            Node*? parameter = this.immutable_parameter(entry);
+            if (parameter != null) {
+                this.report_immutable(at, parameter.text(), what, "declare the parameter with 'mut'");
+                return;
+            }
+        }
+    }
+
+    unsafe bool is_named_by_parameter(u32 atom) {
+        Node* declaration = this.function.node!;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            TypeRef*? written = declaration.child(i)!.type();
+            if (written != null && written.kind == TypeKind.POINTER && Lifetimes.index_in(written.lifetimes, atom) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The pointer parameter an entry came with, when nothing says it may change what it points at.
+    unsafe Node*? immutable_parameter(BorrowOrigin* entry) {
+        Node* declaration = this.function.node!;
+        i32 offset = this.function.is_instance ? 1 : 0;
+        mut Node*? found = null;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* parameter = declaration.child(i)!;
+            TypeRef*? written = parameter.type();
+            if (parameter.kind() != NodeKind::PARAMETER || written == null || written.kind != TypeKind.POINTER) {
+                continue;
+            }
+            bool source = entry.kind == BorrowOrigin.PARAMETER ? entry.index == i + offset : Lifetimes.index_in(written.lifetimes, entry.atom) >= 0;
+            if (source && parameter.flag()) {
+                return null;
+            }
+            if (source) {
+                found = parameter;
+            }
+        }
+        return found;
+    }
+
+    void report_immutable(Node* at, ptr<i8> name, ptr<i8> what, ptr<i8> advice) {
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("'");
+        message.append(name);
+        message.append("' is not 'mut', and ");
+        message.append(what);
+        message.append(" changes it: ");
+        message.append(advice);
+        Diagnostics* diagnostics = this.diagnostics;
+        if (this.is_first_report(at, DiagnosticErrors.NEEDS_MUT)) {
+            diagnostics.error_node(DiagnosticErrors.NEEDS_MUT, at, message.cstr());
+        }
+    }
+
+    static ptr<i8> call_name(FunctionInfo* info) {
+        ptr<i8> name = info.node!.text();
+        ByteBuffer* text = ByteBuffer.create();
+        bool setter = Strings.starts_with(name, 0, strlen(name), "set:");
+        text.append(setter ? "setting '" : "'");
+        unsafe { text.append(setter ? name + 4 : name); }
+        text.append("'");
+        return text.cstr();
+    }
+
+    // The arguments given for 'mut T*' parameters.
+    unsafe void change_arguments(Node* node, FunctionInfo* info, PointerList* sets) {
+        Node*? declaration = info.node;
+        if (!this.follows_changes || declaration == null || declaration.kind() != NodeKind::FUNCTION || !declaration.has_feature(LanguageFeature.MUTABLE_THIS)) {
+            return;
+        }
+        i32 offset = info.is_instance ? 1 : 0;
+        for (mut i32 i = 0; i < declaration.count() && i < node.count() && i + offset < sets.length; i = i + 1) {
+            Node* parameter = declaration.child(i)!;
+            TypeRef*? written = parameter.type();
+            if (parameter.kind() != NodeKind::PARAMETER || !parameter.flag() || written == null || written.kind != TypeKind.POINTER) {
+                continue;
+            }
+            Node* argument = node.child(i)!;
+            this.change(argument, this.pointed((BorrowSet*?)sets.get(i + offset)), this.path_of(argument), BorrowFlow.call_name(info));
+        }
+    }
+
+    // 'c.count = 1', 'p.next = q', '*p = 3', 'c.count++': an element of a view is not part of the value.
+    unsafe void change_place(Node* target, bool replaces) {
+        if (!this.follows_changes || this.reaches_view(target)) {
+            return;
+        }
+        BorrowSet*? place = this.storage(target);
+        if (this.unsafe_depth == 0 && !this.function.is_unsafe) {
+            this.require_mutable(target, place, "this");
+        } else {
+            this.require_mutable(target, this.locals_of(place), "this");
+        }
+        if (replaces && !Ownership.is_copy(this.symbols, target.value_type())) {
+            this.end_borrows(place, this.path_of(target));
+        }
+    }
+
+    unsafe BorrowSet*? locals_of(BorrowSet*? place) {
+        mut BorrowSet*? locals = null;
+        for (mut i32 i = 0; place != null && i < this.origins!.length; i = i + 1) {
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
+            if (BorrowSet.has(place, i) && entry.kind == BorrowOrigin.LOCAL) {
+                locals = BorrowSet.with(locals, i);
+            }
+        }
+        return locals;
+    }
+
+    bool reaches_view(Node* target) {
+        mut Node*? at = target;
+        while (at != null) {
+            NodeKind kind = at.kind();
+            if (kind != NodeKind::FIELD_ACCESS && kind != NodeKind::INDEX && kind != NodeKind::UNARY && kind != NodeKind::CAST) {
+                return false;
+            }
+            Node*? base = at.first();
+            if (kind == NodeKind::INDEX && base != null && this.types.is_view(base.value_type())) {
+                return true;
+            }
+            at = base;
+        }
+        return false;
+    }
+}

@@ -75,7 +75,24 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
   is summarized from its body (`FunctionInfo.lent_parameters`), and a library records the ones that lend nothing
   (`Effects.LENDS_NOTHING`). Lifetimes live in `TypeRef.lifetimes` and `GenericParams.lifetimes`, apart from the type
   arguments: `Node.generics()` is null for a declaration that has only lifetimes, `Node.declared_params()` is not.
+  A move or an assignment of an owning local turns the borrows of it into `INVALIDATED` origins (`E5003` at the next use;
+  `SymbolTable.moved_values` says which identifiers move). `BorrowTypes.keeps_handle` makes a `Disposable` with a field
+  of a type with lifetimes (`array<T>`, `map`) hold a borrow.
+  A type that needs disposal says nothing about its `T*` fields (`BorrowTypes.may_hold`): what a value of it borrows is
+  what was stored (`FunctionInfo.stored_parameters`, `Effects.STORES_NOTHING` in a library). `borrow_flow_disposal.djinn`
+  checks, at every exit of a scope, that `disposable()` reads nothing of a local that ended before.
+- **`mut` methods** (feature `mutable-this`, on from language 0.16; needs `lifetimes`): `public mut void push(T value)`
+  changes `this`. `borrow_flow_mutation.djinn` asks for `mut` on the variable, the `T*` parameter or the method that is
+  changed (`E5014`) and turns the borrows of the memory the value owns (`BorrowOrigin.owned`, field path in `BorrowPath`)
+  into `CHANGED` origins (`E5003` at the next use). The checks follow the feature of the file of the *caller*; the parser
+  always reads `mut`. The std declares it: a method that may move or free memory is `mut`, one that only hands out more
+  (`arena.alloc`, `pool.acquire`) is not, or each allocation would end the one before. `djinnc/`, `runtime/core` and
+  `std/sys/spectre_progress.djinn` cannot write `mut` methods until the seed is 0.15.10 or later.
   `djinnc` itself is checked with the feature on and writes `'a` where it needs it; `tools/seed_source.sh` drops the feature for the seed (an older checker), and the seed must be 0.15 or later to read `'a`.
+- **Blocks on the stack** (`codegen/stack_promotion.djinn`, optimized, unsanitized, not the JIT): after the LLVM
+  pipeline, a `__djinn_alloc` of a constant size (512 bytes, 2048 per function) outside a loop whose address only reaches
+  loads, stores through it, `getelementptr`, comparisons, memory intrinsics and its own `__djinn_free` becomes an
+  `alloca`. LLVM's `attributor` heap-to-stack is not used: it also takes blocks allocated in loops.
 - **Results built in place** (`codegen/code_generator_in_place.djinn`, optimized programs only): a function that returns
   more than 32 bytes gets a second form `name.into` that takes the destination. A declaration, a `return` and an
   assignment to a local nothing borrows (`LocalVariable.is_lent`, set by `BorrowFlow`) call it directly, and a local
@@ -246,7 +263,7 @@ Files in `std/` (namespaces `std::<folder>`; consumed as `std.djlib`, built by `
   `bag`, `stack`, `queue` (deque), `priority_queue` (4-ary min-heap), `ring_buffer`, `bitset`, `linked_list`; `array` and
   `map` take an optional `allocator`
 - `memory/` — `arena` (bump allocator with `mark`/`reset_to`/`reset`, blocks from `__djinn_alloc`), `pool`, `allocator`
-  (heap, arena or pool handle), `owner<T>`, `shared<T>` (atomic refcount)
+  (heap, arena or pool handle), `MemorySource` (what `arena` and `pool` share), `owner<T>`, `shared<T>` (atomic refcount)
 - `text/` — `string_builder`, `Text` (join, number to text, utf-8), `Utf8` (strict RFC 3629 validation and sanitizing: no overlong forms, surrogates or bytes past U+10FFFF), `Numbers`, `Chars`, `str`/`string` methods (`split`,
   `replace`, `repeat`, `toUpper`, `parseI64`, `utf8At`, ...), `interner`/`symbol` (scoped or `interner.shared`),
   `ByteSearch` (SIMD `find_byte`/`find_any` with a scalar fallback), `IFormatInto`/`append_into`

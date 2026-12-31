@@ -11,6 +11,13 @@ struct BorrowFlow {
     FunctionInfo* function;
     // whether the source of the function has the 'lifetimes' feature
     bool strict;
+    // whether it has the 'mutable-this' feature
+    bool follows_changes;
+    i32 unsafe_depth;
+    // every BorrowPath made so far
+    PointerList* paths;
+    // what the last call of 'receiver_of' was made on
+    BorrowSet*? receiver_place;
     // the number of this run, of all the ones so far
     i32 run;
     i32 runs;
@@ -31,6 +38,7 @@ struct BorrowFlow {
         flow.diagnostics = diagnostics;
         flow.types = BorrowTypes.create(symbols);
         flow.reported = PointerList.create();
+        flow.paths = PointerList.create();
         if (!LifetimeDeclarations.check(symbols, diagnostics, flow.types)) {
             return;
         }
@@ -58,6 +66,8 @@ struct BorrowFlow {
         Node*? declaration = info.node;
         this.function = info;
         this.strict = declaration!.has_feature(LanguageFeature.LIFETIMES);
+        this.follows_changes = this.strict && declaration!.has_feature(LanguageFeature.MUTABLE_THIS);
+        this.unsafe_depth = 0;
         this.runs = this.runs + 1;
         this.run = this.runs;
         this.slots = 0;
@@ -67,6 +77,7 @@ struct BorrowFlow {
         this.loop = null;
         this.declare_parameters(info);
         this.statement(declaration!.first());
+        this.dispose_locals(0);
     }
 
     unsafe void declare_parameters(FunctionInfo* info) {
@@ -87,14 +98,21 @@ struct BorrowFlow {
         }
     }
 
-    unsafe void error(Node* at, i32 code, ptr<i8> message) {
+    unsafe bool is_first_report(Node* at, i32 code) {
         for (mut i32 i = 0; i < this.reported.length; i = i + 2) {
             if (this.reported.get(i) == (ptr)(u64)at.token && this.reported.get(i + 1) == (ptr)(u64)code) {
-                return;
+                return false;
             }
         }
         this.reported.push((ptr)(u64)at.token);
         this.reported.push((ptr)(u64)code);
+        return true;
+    }
+
+    unsafe void error(Node* at, i32 code, ptr<i8> message) {
+        if (!this.is_first_report(at, code)) {
+            return;
+        }
         Diagnostics* diagnostics = this.diagnostics;
         if (this.strict) {
             diagnostics.error_node(code, at, message);
@@ -152,19 +170,19 @@ struct BorrowFlow {
         wanted.variable = variable;
         wanted.atom = atom;
         wanted.index = index;
+        return this.with_origin(set, &wanted);
+    }
+
+    unsafe BorrowSet*? with_origin(BorrowSet*? set, BorrowOrigin* wanted) {
         PointerList*? origins = this.origins;
         for (mut i32 i = 0; i < origins!.length; i = i + 1) {
             BorrowOrigin*? known = (BorrowOrigin*)origins!.get(i);
-            if (known.same(&wanted)) {
+            if (known.same(wanted)) {
                 return BorrowSet.with(set, i);
             }
         }
         BorrowOrigin* added = (BorrowOrigin*)Memory.zalloc(sizeof(BorrowOrigin));
-        added.kind = kind;
-        added.slot = slot;
-        added.variable = variable;
-        added.atom = atom;
-        added.index = index;
+        *added = *wanted;
         origins!.push((ptr)added);
         return BorrowSet.with(set, origins!.length - 1);
     }
@@ -195,14 +213,15 @@ struct BorrowFlow {
             if (!BorrowSet.has(set, i)) {
                 continue;
             }
-            BorrowOrigin*? entry = (BorrowOrigin*)this.origins!.get(i);
+            BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
             bool taken = slot == BorrowFlow.EVERY || (slot == BorrowFlow.INSIDE && entry.slot != BorrowOrigin.OUTER) || entry.slot == slot
                 || (slot >= 0 && entry.slot == BorrowOrigin.ANY);
             if (!taken) {
                 continue;
             }
-            i32 placed = wanted < 0 ? entry.slot : wanted;
-            result = this.origin(result, entry.kind, placed, entry.variable, entry.atom, entry.index);
+            mut BorrowOrigin placed = *entry;
+            placed.slot = wanted < 0 ? entry.slot : wanted;
+            result = this.with_origin(result, &placed);
         }
         return result;
     }
@@ -253,17 +272,41 @@ struct BorrowFlow {
         if (this.open.length == mark) {
             return;
         }
+        this.dispose_locals(mark);
         this.end_locals(this.state, mark);
         this.open.truncate(mark);
+    }
+
+    // A local that is moved or assigned gives up the memory it owns: what borrowed it cannot be used anymore.
+    unsafe void invalidate(LocalVariable* variable) {
+        if (this.state.ended || Ownership.is_copy(this.symbols, variable.type)) {
+            return;
+        }
+        i32 known = this.origins!.length;
+        for (mut i32 i = 0; i < known; i = i + 1) {
+            BorrowOrigin*? entry = (BorrowOrigin*)this.origins!.get(i);
+            if (entry.kind != BorrowOrigin.LOCAL || entry.variable != variable) {
+                continue;
+            }
+            PointerList* held = this.state.held;
+            for (mut i32 h = 0; h < held.length; h = h + 1) {
+                if (BorrowSet.has((BorrowSet*?)held.get(h), i)) {
+                    this.state.put(h, this.origin((BorrowSet*?)held.get(h), BorrowOrigin.INVALIDATED, entry.slot, variable, 0u, 0));
+                }
+            }
+        }
     }
 
     // --- statements
 
     void block(Node* node) {
         i32 mark = this.open.length;
+        i32 guarded = node.op() == 8 ? 1 : 0;
+        this.unsafe_depth = this.unsafe_depth + guarded;
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
             this.statement(node.child(i));
         }
+        this.unsafe_depth = this.unsafe_depth - guarded;
         this.leave_scope(mark);
     }
 
@@ -304,6 +347,7 @@ struct BorrowFlow {
 
     void jump(BorrowState*? destination, i32 mark) {
         if (!this.state.ended) {
+            this.dispose_locals(mark);
             BorrowState* leaving = BorrowState.copy(this.state);
             this.end_locals(leaving, mark);
             destination!.join(leaving);
@@ -418,11 +462,12 @@ struct BorrowFlow {
         Node*? value = node.first();
         if (value != null) {
             BorrowSet*? set = this.converted(value, this.function.return_type);
-            if (!this.state.ended && this.types.holds_borrow(this.function.return_type)) {
+            if (!this.state.ended && this.types.may_hold(this.function.return_type)) {
                 this.note_lent(set);
                 this.check_returned(value, set);
             }
         }
+        this.dispose_locals(0);
         this.end_path();
     }
 
@@ -437,7 +482,7 @@ struct BorrowFlow {
             this.error(value, DiagnosticErrors.BORROW_OUTLIVES_VALUE, message.cstr());
             return;
         }
-        if (this.strict) {
+        if (this.strict && this.types.holds_borrow(this.function.return_type)) {
             this.check_returned_lifetimes(value, set);
         }
     }
