@@ -32,6 +32,9 @@ struct ContractProof {
         if (callee_node == null || callee_node.symbol() == null) {
             return;
         }
+        if (this.rejects_argument(node)) {
+            return;
+        }
         i32 kind = callee_node.symbol_kind();
         if (kind != SymbolKind.FUNCTION && kind != SymbolKind.STATIC_METHOD) {
             return;
@@ -49,11 +52,12 @@ struct ContractProof {
                 return;
             }
             Node* clause = statement.first()!;
-            if (clause.kind() != NodeKind::INTRINSIC || clause.op() != Intrinsic.CONTRACT) {
+            if (clause.kind() != NodeKind::INTRINSIC || (clause.op() != Intrinsic.CONTRACT && !clause.is_checked_assume())) {
                 return;
             }
             i64 packed = clause.int_value();
-            if ((i32)(packed & 15) != Intrinsic.REQUIRE_CLAUSE || (i32)(packed >> 4) != ContractMode.CHECK) {
+            bool required = (i32)(packed & 15) == Intrinsic.REQUIRE_CLAUSE && (i32)(packed >> 4) == ContractMode.CHECK;
+            if (!required && !clause.is_checked_assume()) {
                 continue;
             }
             ConstEval* evaluator = this.evaluator;
@@ -65,11 +69,41 @@ struct ContractProof {
             message.append(clause.text());
             message.append("' of '");
             message.append(CodeGenerator.base_name(callee.name));
-            message.append("' and can only panic at run time");
+            message.append(clause.is_checked_assume() ? "'" : "' and can only panic at run time");
             Diagnostics* diagnostics = this.diagnostics;
             diagnostics.error_node(DiagnosticErrors.CONTRACT_STATICALLY_VIOLATED, node, message.cstr());
             return;
         }
+    }
+
+    // A literal given to an [Assume] parameter that rules it out, also in a method or a library, whose body is not seen.
+    unsafe bool rejects_argument(Node* call) {
+        FunctionInfo* callee = PathFacts.called_function(call) ?: return false;
+        Node* declaration = callee.node ?: return false;
+        u32 promised = PathFacts.promises(callee);
+        for (mut i32 i = 0; i < call.count() && i < declaration.count() && i < PathFacts.TRACKED; i = i + 1) {
+            Node* argument = call.child(i)!;
+            if (argument.kind() == NodeKind::NAMED_ARG) {
+                return false;
+            }
+            bool truth = argument.kind() == NodeKind::BOOL_LITERAL && argument.int_value() != 0;
+            bool untruth = argument.kind() == NodeKind::BOOL_LITERAL && argument.int_value() == 0;
+            bool ruled_out = (argument.kind() == NodeKind::NULL_LITERAL && (promised & PathFacts.bit(i, PathFact.NOT_NULL)) != 0)
+                || (truth && (promised & PathFacts.bit(i, PathFact.FAILS)) != 0) || (untruth && (promised & PathFacts.bit(i, PathFact.HOLDS)) != 0);
+            if (!ruled_out || !Attributes.has(declaration.child(i), "Assume")) {
+                continue;
+            }
+            ByteBuffer* message = ByteBuffer.create();
+            message.append("'");
+            message.append(CodeGenerator.base_name(callee.name));
+            message.append("' assumes that '");
+            message.append(declaration.child(i)!.text());
+            message.append("' is never this value");
+            Diagnostics* diagnostics = this.diagnostics;
+            diagnostics.error_node(DiagnosticErrors.CONTRACT_STATICALLY_VIOLATED, argument, message.cstr());
+            return true;
+        }
+        return false;
     }
 
     void walk(Node*? node) {

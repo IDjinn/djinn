@@ -1,7 +1,8 @@
 namespace djinnc;
 
 // A local 'T*?' that a condition showed not to be null is a 'T*' on the paths where the condition decided it:
-// 'if (p != null) { use(p); }', 'if (p == null) { return; } use(p);', 'p != null && use(p)', 'p?.flag', a loop that tests it.
+// 'if (p != null) { use(p); }', 'if (p == null) { return; } use(p);', 'p != null && use(p)', 'p?.flag', a loop that tests it,
+// 'assume(p != null);' and 'Debug.assert(p != null, "...");'.
 // Only locals and parameters whose address is never taken are followed, and an assignment, or anything a loop or a
 // switch may assign, makes the local unknown again.
 impl TypeChecker {
@@ -33,7 +34,7 @@ impl TypeChecker {
                 taken.push(operand.name());
             }
         }
-        PointerList* found = LintWarnings.children(node);
+        PointerList* found = node.children();
         for (mut i32 i = 0; i < found.length; i = i + 1) {
             this.find_address_taken((Node*)found.get(i));
         }
@@ -49,8 +50,11 @@ impl TypeChecker {
     }
 
     bool is_known_not_null(Node*? value) {
-        if (value == null || value.kind() != NodeKind::IDENTIFIER || value.symbol_kind() != SymbolKind.LOCAL) {
+        if (value == null) {
             return false;
+        }
+        if (value.kind() != NodeKind::IDENTIFIER || value.symbol_kind() != SymbolKind.LOCAL) {
+            return PathFacts.gives_pointer(value);
         }
         PointerList* known = this.nonnull;
         return known.contains(value.symbol());
@@ -58,6 +62,11 @@ impl TypeChecker {
 
     // The locals that 'condition' proves not null when it is 'when_true' (or false).
     void narrowing_facts(Node* condition, bool when_true, PointerList* into) {
+        Node*? inner = PathFacts.inner_condition(condition);
+        if (inner != null) {
+            this.narrowing_facts(inner, when_true != PathFacts.inverts(condition), into);
+            return;
+        }
         NodeKind kind = condition.kind();
         if (kind == NodeKind::UNARY) {
             TokenKind unary = condition.op_kind();
@@ -105,6 +114,24 @@ impl TypeChecker {
             into.push(base.symbol());
         } else if (base.kind() == NodeKind::UNARY && base.op_kind() == TokenKind::QUESTION_DOT) {
             this.narrowing_conditional(base, into);
+        }
+    }
+
+    // What a statement such as 'assume(p != null);' leaves known.
+    unsafe void note_statement_facts(Node* expression) {
+        PointerList* facts = PathFacts.after(expression);
+        PointerList* found = PointerList.create();
+        for (mut i32 i = 0; i < facts.length; i = i + 1) {
+            PathFact* fact = (PathFact*)facts.get(i);
+            Node* about = fact.node;
+            if (fact.kind != PathFact.NOT_NULL) {
+                this.narrowing_facts(about, fact.kind == PathFact.HOLDS, found);
+            } else if (this.is_narrowable(about)) {
+                found.push(about.symbol());
+            }
+        }
+        if (found.length > 0) {
+            this.nonnull = TypeChecker.union_known(this.nonnull, found);
         }
     }
 
@@ -157,6 +184,9 @@ impl TypeChecker {
         if (kind == NodeKind::RETURN || kind == NodeKind::THROW_STMT || kind == NodeKind::BREAK || kind == NodeKind::CONTINUE) {
             return true;
         }
+        if (kind == NodeKind::EXPR_STMT) {
+            return PathFacts.never_returns(statement.first());
+        }
         if (kind == NodeKind::BLOCK) {
             for (mut i32 i = 0; i < statement.count(); i = i + 1) {
                 if (this.always_exits(statement.child(i))) {
@@ -179,7 +209,7 @@ impl TypeChecker {
                 into.push(target.name());
             }
         }
-        PointerList* found = LintWarnings.children(node);
+        PointerList* found = node.children();
         for (mut i32 i = 0; i < found.length; i = i + 1) {
             this.collect_assigned((Node*)found.get(i), into);
         }

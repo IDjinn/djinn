@@ -32,6 +32,12 @@ impl Parser {
     }
 
     public Node* parse_expression() {
+        if (this.at_suppress()) {
+            PointerList* found = this.parse_expression_attributes();
+            Node* covered = this.parse_assignment();
+            this.close_suppressed(found);
+            return covered;
+        }
         return this.parse_assignment();
     }
 
@@ -192,6 +198,12 @@ impl Parser {
     }
 
     Node* parse_unary() {
+        if (this.at_suppress()) {
+            PointerList* found = this.parse_expression_attributes();
+            Node* covered = this.parse_unary();
+            this.close_suppressed(found);
+            return covered;
+        }
         i32 token = this.current();
         bool isPrefix = this.kind_of(token) == TokenKind::BANG || this.kind_of(token) == TokenKind::MINUS
             || this.kind_of(token) == TokenKind::TILDE || this.kind_of(token) == TokenKind::STAR || this.kind_of(token) == TokenKind::AMPERSAND;
@@ -251,7 +263,7 @@ impl Parser {
         return this.parse_expression();
     }
 
-    unsafe bool has_scope_separator(ptr<i8> text) {
+    static unsafe bool has_scope_separator(ptr<i8> text) {
         for (mut i32 i = 0; text[i] != 0; i = i + 1) {
             if (text[i] == 58) {
                 return true;
@@ -570,6 +582,9 @@ impl Parser {
                     return this.parse_old(token);
                 }
                 i32 intrinsic = Intrinsic.lookup(this.atom_of(token));
+                if (intrinsic == Intrinsic.NAMEOF && this.kind_of(this.peek_token(1)) == TokenKind::LPAREN) {
+                    return this.parse_nameof();
+                }
                 if (intrinsic != Intrinsic.NONE && this.kind_of(this.peek_token(1)) == TokenKind::LPAREN) {
                     this.advance();
                     this.advance();
@@ -711,7 +726,7 @@ impl Parser {
                         identifier.set_type(holder);
                     }
                 }
-                if (this.is_known_type(token) && !this.check(TokenKind::LPAREN) && this.has_scope_separator(identifier.text())) {
+                if (this.is_known_type(token) && !this.check(TokenKind::LPAREN) && Parser.has_scope_separator(identifier.text())) {
                     Node* variant_value = Node.create_list(NodeKind::CALL, token);
                     variant_value.set_first(identifier);
                     return variant_value;
@@ -808,9 +823,6 @@ impl Parser {
                 found = this.parse_attributes();
             }
             Node* parameter = Node.create(NodeKind::PARAMETER, this.current());
-            if (found != null) {
-                this.attach_attributes(found, parameter, AttributeTarget.PARAMETER);
-            }
             if (this.match(TokenKind::MUT)) {
                 parameter.set_flag(true);
             }
@@ -822,12 +834,16 @@ impl Parser {
             }
             i32 name = this.expect(TokenKind::IDENTIFIER, "expected a parameter name");
             parameter.set_text(this.copy_of(name));
+            if (found != null) {
+                this.attach_attributes(found, parameter, AttributeTarget.PARAMETER);
+            }
             lambda.add(parameter);
             if (!this.match(TokenKind::COMMA)) {
                 break;
             }
         }
         this.expect(TokenKind::RPAREN, "expected ')' after the lambda parameters");
+        PointerList*? assumed = this.take_assumed();
         i32 arrow = this.expect(TokenKind::ARROW, "expected '=>' after the lambda parameters");
         i32 awaits_before = this.await_count;
         if (this.check(TokenKind::LBRACE)) {
@@ -840,11 +856,40 @@ impl Parser {
             lambda.set_first(body);
             lambda.set_op(1);
         }
+        if (assumed != null) {
+            lambda.set_first(this.with_assumed(lambda.first(), assumed));
+        }
         if (this.await_count != awaits_before) {
             lambda.set_flag(true);
             this.await_count = awaits_before;
         }
         return lambda;
+    }
+
+    // The node of 'nameof(a.b)' has the token of 'b', which is the text of the literal it becomes.
+    Node* parse_nameof() {
+        this.advance();
+        this.advance();
+        i32 first = this.current();
+        i32 type_end = this.scan_type_end(0);
+        bool generic = type_end > 1 && this.kind_of(this.peek_token(type_end)) == TokenKind::RPAREN && this.kind_of(this.peek_token(type_end - 1)) == TokenKind::GREATER;
+        mut TypeRef*? type = null;
+        mut Node*? operand = null;
+        if (generic) {
+            type = this.parse_type();
+        } else {
+            operand = this.parse_expression();
+        }
+        i32 close = this.expect(TokenKind::RPAREN, "expected ')' after the name");
+        mut i32 last = generic ? first : close - 1;
+        while (generic && this.kind_of(last + 1) != TokenKind::LESS) {
+            last = last + 1;
+        }
+        Node* named = Node.create(NodeKind::INTRINSIC, this.kind_of(last) == TokenKind::IDENTIFIER ? last : first);
+        named.set_op(Intrinsic.NAMEOF);
+        named.set_type(type);
+        named.set_first(operand);
+        return named;
     }
 
     void parse_atomic_operands(Node* call, i32 count) {

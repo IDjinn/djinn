@@ -4,55 +4,75 @@ impl Parser {
     unsafe PointerList* parse_attributes() {
         PointerList* found = PointerList.create();
         while (this.check(TokenKind::LBRACKET) && !this.failed) {
-            this.advance();
-            while (!this.check(TokenKind::RBRACKET) && !this.at_end()) {
-                i32 name = this.expect(TokenKind::IDENTIFIER, "expected an attribute name");
-                AttributeUse* use = (AttributeUse*)Memory.zalloc(sizeof(AttributeUse));
-                use.name = this.copy_of(name);
-                use.line = this.line_of(name);
-                use.column = this.column_of(name);
-                if (this.match(TokenKind::LPAREN)) {
-                    Node* payload = Node.create_list(NodeKind::STRUCT_INIT, name);
-                    while (!this.check(TokenKind::RPAREN) && !this.at_end() && !this.failed) {
-                        i32 argument = this.current();
-                        mut Node*? field = null;
-                        if (this.kind_of(argument) == TokenKind::IDENTIFIER && (this.kind_of(this.peek_token(1)) == TokenKind::EQUAL || this.kind_of(this.peek_token(1)) == TokenKind::COLON)) {
-                            this.advance();
-                            this.advance();
-                            field = Node.create(NodeKind::FIELD_INIT, argument);
-                            field.set_text(this.copy_of(argument));
-                        } else {
-                            field = Node.create(NodeKind::FIELD_INIT, argument);
-                        }
-                        i32 value_start = this.current();
-                        field.set_first(this.parse_expression());
-                        payload.add(field);
-                        if (this.current() == value_start + 1) {
-                            if (this.kind_of(value_start) == TokenKind::INTEGER_LITERAL) {
-                                use.int_arg = Strings.parse_integer(this.text_of(value_start), this.length_of(value_start));
-                            } else if (this.kind_of(value_start) == TokenKind::STRING_LITERAL) {
-                                use.text_arg = this.copy_of(value_start);
-                            } else if (this.kind_of(value_start) == TokenKind::IDENTIFIER && (str)use.name == "Abi") {
-                                use.text_arg = this.copy_of(value_start);
-                            }
-                        }
-                        if (!this.match(TokenKind::COMMA)) {
-                            break;
-                        }
-                    }
-                    if (payload.count() > 0) {
-                        use.payload = payload;
-                    }
-                    this.expect(TokenKind::RPAREN, "expected ')' after the attribute arguments");
-                }
-                found.push((ptr)use);
-                if (!this.match(TokenKind::COMMA)) {
-                    break;
-                }
-            }
-            this.expect(TokenKind::RBRACKET, "expected ']' after the attribute");
+            this.parse_attribute_group(found);
         }
         return found;
+    }
+
+    unsafe void parse_attribute_group(PointerList* found) {
+        this.advance();
+        while (!this.check(TokenKind::RBRACKET) && !this.at_end()) {
+            i32 name = this.expect(TokenKind::IDENTIFIER, "expected an attribute name");
+            AttributeUse* use = (AttributeUse*)Memory.zalloc(sizeof(AttributeUse));
+            use.name = this.copy_of(name);
+            use.line = this.line_of(name);
+            use.column = this.column_of(name);
+            if ((str)use.name == "Generated") {
+                this.reserved_attribute(name);
+            }
+            if ((str)use.name == "Suppress") {
+                this.parse_suppress(use);
+            } else if ((str)use.name == "Assume") {
+                this.parse_assume(use);
+            } else if (OptimizationMode.applies_to(use.name)) {
+                this.parse_mode(use);
+            } else if (this.match(TokenKind::LPAREN)) {
+                Node* payload = Node.create_list(NodeKind::STRUCT_INIT, name);
+                while (!this.check(TokenKind::RPAREN) && !this.at_end() && !this.failed) {
+                    i32 argument = this.current();
+                    mut Node*? field = null;
+                    if (this.kind_of(argument) == TokenKind::IDENTIFIER && (this.kind_of(this.peek_token(1)) == TokenKind::EQUAL || this.kind_of(this.peek_token(1)) == TokenKind::COLON)) {
+                        this.advance();
+                        this.advance();
+                        field = Node.create(NodeKind::FIELD_INIT, argument);
+                        field.set_text(this.copy_of(argument));
+                    } else {
+                        field = Node.create(NodeKind::FIELD_INIT, argument);
+                    }
+                    i32 value_start = this.current();
+                    field.set_first(this.parse_expression());
+                    payload.add(field);
+                    bool versioned = Parser.takes_version(use) && (field.text() == null ? payload.count() == 2 : (str)field.text() == "version");
+                    if (versioned) {
+                        field.set_first(this.version_literal(use, value_start, field.first()));
+                    } else if (this.current() == value_start + 1) {
+                        if (this.kind_of(value_start) == TokenKind::INTEGER_LITERAL) {
+                            use.int_arg = Strings.parse_integer(this.text_of(value_start), this.length_of(value_start));
+                        } else if (this.kind_of(value_start) == TokenKind::STRING_LITERAL) {
+                            use.text_arg = this.copy_of(value_start);
+                        } else if (this.kind_of(value_start) == TokenKind::IDENTIFIER && (str)use.name == "Abi") {
+                            use.text_arg = this.copy_of(value_start);
+                        }
+                    }
+                    if (!this.match(TokenKind::COMMA)) {
+                        break;
+                    }
+                }
+                if (payload.count() > 0) {
+                    use.payload = payload;
+                }
+                this.expect(TokenKind::RPAREN, "expected ')' after the attribute arguments");
+            }
+            found.push((ptr)use);
+            if (!this.match(TokenKind::COMMA)) {
+                break;
+            }
+        }
+        this.expect(TokenKind::RBRACKET, "expected ']' after the attribute");
+    }
+
+    void reserved_attribute(i32 name) {
+        this.diagnostics.error(DiagnosticErrors.RESERVED_ATTRIBUTE, this.line_of(name), this.column_of(name), "'Generated' is reserved for the code the compiler writes");
     }
 
     unsafe Node*? parse_attributed_statement() {
@@ -70,6 +90,10 @@ impl Parser {
         mut i32 target_kind = AttributeTarget.OTHER;
         if (target != null && (target.kind() == NodeKind::WHILE || target.kind() == NodeKind::DO_WHILE || target.kind() == NodeKind::FOR)) {
             target_kind = AttributeTarget.LOOP;
+        } else if (target != null && target.kind() == NodeKind::VAR_DECL) {
+            target_kind = AttributeTarget.VARIABLE;
+        } else if (target != null && target.kind() == NodeKind::SWITCH) {
+            target_kind = AttributeTarget.SWITCH;
         }
         this.attach_attributes(found, target, target_kind);
         return statement;
@@ -77,8 +101,12 @@ impl Parser {
 
     unsafe void attach_attributes(PointerList* found, Node*? target, i32 target_kind) {
         Diagnostics* diagnostics = this.diagnostics;
+        this.close_suppressed(found);
         for (mut i32 i = 0; i < found.length; i = i + 1) {
             AttributeUse* use = (AttributeUse*)found.get(i);
+            if (use.scope != null || (str)use.name == "Generated") {
+                continue;
+            }
             use.target = target;
             use.target_kind = target_kind;
             i32 allowed = Attributes.allowed_targets(use.name);
@@ -97,19 +125,37 @@ impl Parser {
                 message.append("' is not valid on ");
                 message.append(Attributes.target_name(target_kind));
                 diagnostics.warning(DiagnosticWarnings.INVALID_ATTRIBUTE_TARGET, use.line, use.column, message.cstr());
+            } else if (target != null && (str)use.name == "Assume") {
+                this.apply_assume(use, target);
+            } else if (target != null && (str)use.name == "AllowFallthrough") {
+                target.set_op(1);
             }
             if (target != null && target_kind == AttributeTarget.FIELD && (str)use.name == "Align") {
                 diagnostics.warning(DiagnosticWarnings.ATTRIBUTE_NOT_APPLIED, use.line, use.column, "attribute 'Align' on a field is accepted but not applied yet");
             }
             if (target != null) {
                 Attributes.record(use);
+                this.excuse_own_use(use);
             }
         }
+    }
+
+    // What is marked [Obsolete] or [Experimental] can use itself, and the other things marked the same.
+    unsafe void excuse_own_use(AttributeUse* use) {
+        i32 code = Attributes.use_warning(use.name);
+        if (code == 0) {
+            return;
+        }
+        IdList* codes = IdList.create();
+        codes.push((u32)code);
+        Diagnostics* diagnostics = this.diagnostics;
+        this.end_scope(WarningScopes.open(diagnostics.file, codes, use.line, use.column));
     }
 
     // [Platform(windows, web)] keeps a declaration only on those platforms (or groups: desktop, mobile, native). The
     // attribute is removed from the list; returns true when the declaration must be dropped.
     unsafe bool platform_excluded(PointerList* found) {
+        this.close_suppressed(found);
         mut bool excluded = false;
         mut i32 write = 0;
         mut i32 listed = 0;

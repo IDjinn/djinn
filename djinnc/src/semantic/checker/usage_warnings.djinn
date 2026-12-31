@@ -1,0 +1,182 @@
+namespace djinnc;
+
+// A type written in the program, kept while the types are resolved because the reference itself has no position.
+struct TypeMention {
+    TypeRef* type;
+    u32 scope;
+    Node* at;
+}
+
+// What the declarations marked by the program or a library say about their use:
+// W6033: something [Obsolete] or [Deprecated] is used.
+// W6034: something [Experimental] is used.
+// W6035: the result of a [MustUse] function, or a value of a [MustUse] struct, is dropped.
+struct UsageWarnings {
+    SymbolTable* symbols;
+    Diagnostics* diagnostics;
+    U32Map* seen;
+
+    public static unsafe void run(SymbolTable* symbols, Diagnostics* diagnostics) {
+        if (!Attributes.marks_use()) {
+            return;
+        }
+        UsageWarnings warnings = { .symbols = symbols, .diagnostics = diagnostics, .seen = U32Map.create(Memory.arena(), 64) };
+        i32 count = Ast.node_count();
+        for (mut i32 i = 1; i <= count; i = i + 1) {
+            Node* node = Ast.at(i)!;
+            if (node.kind() == NodeKind::EXPR_STMT) {
+                warnings.statement(node.first());
+            } else if (node.symbol() != null) {
+                warnings.symbol(node);
+            }
+        }
+        PointerList* mentions = symbols.mentions;
+        for (TypeMention* mention in mentions.items<TypeMention>()) {
+            warnings.type(mention.type, mention.scope, mention.at);
+        }
+    }
+
+    unsafe void symbol(Node* node) {
+        ptr symbol = node.symbol();
+        switch (node.symbol_kind()) {
+            case SymbolKind.FUNCTION: case SymbolKind.STATIC_METHOD: case SymbolKind.INSTANCE_METHOD: case SymbolKind.OPERATOR:
+            case SymbolKind.NEGATED_OPERATOR: case SymbolKind.PROPERTY_GET: case SymbolKind.PROPERTY_SET: case SymbolKind.IMPLICIT_GET:
+            case SymbolKind.IMPLICIT_SET: case SymbolKind.INDEX_GET: case SymbolKind.INDEX_SET: case SymbolKind.CONSTRUCTOR:
+                FunctionInfo* function = (FunctionInfo*)symbol;
+                this.used(function.node, node, false);
+                if (node.symbol_kind() == SymbolKind.CONSTRUCTOR && function.owner != null) {
+                    this.used(UsageWarnings.declaration_of(function.owner), node, false);
+                }
+            case SymbolKind.FIELD: case SymbolKind.IMPLICIT_FIELD:
+                FieldInfo* field = (FieldInfo*)symbol;
+                this.used(field.node, node, false);
+            case SymbolKind.CONSTANT: this.used((Node*)symbol, node, false);
+            case SymbolKind.GLOBAL:
+                LocalVariable* variable = (LocalVariable*)symbol;
+                this.used(variable.node, node, false);
+            case SymbolKind.STRUCT_NAME: this.used(UsageWarnings.declaration_of((StructInfo*)symbol), node, true);
+            case SymbolKind.INTERFACE_NAME:
+                InterfaceInfo* contract = (InterfaceInfo*)symbol;
+                this.used(contract.node, node, true);
+        }
+    }
+
+    static unsafe Node*? declaration_of(StructInfo*? info) {
+        if (info == null) {
+            return null;
+        }
+        StructInfo*? template = info.origin;
+        return template == null ? info.node : template.node;
+    }
+
+    unsafe void type(TypeRef*? written, u32 scope, Node* at) {
+        if (written == null) {
+            return;
+        }
+        this.type(written.element, scope, at);
+        PointerList*? arguments = written.args;
+        if (arguments != null) {
+            for (TypeRef* argument in arguments.items<TypeRef>()) {
+                this.type(argument, scope, at);
+            }
+        }
+        if (written.kind != TypeKind.NAMED) {
+            return;
+        }
+        SymbolTable* symbols = this.symbols;
+        StructInfo*? named = symbols.find_struct(written.full_atom, written.name_atom, scope);
+        if (named != null) {
+            this.used(UsageWarnings.declaration_of(named), at, true);
+            return;
+        }
+        InterfaceInfo*? contract = symbols.find_interface(written.full_atom, written.name_atom, scope);
+        if (contract != null) {
+            this.used(contract.node, at, true);
+        }
+    }
+
+    unsafe void used(Node*? declaration, Node* at, bool as_type) {
+        if (declaration == null || !LintWarnings.reported(at)) {
+            return;
+        }
+        for (AttributeUse* use in Attributes.of(declaration).items<AttributeUse>()) {
+            i32 code = Attributes.use_warning(use.name);
+            if (code == 0) {
+                continue;
+            }
+            ByteBuffer* message = ByteBuffer.create();
+            message.append("'");
+            message.append(UsageWarnings.name_of(declaration));
+            message.append(code == DiagnosticWarnings.EXPERIMENTAL_USED ? "' is experimental" : "' is obsolete");
+            if (use.version != null) {
+                message.append(" since ");
+                message.append(use.version);
+            }
+            UsageWarnings.append_reason(message, use);
+            this.report(code, at, as_type, message);
+        }
+    }
+
+    static unsafe ptr<i8> name_of(Node* declaration) {
+        ptr<i8> name = declaration.text();
+        if (name == null) {
+            return "this";
+        }
+        if ((str)name == ".ctor") {
+            return "this constructor";
+        }
+        return Strings.starts_with(name, 0, strlen(name), "get:") || Strings.starts_with(name, 0, strlen(name), "set:") ? name + 4 : name;
+    }
+
+    static unsafe void append_reason(ByteBuffer* message, AttributeUse* use) {
+        if (use.text_arg != null && strlen(use.text_arg) > 0) {
+            message.append(": ");
+            message.append(use.text_arg);
+        }
+    }
+
+    // One report per place, also for a generic function compiled for several types.
+    unsafe void report(i32 code, Node* at, bool as_type, ByteBuffer* message) {
+        u32 key = (u32)at.token * 8u + (u32)(code - DiagnosticWarnings.OBSOLETE_USED) * 2u + (as_type ? 1u : 0u);
+        U32Map* seen = this.seen;
+        if (seen.contains(key)) {
+            return;
+        }
+        seen.put(key, 1);
+        Diagnostics* diagnostics = this.diagnostics;
+        SourceSpan span = as_type ? NodeSpan.of_type(at) : NodeSpan.of_member(at);
+        diagnostics.warning_at(code, at, span, message.cstr());
+    }
+
+    // A call whose value nothing takes.
+    unsafe void statement(Node*? expression) {
+        if (expression == null || !LintWarnings.reported(expression)) {
+            return;
+        }
+        mut Node* call = expression;
+        while (call.kind() == NodeKind::AWAIT_EXPR || (call.kind() == NodeKind::TRY_EXPR && call.second() == null)) {
+            call = call.first()!;
+        }
+        FunctionInfo* called = PathFacts.called_function(call) ?: return;
+        if (called.node == null) {
+            return;
+        }
+        SymbolTable* symbols = this.symbols;
+        mut Node* marked = called.node!;
+        if (!Attributes.has(marked, "MustUse")) {
+            StructInfo* returned = symbols.struct_of_type(expression.value_type()) ?: return;
+            marked = UsageWarnings.declaration_of(returned) ?: return;
+        }
+        for (AttributeUse* use in Attributes.of(marked).items<AttributeUse>()) {
+            if ((str)use.name != "MustUse") {
+                continue;
+            }
+            ByteBuffer* message = ByteBuffer.create();
+            message.append("the result of '");
+            message.append(UsageWarnings.name_of(called.node!));
+            message.append("' must be used");
+            UsageWarnings.append_reason(message, use);
+            this.report(DiagnosticWarnings.MUST_USE_IGNORED, call.first()!, false, message);
+        }
+    }
+}

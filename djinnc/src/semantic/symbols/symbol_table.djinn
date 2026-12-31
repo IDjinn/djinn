@@ -30,6 +30,8 @@ struct SymbolTable {
     // Set when a template argument was already reported, so the caller adds no 'unknown type' on top.
     bool template_failed;
     Node*? blame;
+    // The types the program names, kept for the warnings about using them.
+    PointerList* mentions;
     // How many template instances led to the one being built or checked.
     i32 template_depth;
     bool generate_disabled;
@@ -42,6 +44,7 @@ struct SymbolTable {
         table.structs = PointerList.create();
         table.interfaces = PointerList.create();
         table.functions = PointerList.create();
+        table.mentions = PointerList.create();
         table.globals = PointerList.create();
         table.namespaces = PointerList.create();
         table.struct_map = U32Map.create(arena, 64);
@@ -490,13 +493,13 @@ struct SymbolTable {
             return 0;
         }
         if (info.is_template) {
-            if (ref.args == null) {
+            GenericParams*? params = info.generics!;
+            if (ref.args == null && !params.optional_from(0)) {
                 return 0;
             }
-            PointerList*? given = ref.args;
+            PointerList*? given = ref.args == null ? PointerList.create() : ref.args!;
             IdList* resolved = IdList.create();
             IdList* modes = IdList.create();
-            GenericParams*? params = info.generics!;
             for (mut i32 i = 0; i < given!.length; i = i + 1) {
                 mut TypeRef*? declared = null;
                 if (params != null) {
@@ -509,6 +512,7 @@ struct SymbolTable {
                 resolved.push(argument);
                 modes.push(this.mode_of((TypeRef*?)given!.get(i), this.bindings));
             }
+            this.fill_defaults(params, resolved, modes, info.namespace_id, null);
             SemanticAnalyzer* generator = this.analyzer;
             return generator.instantiate(info, resolved, modes);
         }
@@ -516,6 +520,39 @@ struct SymbolTable {
             return 0;
         }
         return info.type_id;
+    }
+
+    // Gives the arguments that are missing or were not inferred their default, which can name the parameters before it
+    // ('U = T'). It stops at the first one without a default, so the caller reports it.
+    public unsafe void fill_defaults(GenericParams* params, IdList* found, IdList* modes, u32 scope, U32Map*? outer) {
+        U32Map* known = U32Map.create(this.arena, 8);
+        if (outer != null) {
+            outer.copy_into(known);
+        }
+        IdList* names = params.names;
+        for (mut i32 i = 0; i < params.count(); i = i + 1) {
+            bool missing = i >= found.length || found.get(i) == 0;
+            TypeRef*? fallback = params.default_of(i);
+            if (missing && fallback == null) {
+                return;
+            }
+            if (i >= found.length) {
+                found.push(0);
+                modes.push(0);
+            }
+            if (missing) {
+                U32Map*? saved = this.bindings;
+                this.bindings = known;
+                found.data[i] = this.resolve_argument(fallback, params.value_type(i), scope);
+                modes.data[i] = this.mode_of(fallback, known);
+                this.bindings = saved;
+                if (found.get(i) == 0) {
+                    return;
+                }
+            }
+            known.put(names.get(i), found.get(i));
+            known.put(SymbolTable.mode_key(names.get(i)), modes.get(i));
+        }
     }
 
     void template_error(i32 code, ptr<i8> message) {
@@ -855,6 +892,25 @@ struct SymbolTable {
         }
         Node* payload = with_pointer.child(0)!;
         return payload.value_type();
+    }
+
+    public unsafe StructInfo*? struct_of_type(u32 type) {
+        if (Types.is_struct(type)) {
+            return this.struct_at(Types.struct_index(type));
+        }
+        return this.enum_of_type(type);
+    }
+
+    public unsafe void mention(TypeRef* type, u32 scope, Node*? at) {
+        if (at == null || at.kind() == NodeKind::IMPL_DECL || !Attributes.marks_use()) {
+            return;
+        }
+        TypeMention* mention = (TypeMention*)Memory.zalloc(sizeof(TypeMention));
+        mention.type = type;
+        mention.scope = scope;
+        mention.at = at;
+        PointerList* mentions = this.mentions;
+        mentions.push((ptr)mention);
     }
 
     public unsafe StructInfo*? enum_of_type(u32 type) {

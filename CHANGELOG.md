@@ -6,6 +6,19 @@
 
 ### Added
 
+- Default arguments of generic parameters: `struct Box<T = i32>`, `i32 sum<config opt = (config)false>(...)`. A default can
+  name the parameters before it, and `sum<(config)false>(1, 2)` takes a cast constant without more parentheses.
+- `[Obsolete("message", version: "0.16")]` and `[Experimental("message")]`: a warning at each use (`E6033`, `E6034`). The
+  version is a `std::util::Version`.
+- `[MustUse("reason")]` on a function or a struct: a warning when the result is dropped (`E6035`).
+- `[Suppress(E6034)]` before a declaration, a statement or an expression hides those warnings there.
+- `[Assume(condition)]` on a parameter, a result or a local variable: checked in debug, known to the compiler and to LLVM.
+- `nameof(x)`: the name of a variable, member, function or type as a `str` constant.
+- `[AllowFallthrough]` before a `switch`: its arms run on into the next one until a `break`.
+- `[Generated]` is reserved for the compiler (`E8007`).
+- `[TailCall(mode)]` and `[AsyncElision(mode)]` control these optimizations for one function, with the modes `on` (an error
+  with the reason when it is not possible, `E8008`), `warn` (a warning, `E6036`), `off` and `default`. `[TailCall]` also
+  works on functions that are not `async`.
 - A quick fix for hint E6032, which moves the field assignments into an initializer.
 - Language server: "Fix all" applies the quick fixes of one code to the file, the folder or the project.
 - `mut` methods: `public mut void push(T value)` says that a method changes `this`. With the language feature
@@ -21,6 +34,11 @@
 - `array<T>` and `map` cannot outlive the arena or pool their `allocator` takes memory from (E5006).
 - A `Disposable` struct that keeps a pointer to a local cannot be returned, and a value cannot be disposed after what its
   `disposable()` reads, as a holder declared before its pool (E5006).
+- Attributes that say nothing about the async form, such as `[NoInline]` and `[Cold]`, no longer keep an `async` function a
+  coroutine.
+- `assume(condition)` tells djinnc itself, not only LLVM: after `assume(x != null)` the pointer is not null. The same goes
+  for a function that assumes its parameter (`Debug.assert(x != null, "...")`, `Assert.is_true`), also from a library, for
+  `likely(...)` and `unlikely(...)`, and after a branch that ends in a `[NoReturn]` call.
 
 ## [0.15.9] - 2026-12-31
 

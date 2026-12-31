@@ -1,0 +1,162 @@
+namespace djinnc;
+
+// What the statements that make a promise tell the analyses about the code after them: 'assume(x)', a call of a function
+// that assumes its parameter ('Debug.assert(x, "...")'), and the calls control never comes back from.
+struct PathFacts {
+    // How many parameters a function can make a promise about, and the bits each kind of promise takes.
+    const i32 TRACKED = 8;
+    const u32 TRACKED_MASK = 255;
+    const i32 COMPUTED = 63;
+
+    // Whether evaluating 'expression' never gives control back.
+    static unsafe bool never_returns(Node*? expression) {
+        if (expression == null) {
+            return false;
+        }
+        if (expression.kind() == NodeKind::INTRINSIC) {
+            i32 id = expression.op();
+            return id == Intrinsic.PANIC || id == Intrinsic.TRAP || id == Intrinsic.UNREACHABLE;
+        }
+        FunctionInfo*? called = PathFacts.called_function(expression);
+        return called != null && !called.is_async && called.node != null && Attributes.has(called.node, "NoReturn");
+    }
+
+    // The facts that hold after the statement 'expression'.
+    static unsafe PointerList* after(Node* expression) {
+        PointerList* facts = PointerList.create();
+        bool assumption = expression.kind() == NodeKind::INTRINSIC && expression.op() == Intrinsic.ASSUME;
+        FunctionInfo*? called = PathFacts.called_function(expression);
+        if (!assumption && called == null) {
+            return facts;
+        }
+        u32 promised = called == null ? 0u : PathFacts.promises(called);
+        if ((!assumption && promised == 0) || RangeAnalysis.writes(expression)) {
+            return facts;
+        }
+        if (assumption) {
+            PathFacts.add(facts, expression.first()!, PathFact.HOLDS);
+            return facts;
+        }
+        for (mut i32 i = 0; i < expression.count() && i < PathFacts.TRACKED; i = i + 1) {
+            Node* argument = expression.child(i)!;
+            if (argument.kind() == NodeKind::NAMED_ARG) {
+                return PointerList.create();
+            }
+            for (mut i32 kind = PathFact.HOLDS; kind <= PathFact.NOT_NULL; kind = kind + 1) {
+                if ((promised & PathFacts.bit(i, kind)) != 0) {
+                    PathFacts.add(facts, argument, kind);
+                }
+            }
+        }
+        return facts;
+    }
+
+    // The condition inside 'likely(c)', 'unlikely(c)' and 'c == false', which say the same thing or the opposite.
+    static Node*? inner_condition(Node* condition) {
+        if (condition.kind() == NodeKind::INTRINSIC && (condition.op() == Intrinsic.LIKELY || condition.op() == Intrinsic.UNLIKELY)) {
+            return condition.first();
+        }
+        Node*? literal = PathFacts.compared_literal(condition);
+        if (literal == null) {
+            return null;
+        }
+        return condition.second() == literal ? condition.first() : condition.second();
+    }
+
+    // Whether the inner condition is false when 'condition' is true.
+    static bool inverts(Node* condition) {
+        Node*? literal = PathFacts.compared_literal(condition);
+        if (literal == null) {
+            return false;
+        }
+        return (literal.int_value() != 0) != (condition.op_kind() == TokenKind::EQUAL_EQUAL);
+    }
+
+    static Node*? compared_literal(Node* condition) {
+        if (condition.kind() != NodeKind::BINARY || (condition.op_kind() != TokenKind::EQUAL_EQUAL && condition.op_kind() != TokenKind::BANG_EQUAL)) {
+            return null;
+        }
+        if (condition.second()!.kind() == NodeKind::BOOL_LITERAL) {
+            return condition.second();
+        }
+        return condition.first()!.kind() == NodeKind::BOOL_LITERAL ? condition.first() : null;
+    }
+
+    // What the caller knows about its arguments when the function returns, one bit per parameter and kind of fact. It is
+    // read from the 'assume' statements of the body; a library records it for its consumers, who do not see the body.
+    static unsafe u32 promises(FunctionInfo* info) {
+        u64 computed = (u64)1 << (u64)PathFacts.COMPUTED;
+        if ((info.assumed_parameters & computed) == 0) {
+            info.assumed_parameters = (u64)PathFacts.find_promises(info) | computed;
+        }
+        return (u32)(info.assumed_parameters & 4294967295);
+    }
+
+    static unsafe u32 find_promises(FunctionInfo* info) {
+        Node*? declaration = info.node;
+        if (info.is_async || info.is_variadic || declaration == null || declaration.kind() != NodeKind::FUNCTION) {
+            return 0;
+        }
+        Node*? body = declaration.first();
+        if (body != null && RangeAnalysis.contains_kind(body, NodeKind::INTRINSIC)) {
+            mut PromiseScan scan = { .info = info, .declaration = declaration, .shadowed = IdList.create(), .promised = 0 };
+            scan.statement(body);
+            return scan.promised;
+        }
+        if (info.from_library || declaration.is_library_interface()) {
+            return Effects.library_promises(info);
+        }
+        return 0;
+    }
+
+    // Whether 'value' is a call of a function with [Assume(result != null)].
+    static unsafe bool gives_pointer(Node* value) {
+        Node* call = value.kind() == NodeKind::AWAIT_EXPR ? value.first()! : value;
+        FunctionInfo* called = PathFacts.called_function(call) ?: return false;
+        if (called.node == null) {
+            return false;
+        }
+        for (AttributeUse* use in Attributes.of(called.node).items<AttributeUse>()) {
+            if (use.condition != null && PathFacts.rejects_null(use.condition!)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static unsafe bool rejects_null(Node* condition) {
+        if (condition.kind() != NodeKind::BINARY) {
+            return false;
+        }
+        Node* left = condition.first()!;
+        Node* right = condition.second()!;
+        if (condition.op_kind() == TokenKind::AND_AND) {
+            return PathFacts.rejects_null(left) || PathFacts.rejects_null(right);
+        }
+        return condition.op_kind() == TokenKind::BANG_EQUAL && right.kind() == NodeKind::NULL_LITERAL
+            && left.kind() == NodeKind::IDENTIFIER && (str)left.text() == (str)Parser.ASSUMED_RESULT;
+    }
+
+    static u32 bit(i32 parameter, i32 kind) {
+        return 1u << (u32)(kind * PathFacts.TRACKED + parameter);
+    }
+
+    static unsafe FunctionInfo*? called_function(Node* expression) {
+        if (expression.kind() != NodeKind::CALL) {
+            return null;
+        }
+        Node* callee = expression.first()!;
+        i32 kind = callee.symbol_kind();
+        if (kind != SymbolKind.FUNCTION && kind != SymbolKind.STATIC_METHOD && kind != SymbolKind.INSTANCE_METHOD) {
+            return null;
+        }
+        return (FunctionInfo*?)callee.symbol();
+    }
+
+    static unsafe void add(PointerList* facts, Node* node, i32 kind) {
+        PathFact* fact = (PathFact*)Memory.zalloc(sizeof(PathFact));
+        fact.node = node;
+        fact.kind = kind;
+        facts.push((ptr)fact);
+    }
+}

@@ -1,0 +1,168 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// [TailCall(mode)] and [AsyncElision(mode)].
+struct OptimizationAttributeTests {
+    static void is_refused(str source, i32 line, i32 column, ptr<i8> reason) {
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.OPTIMIZATION_REFUSED).at(line, column).with_message(reason));
+    }
+
+    [Test]
+    void a_required_tail_call_keeps_the_stack_constant() {
+        str source = """
+[TailCall] i64 sum(i64 n, i64 total) { if (n == 0) { return total; } return sum(n - 1, total + n); }
+[TailCall(on)] bool even(i32 n) { if (n == 0) { return true; } return odd(n - 1); }
+bool odd(i32 n) { if (n == 0) { return false; } return even(n - 1); }
+[TailCall] T down<T>(T n) { if (n == 0) { return n; } return down<T>(n - 1); }
+i32 main() { return sum(3000000, 0) == 4500001500000 && !even(3000001) && down<i32>(3000000) == 0 ? 7 : 1; }
+""";
+        Verify.source(source).runs(Expected.exit(7));
+        Verify.source(source).emits_ir(Expected.ir_contains("musttail call i64 @sum(").and_ir_contains("musttail call i1 @even("));
+    }
+
+    [Test]
+    void a_required_tail_call_of_an_async_recursion() {
+        Verify.source("""
+[TailCall] async task<i64> count(i64 n, i64 total) { if (n == 0) { return total; } return await count(n - 1, total + 1); }
+i32 main() { return count(5, 0).sync == 5 ? 0 : 1; }
+""").emits_ir(Expected.ir_contains("musttail call i64 @count("));
+    }
+
+    [Test]
+    void a_recursion_without_the_attribute_is_left_to_llvm() {
+        Verify.source("""
+i32 down(i32 n) { if (n == 0) { return 0; } return down(n - 1); }
+i32 main() { return down(3); }
+""").emits_ir(Expected.create().and_ir_lacks("musttail").and_ir_lacks("disable-tail-calls"));
+    }
+
+    [Test]
+    void off_emits_no_tail_call() {
+        Verify.source("""
+[TailCall(off)] i32 down(i32 n) { if (n == 0) { return 0; } return down(n - 1); }
+i32 main() { return down(3); }
+""").emits_ir(Expected.ir_contains("\"disable-tail-calls\"=\"true\""));
+        Verify.source("""
+[TailCall(off)] async task<i32> down(i32 n) { if (n == 0) { return 0; } return await down(n - 1); }
+i32 main() { return down(3).sync; }
+""").emits_ir(Expected.ir_contains("define ptr @down(").and_ir_lacks("musttail"));
+    }
+
+    [Test]
+    void a_tail_call_that_cannot_be_guaranteed_is_an_error_with_the_reason() {
+        OptimizationAttributeTests.is_refused("""
+[TailCall] i32 depth(i32 n) { if (n == 0) { return 0; } return depth(n - 1) + 1; }
+i32 main() { return depth(1); }
+""", 1, 2, "not the whole value of a 'return'");
+        OptimizationAttributeTests.is_refused("""
+[TailCall] i32 once(i32 n) { return n; }
+i32 main() { return once(1); }
+""", 1, 2, "it does not call itself");
+        OptimizationAttributeTests.is_refused("""
+[TailCall] i32 walk(ptr<i32> n, i32 left) { if (left == 0) { return 0; } return walk(n, left - 1); }
+i32 main() { return 0; }
+""", 1, 2, "takes a parameter that is not a number");
+        OptimizationAttributeTests.is_refused("""
+[TailCall] i32 first(i32 n) { if (n == 0) { return 0; } return second(n - 1); }
+[TailCall(off)] i32 second(i32 n) { return first(n); }
+i32 main() { return first(1); }
+""", 1, 2, "'second' has [TailCall(off)]");
+        OptimizationAttributeTests.is_refused("""
+[TailCall] i32 text(i32 n) { if (n == 0) { return 0; } string kept = $"{n}"; return text(n - (i32)kept.length); }
+i32 main() { return text(1); }
+""", 1, 2, "something to clean up");
+    }
+
+    [Test]
+    void a_call_inside_a_lambda_is_not_a_tail_call() {
+        OptimizationAttributeTests.is_refused("""
+[TailCall] i32 down(i32 n) {
+    if (n == 0) { return 0; }
+    return call(n - 1, (i32 k) => { return down(k); });
+}
+i32 call(i32 n, fn(i32) -> i32 next) { return next(n); }
+i32 main() { return down(1); }
+""", 1, 2, "not the whole value of a 'return'");
+    }
+
+    [Test]
+    void warn_asks_without_stopping_the_build() {
+        str source = """
+[TailCall(warn)] i32 depth(i32 n) { if (n == 0) { return 0; } return depth(n - 1) + 1; }
+[Suppress(E6036)] [TailCall(warn)] i32 quiet(i32 n) { if (n == 0) { return 0; } return quiet(n - 1) + 1; }
+[AsyncElision(off)] async task<i32> kept() { return 1; }
+[AsyncElision(warn)] async task<i32> asks() { return await kept(); }
+i32 main() { return depth(2) + quiet(2) + asks().sync; }
+""";
+        Verify.source(source).diagnostics(Expected.warning(DiagnosticWarnings.OPTIMIZATION_MISSED).at(1, 2)
+            .and_warning(DiagnosticWarnings.OPTIMIZATION_MISSED).at(4, 2).with_message("it awaits 'kept'"));
+        Verify.source(source).runs(Expected.exit(5));
+    }
+
+    [Test]
+    void elision_is_turned_on_and_off_per_function() {
+        str source = """
+[AsyncElision] async task<i32> plain(i32 x) { return x + 1; }
+[AsyncElision(off)] async task<i32> kept(i32 x) { return x + 1; }
+i32 main() { return plain(1).sync + kept(1).sync; }
+""";
+        Verify.source(source).diagnostics(Expected.exit(0));
+        Verify.source(source).emits_ir(Expected.ir_contains("define i32 @plain(").and_ir_contains("define ptr @kept("));
+        Verify.source(source).runs(Expected.exit(4));
+    }
+
+    [Test]
+    void elision_that_is_not_possible_is_an_error_with_the_reason() {
+        OptimizationAttributeTests.is_refused("""
+[AsyncElision] async task<i32> stored(i32 n) { return n; }
+i32 main() { auto later = stored(1); return 0; }
+""", 1, 2, "is used other than by 'await f(...)'");
+        OptimizationAttributeTests.is_refused("""
+[AsyncElision] async task<i32> depth(i32 n) { if (n == 0) { return 0; } return await depth(n - 1) + 1; }
+i32 main() { return depth(1).sync; }
+""", 1, 2, "it is recursive");
+        Verify.source("[AsyncElision] i32 main() { return 0; }").diagnostics(Expected.error(DiagnosticErrors.INVALID_ATTRIBUTE_ARGUMENT).at(1, 2));
+    }
+
+    [Test]
+    void the_build_option_wins_over_the_attribute() {
+        str source = """
+[AsyncElision] async task<i32> plain(i32 x) { return x + 1; }
+i32 main() { return plain(1).sync; }
+""";
+        Verify.source(source).with_flag("--no-async-elision").emits_ir(Expected.ir_contains("define ptr @plain("));
+    }
+
+    [Test]
+    void an_unrelated_attribute_does_not_keep_the_coroutine() {
+        Verify.source("""
+[NoInline] async task<i32> marked(i32 x) { return x + 2; }
+i32 main() { return marked(1).sync; }
+""").emits_ir(Expected.ir_contains("define i32 @marked("));
+    }
+
+    [Test]
+    void the_mode_is_one_of_four() {
+        Verify.source("[TailCall(maybe)] i32 main() { return 0; }").diagnostics(Expected.error(DiagnosticErrors.INVALID_ATTRIBUTE_ARGUMENT).at(1, 11));
+        Verify.source("[TailCall(default)] i32 main() { return 0; }").diagnostics(Expected.exit(0));
+    }
+
+    [Test]
+    void a_library_function_keeps_its_tail_calls() {
+        str library = """
+namespace deep;
+
+[TailCall] public i32 down(i32 n) { if (n == 0) { return 3; } return down(n - 1); }
+""";
+        str source = """
+namespace app;
+import deep;
+
+i32 main() { return down(3000000); }
+""";
+        Verify.source(source).links_library(library, Expected.exit(3));
+    }
+}

@@ -1,0 +1,106 @@
+namespace djinnc;
+
+// 'nameof(x)': the last name of what is written, as a text literal. Nothing is evaluated: the name only has to exist.
+impl TypeChecker {
+    u32 check_nameof(Node* node, u32 expected) {
+        Node*? operand = node.first();
+        if (operand == null) {
+            this.resolve_type(node.type(), node);
+        } else if (!this.names_something(operand)) {
+            return this.core_type("str");
+        }
+        node.flags = (u16)0;
+        node.set_kind(NodeKind::STRING_LITERAL);
+        node.set_int_value((i64)node.text_length());
+        return this.check_expression(node, expected != 0 ? expected : this.core_type("str"));
+    }
+
+    // Reports the operand when it names nothing.
+    unsafe bool names_something(Node* operand) {
+        // 'E::A' without arguments is parsed as a call of the variant
+        if (operand.kind() == NodeKind::CALL && operand.count() == 0 && Parser.has_scope_separator(operand.first()!.text())) {
+            return this.names_something(operand.first()!);
+        }
+        if (operand.kind() == NodeKind::IDENTIFIER) {
+            if (this.names_value_or_type(operand) || this.names_variant_of(operand)) {
+                return true;
+            }
+            i32 errors = this.diagnostics.errors;
+            this.check_expression(operand, 0);
+            return this.diagnostics.errors == errors;
+        }
+        if (operand.kind() == NodeKind::FIELD_ACCESS) {
+            return this.names_member(operand);
+        }
+        this.error_code(operand, DiagnosticErrors.INVALID_REFLECTION_TARGET, "nameof needs a name: a variable, a member, a function or a type");
+        return false;
+    }
+
+    unsafe bool names_value_or_type(Node* named) {
+        u32 name = named.name();
+        SymbolTable* symbols = this.symbols;
+        U32Map*? bindings = symbols.bindings;
+        ptr<i8> text = named.text();
+        if (this.find_variable(name) != null || (bindings != null && bindings.contains(name)) || TypeRef.from_primitive_name(text, strlen(text)) != null) {
+            return true;
+        }
+        u32 full = named.text_atom();
+        return symbols.find_struct(full, name, this.scope) != null || symbols.find_function(full, name, this.scope) != null
+            || symbols.find_interface(full, name, this.scope) != null || symbols.find_alias(full, name, this.scope) != null
+            || this.names_own_member(name);
+    }
+
+    unsafe bool names_own_member(u32 name) {
+        FunctionInfo*? function = this.function;
+        return function != null && function.owner != null && this.has_member(function.owner!, name);
+    }
+
+    unsafe bool names_variant_of(Node* named) {
+        ptr<i8> text = named.text();
+        mut i32 separator = strlen(text) - 1;
+        while (separator > 0 && Strings.char_at(text, separator) != ':') {
+            separator = separator - 1;
+        }
+        if (separator < 2) {
+            return false;
+        }
+        AtomTable* atoms = Atoms.get();
+        SymbolTable* symbols = this.symbols;
+        u32 full = atoms.intern_copy(text, (u32)separator - 1u);
+        StructInfo*? owner = symbols.find_struct(full, atoms.base_of(full), this.scope);
+        return owner != null && this.has_member(owner, named.name());
+    }
+
+    unsafe bool names_member(Node* access) {
+        Node* base = access.first()!;
+        mut StructInfo*? owner = null;
+        if (this.is_struct_name(base)) {
+            owner = this.named_struct(base);
+        } else {
+            Node*? outer = this.conditional_parent;
+            this.conditional_parent = access;
+            owner = this.struct_of_base(access, base);
+            this.conditional_parent = outer;
+        }
+        if (owner == null) {
+            return false;
+        }
+        if (this.has_member(owner, access.name())) {
+            return true;
+        }
+        Diagnostics.add_argument(access.text());
+        Diagnostics* diagnostics = this.diagnostics;
+        diagnostics.error_member(DiagnosticErrors.INVALID_MEMBER_ACCESS, access, TypeChecker.named_message("there is no member '", access.text(), "' to take the name of"));
+        return false;
+    }
+
+    unsafe bool has_member(StructInfo* owner, u32 name) {
+        SymbolTable* symbols = this.symbols;
+        AtomTable* atoms = Atoms.get();
+        ByteBuffer* getter = ByteBuffer.create();
+        getter.append("get:");
+        getter.append(atoms.text(name));
+        return symbols.find_field(owner, name) != null || symbols.find_method(owner, name) != null || symbols.find_constant(owner, name) != null
+            || symbols.find_method(owner, Ast.intern_base_name(getter.cstr(), strlen(getter.cstr()))) != null;
+    }
+}
