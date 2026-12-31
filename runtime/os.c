@@ -631,13 +631,13 @@ int32_t __djinn_process_id_exists(int64_t id)
 #endif
 }
 
-void __djinn_exit(int32_t code)
+DJINN_NORETURN void __djinn_exit(int32_t code)
 {
     fflush(NULL);
     exit(code);
 }
 
-void __djinn_abort(void)
+DJINN_NORETURN void __djinn_abort(void)
 {
     fflush(NULL);
     abort();

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- What ends the program says so to the compiler and to LLVM (`[NoReturn]`, `noreturn cold`): `panic`, an uncaught error,
+  `exit` and `abort` of `std::libc`, the runtime functions behind them and `Expect.fail`. A null check that ends in one
+  of them narrows the pointer after it.
+
 ## [0.15.10] - 2026-12-31
 
 ### Added
