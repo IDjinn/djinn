@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- A quick fix for hint E6032, which moves the field assignments into an initializer.
+- Language server: "Fix all" applies the quick fixes of one code to the file, the folder or the project.
+
 ## [0.15.9] - 2026-12-31
 
 ### Added
