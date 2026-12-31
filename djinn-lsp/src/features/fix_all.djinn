@@ -1,0 +1,205 @@
+namespace djinnc;
+
+// "Fix all <code> in this file / folder / project". The code action only names the scope; the edits are worked out when
+// it is chosen (workspace/executeCommand) from the findings of the files the server has checked, and sent back with
+// workspace/applyEdit. A fix that overlaps one already taken is left for another run.
+struct FixEdit {
+    i32 from;
+    i32 to;
+    ptr<i8> text;
+}
+
+struct FixAllScope {
+    const i32 FILE = 0;
+    const i32 FOLDER = 1;
+    const i32 PROJECT = 2;
+}
+
+unsafe static mut i32 fix_all_request = 0;
+
+struct FixAll {
+    // Takes the edits of one fix, all of them or none.
+    static unsafe void take(PointerList* taken, PointerList* edits) {
+        for (mut i32 i = 0; i < edits.length; i = i + 1) {
+            FixEdit* edit = (FixEdit*)edits.get(i);
+            for (mut i32 k = 0; k < taken.length; k = k + 1) {
+                FixEdit* other = (FixEdit*)taken.get(k);
+                if (edit.from == other.from || (edit.from < other.to && other.from < edit.to)) {
+                    return;
+                }
+            }
+        }
+        for (mut i32 i = 0; i < edits.length; i = i + 1) {
+            taken.push(edits.get(i));
+        }
+    }
+
+    static unsafe void add(PointerList* edits, i32 from, i32 to, ptr<i8> text) {
+        FixEdit* edit = (FixEdit*)Memory.zalloc(sizeof(FixEdit));
+        *edit = { .from = from, .to = to, .text = text };
+        edits.push((ptr)edit);
+    }
+
+    // The edits that fix every 'code' of one file: the fixes of the rules and the ones the compiler sent.
+    static unsafe PointerList* edits_of(Unit* u, ptr<i8> code) {
+        PointerList* taken = PointerList.create();
+        if (!u.analyzed || u.declarations || (u.library && !u.open)) {
+            return taken;
+        }
+        PointerList* items = LintRules.collect(u);
+        for (mut i32 i = 0; i < items.length; i = i + 1) {
+            LintItem* item = (LintItem*)items.get(i);
+            if (item.fix_title != null && Strings.same(item.id, code)) {
+                PointerList* edits = PointerList.create();
+                FixAll.add(edits, item.fix_from, item.fix_to, item.fix_text);
+                FixAll.take(taken, edits);
+            }
+        }
+        for (mut i32 i = 0; u.diags != null && i < u.diags.length; i = i + 1) {
+            CDiag* diag = (CDiag*)u.diags.get(i);
+            if (!Strings.same(diag.code, code) || diag.fixes.length == 0) {
+                continue;
+            }
+            // the first fix is the preferred one
+            CFix* fix = (CFix*)diag.fixes.get(0);
+            if (!CompilerFix.fits(u, fix)) {
+                continue;
+            }
+            PointerList* edits = PointerList.create();
+            for (mut i32 e = 0; e < fix.edits.length; e = e + 1) {
+                CEdit* edit = (CEdit*)fix.edits.get(e);
+                FixAll.add(edits, Publisher.offset_of(u, edit.line, edit.column), Publisher.offset_of(u, edit.end_line, edit.end_column), edit.text);
+            }
+            FixAll.take(taken, edits);
+        }
+        return taken;
+    }
+
+    static unsafe void append_action(ByteBuffer* out, i32* count, Unit* u, ptr<i8> code, ptr<i8> scope_name, i32 scope) {
+        if (count[0] > 0) {
+            out.append(",");
+        }
+        count[0] = count[0] + 1;
+        ByteBuffer* title = ByteBuffer.create();
+        title.append("Fix all ");
+        title.append(code);
+        title.append(" in ");
+        title.append(scope_name);
+        out.append("{\"title\":");
+        out.append_json_string(title.cstr());
+        out.append(",\"kind\":\"quickfix\",\"command\":{\"title\":");
+        out.append_json_string(title.cstr());
+        out.append(",\"command\":\"djinn.fixAll\",\"arguments\":[");
+        out.append_json_string(u.uri);
+        out.append(",");
+        out.append_json_string(code);
+        out.append(",");
+        out.append_int((i64)scope);
+        out.append("]}}");
+    }
+
+    // For each code under the cursor that this file has a fix for.
+    public static unsafe void append_actions(ByteBuffer* out, i32* count, Unit* u, JsonValue* diagnostics) {
+        PointerList* seen = PointerList.create();
+        for (mut i32 i = 0; i < diagnostics.length(); i = i + 1) {
+            ptr<i8> code = diagnostics.at(i).field_string("code");
+            if (code == null || seen.contains_string(code)) {
+                continue;
+            }
+            seen.push((ptr)code);
+            PointerList* edits = FixAll.edits_of(u, code);
+            if (edits.length == 0) {
+                continue;
+            }
+            if (edits.length > 1) {
+                FixAll.append_action(out, count, u, code, "this file", FixAllScope.FILE);
+            }
+            FixAll.append_action(out, count, u, code, "this folder", FixAllScope.FOLDER);
+            FixAll.append_action(out, count, u, code, "the project", FixAllScope.PROJECT);
+        }
+    }
+
+    // The folder whose files the scope covers, ending in '/'; null for every file.
+    static unsafe ptr<i8> root_of(Unit* u, i32 scope) {
+        mut ptr<i8> directory = Paths.directory(u.path);
+        if (scope == FixAllScope.PROJECT) {
+            ProjectInfo* project = ProjectInfo.find(u.path);
+            if (project == null) {
+                return null;
+            }
+            directory = project.directory;
+        }
+        ByteBuffer* root = ByteBuffer.create();
+        root.append(Paths.normalize(directory));
+        root.append("/");
+        return root.cstr();
+    }
+
+    // workspace/executeCommand 'djinn.fixAll' with [uri, code, scope].
+    public static unsafe void execute(JsonValue* arguments) {
+        if (arguments == null || arguments.length() < 3) {
+            return;
+        }
+        ptr<i8> uri = arguments.at(0).string_or(null);
+        ptr<i8> code = arguments.at(1).string_or(null);
+        i32 scope = (i32)arguments.at(2).int_or(0);
+        if (uri == null || code == null) {
+            return;
+        }
+        Unit* current = Workspace.find_uri(uri);
+        if (current == null) {
+            return;
+        }
+        ptr<i8> root = scope == FixAllScope.FILE ? (ptr<i8>)null : FixAll.root_of(current, scope);
+        Workspace* ws = Workspace.get();
+        ByteBuffer* out = ByteBuffer.create();
+        fix_all_request = fix_all_request + 1;
+        out.append("{\"jsonrpc\":\"2.0\",\"id\":\"djinn-fix-all-");
+        out.append_int((i64)fix_all_request);
+        out.append("\",\"method\":\"workspace/applyEdit\",\"params\":{\"label\":");
+        ByteBuffer* label = ByteBuffer.create();
+        label.append("Fix all ");
+        label.append(code);
+        out.append_json_string(label.cstr());
+        out.append(",\"edit\":{\"changes\":{");
+        mut i32 files = 0;
+        for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
+            Unit* unit = (Unit*)ws.units.get(i);
+            if (scope == FixAllScope.FILE && unit != current) {
+                continue;
+            }
+            if (root != null) {
+                ptr<i8> path = Paths.normalize(unit.path);
+                if (!Strings.starts_with(path, 0, (i32)strlen(path), root)) {
+                    continue;
+                }
+            }
+            PointerList* edits = FixAll.edits_of(unit, code);
+            if (edits.length == 0) {
+                continue;
+            }
+            if (files > 0) {
+                out.append(",");
+            }
+            files = files + 1;
+            out.append_json_string(unit.uri);
+            out.append(":[");
+            for (mut i32 e = 0; e < edits.length; e = e + 1) {
+                FixEdit* edit = (FixEdit*)edits.get(e);
+                if (e > 0) {
+                    out.append(",");
+                }
+                out.append("{\"range\":");
+                Lsp.range(out, unit, edit.from, edit.to);
+                out.append(",\"newText\":");
+                out.append_json_string(edit.text);
+                out.append("}");
+            }
+            out.append("]");
+        }
+        out.append("}}}}");
+        if (files > 0) {
+            Rpc.emit(out);
+        }
+    }
+}

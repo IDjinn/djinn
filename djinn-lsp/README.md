@@ -26,6 +26,8 @@ To add a diagnostic: create `src/diagnostics/rules/<name>.djinn` (copy `unclosed
 
 A rule can offer a quick fix with its finding: `report` returns the finding, and `item.fix(title, from, to, text)` replaces the bytes `[from, to)` with `text` (an insertion has `from == to`). The editor shows it as a quickfix; see `unmatched_bracket.djinn` and `unterminated_literal.djinn`.
 
+A code action on a finding with a fix also offers "Fix all <code> in this file", "in this folder" and "in the project" (`features/fix_all.djinn`). Folder and project cover the files the server has checked; fixes that overlap are left for another run, and the files it changes are left unsaved in the editor.
+
 ## Documentation comments
 
 `///` (or `/** */`) comments above a declaration document it. Written with the [XML tags of C#](https://learn.microsoft.com/dotnet/csharp/language-reference/xmldoc/recommended-tags) they are rendered in sections; any other text is shown as it is.

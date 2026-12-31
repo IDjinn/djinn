@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- A quick fix for hint E6032, which moves the field assignments into an initializer.
+- Language server: "Fix all" applies the quick fixes of one code to the file, the folder or the project.
+- `MemorySource`, the interface that `arena` and `pool` share.
+- Optimized builds put small blocks of `__djinn_alloc` that do not leave their function on the stack.
+
+### Changed
+
+- Using a view of a local that was moved or assigned since is an error (E5003).
+- `array<T>` and `map` cannot outlive the arena or pool their `allocator` takes memory from (E5006).
+
 ## [0.15.9] - 2026-12-31
 
 ### Added
