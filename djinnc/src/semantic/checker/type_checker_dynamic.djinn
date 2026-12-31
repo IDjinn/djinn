@@ -1,0 +1,135 @@
+namespace djinnc;
+
+// 'obj.a.b' and '(T)obj' on an 'object' are calls into the core, checked while the program runs: under 'try' the
+// failure is an 'InvalidAccessError', without it a panic. A chain is one call that takes the whole path.
+impl TypeChecker {
+    unsafe bool is_object_value(Node* value) {
+        u32 boxed = this.core_type("object");
+        return boxed != 0 && value.value_type() == boxed;
+    }
+
+    // The lowered access 'value' already is, or null.
+    unsafe Node*? lowered_access(Node* value) {
+        if (value.kind() != NodeKind::CALL) {
+            return null;
+        }
+        Node* callee = value.first()!;
+        if (callee.kind() != NodeKind::IDENTIFIER || (str)callee.text() != "__djinn_member_or_panic") {
+            return null;
+        }
+        return value;
+    }
+
+    unsafe u32 check_dynamic_member(Node* node, bool caught) {
+        Node* base = node.first()!;
+        mut Node* root = base;
+        ByteBuffer* path = ByteBuffer.create();
+        Node*? inner = this.lowered_access(base);
+        if (inner != null) {
+            root = inner.child(0)!;
+            Node* given = inner.child(1)!;
+            path.append(given.constant_text());
+            path.append_char('.');
+        }
+        path.append(node.text());
+        ptr<i8> name = caught ? "__djinn_member" : "__djinn_member_or_panic";
+        return this.lower_access(node, name, root, path.cstr(), null, caught);
+    }
+
+    // '(T)obj' and '(T)obj.a.b'. Returns 0 when the target is not one the cast is checked for.
+    unsafe u32 check_dynamic_cast(Node* node, u32 target, bool caught) {
+        Node* operand = node.first()!;
+        u32 text = this.core_type("str");
+        if (!node.has_feature(LanguageFeature.DYNAMIC_ACCESS) || !this.is_object_value(operand) || target == 0 || target == operand.value_type() || Types.is_void(target)
+            || Types.is_pointer(target)) {
+            return 0;
+        }
+        SymbolTable* symbols = this.symbols;
+        if (target != text && Ownership.needs_dispose(symbols, target)) {
+            this.error_code(node, DiagnosticErrors.INVALID_CAST, "the object keeps its value: it cannot be taken out as one that has an owner (read text with '(str)')");
+            return target;
+        }
+        mut Node* root = operand;
+        mut ptr<i8> path = "";
+        Node*? inner = this.lowered_access(operand);
+        if (inner != null) {
+            root = inner.child(0)!;
+            path = inner.child(1)!.constant_text();
+        }
+        mut ptr<i8> name = "";
+        mut TypeRef*? argument = null;
+        if (target == text) {
+            name = caught ? "__djinn_member_text" : "__djinn_member_text_or_panic";
+        } else {
+            name = caught ? "__djinn_member_as" : "__djinn_member_as_or_panic";
+            argument = node.type();
+        }
+        return this.lower_access(node, name, root, path, argument, caught);
+    }
+
+    // 'obj#fields' lists what the value holds, which only the running program knows.
+    unsafe u32 lower_fields_query(Node* node, bool named) {
+        i32 token = node.token;
+        mut Node* value = node.first() ?: node;
+        if (named) {
+            value = Node.create(NodeKind::IDENTIFIER, token);
+            value.set_text(node.text());
+        }
+        Node* callee = Node.create(NodeKind::IDENTIFIER, token);
+        callee.set_text("__djinn_fields_of");
+        Node*? saved = this.checked_operand;
+        if (!named) {
+            this.checked_operand = value;
+        }
+        node.become_runtime_call(callee);
+        node.add(value);
+        u32 type = this.check_call(node, 0);
+        this.checked_operand = saved;
+        return type;
+    }
+
+    unsafe u32 lower_access(Node* node, ptr<i8> name, Node* root, ptr<i8> path, TypeRef*? argument, bool caught) {
+        if (Target.is_js()) {
+            this.error_code(node, DiagnosticErrors.NOT_SUPPORTED_YET, "reading through an 'object' is not supported on the web target yet");
+            return this.core_type("object");
+        }
+        i32 token = node.token;
+        Node* callee = Node.create(NodeKind::IDENTIFIER, token);
+        callee.set_text(name);
+        if (argument != null) {
+            TypeRef* holder = TypeRef.create(TypeKind.NAMED);
+            PointerList* arguments = PointerList.create();
+            arguments.push((ptr)argument);
+            holder.args = arguments;
+            callee.set_type(holder);
+        }
+        ptr<i8> file = Strings.duplicate(node.file_name(), strlen(node.file_name()));
+        i32 line = node.line();
+        node.become_runtime_call(callee);
+        node.add(root);
+        node.add(this.text_argument(token, path));
+        if (!caught) {
+            node.add(this.text_argument(token, file));
+            Node* number = Node.create(NodeKind::INT_LITERAL, token);
+            number.set_int_value(line);
+            node.add(number);
+        }
+        Node*? saved = this.checked_operand;
+        this.checked_operand = root;
+        u32 type = this.check_call(node, 0);
+        this.checked_operand = saved;
+        return type;
+    }
+
+    // The text of a literal is that of its token, so one that was not written gets a token of its own.
+    Node* text_argument(i32 origin, ptr<i8> text) {
+        TokenList* tokens = TokenList.get();
+        AtomTable* atoms = Atoms.get();
+        i32 length = strlen(text);
+        u32 atom = atoms.intern_copy(text, (u32)length) + 1;
+        i32 token = tokens.push_synthetic(TokenKind::STRING_LITERAL, atom, origin, origin);
+        Node* literal = Node.create(NodeKind::STRING_LITERAL, token);
+        literal.set_int_value(length);
+        return literal;
+    }
+}
