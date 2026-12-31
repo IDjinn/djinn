@@ -551,6 +551,11 @@ declares, always before its types (`slice<'a, T>`). They are erased: they change
 - A `Disposable` struct that keeps a field of a type with lifetimes (`array<T>` and its `allocator<'a>`) borrows what
   that field borrows, so it cannot outlive the arena or pool its memory comes from. A function that returns one is read
   to know which argument it borrows.
+- A `Disposable` struct with a `T*` or a view field and no lifetime borrows what an initializer, a constructor or an
+  assignment put there: it cannot be returned while it points at a local (`E5006`). A constructor that only reads its
+  argument lends nothing.
+- Locals are disposed in reverse order, so a holder whose `disposable()` may read a borrow is declared after what it
+  borrows from (`E5006`): the pool first, then the value that releases into it.
 - A value stored in a container (`list.push(s)`) is borrowed by the container, and a pointer or a view field of a
   `Disposable` struct lasts as long as the struct (`list.as_slice()`).
 - In `unsafe` code the same rules hold. A pointer that is known to live longer is taken out of them with a cast through

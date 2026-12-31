@@ -84,6 +84,9 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
   pipeline, a `__djinn_alloc` of a constant size (512 bytes, 2048 per function) outside a loop whose address only reaches
   loads, stores through it, `getelementptr`, comparisons, memory intrinsics and its own `__djinn_free` becomes an
   `alloca`. LLVM's `attributor` heap-to-stack is not used: it also takes blocks allocated in loops.
+  A type that needs disposal says nothing about its `T*` fields (`BorrowTypes.may_hold`): what a value of it borrows is
+  what was stored (`FunctionInfo.stored_parameters`, `Effects.STORES_NOTHING` in a library). `borrow_flow_disposal.djinn`
+  checks, at every exit of a scope, that `disposable()` reads nothing of a local that ended before.
 - **Results built in place** (`codegen/code_generator_in_place.djinn`, optimized programs only): a function that returns
   more than 32 bytes gets a second form `name.into` that takes the destination. A declaration, a `return` and an
   assignment to a local nothing borrows (`LocalVariable.is_lent`, set by `BorrowFlow`) call it directly, and a local

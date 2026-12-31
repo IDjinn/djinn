@@ -13,6 +13,8 @@
 
 - Using a view of a local that was moved or assigned since is an error (E5003).
 - `array<T>` and `map` cannot outlive the arena or pool their `allocator` takes memory from (E5006).
+- A `Disposable` struct that keeps a pointer to a local cannot be returned, and a value cannot be disposed after what its
+  `disposable()` reads, as a holder declared before its pool (E5006).
 
 ## [0.15.9] - 2026-12-31
 
