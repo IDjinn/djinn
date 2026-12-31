@@ -17,6 +17,8 @@
 - `[TailCall(mode)]` and `[AsyncElision(mode)]` control these optimizations for one function, with the modes `on` (an error
   with the reason when it is not possible, `E8008`), `warn` (a warning, `E6036`), `off` and `default`. `[TailCall]` also
   works on functions that are not `async`.
+- A quick fix for hint E6032, which moves the field assignments into an initializer.
+- Language server: "Fix all" applies the quick fixes of one code to the file, the folder or the project.
 
 ### Changed
 
