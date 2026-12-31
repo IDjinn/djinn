@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.9] - 2026-12-31
+
 ### Added
 
 - Object literals: where an `object` is expected, `{ .user = { .name = "Ada" } }` builds a reflected struct from its
