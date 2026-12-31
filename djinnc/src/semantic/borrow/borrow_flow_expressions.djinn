@@ -40,7 +40,7 @@ impl BorrowFlow {
         if (symbols.nullable_value_payload(given) != 0u) {
             return set;
         }
-        return BorrowSet.join(this.owned_memory(this.storage(node)), set);
+        return BorrowSet.join(this.owned_memory(this.storage(node), this.path_of(node)), set);
     }
 
     unsafe BorrowSet*? visit(Node* node) {
@@ -136,7 +136,7 @@ impl BorrowFlow {
             case SymbolKind.IMPLICIT_FIELD:
                 BorrowSet*? receiver = this.receiver();
                 BorrowSet*? field = this.field_of(this.project(receiver, BorrowFlow.INSIDE, BorrowFlow.EVERY), (FieldInfo*)node.symbol());
-                return BorrowSet.join(field, this.owned_by((FieldInfo*?)node.symbol(), receiver));
+                return BorrowSet.join(field, this.owned_by((FieldInfo*?)node.symbol(), receiver, null));
             case SymbolKind.IMPLICIT_GET:
                 PointerList* sets = PointerList.create();
                 sets.push((ptr)this.receiver());
@@ -160,18 +160,33 @@ impl BorrowFlow {
         for (mut i32 i = 0; i < this.origins!.length; i = i + 1) {
             BorrowOrigin*? entry = (BorrowOrigin*)this.origins!.get(i);
             bool gone = entry.kind == BorrowOrigin.DEAD;
-            if ((!gone && entry.kind != BorrowOrigin.INVALIDATED) || !BorrowSet.has(set, i)) {
+            bool changed = entry.kind == BorrowOrigin.CHANGED;
+            if ((!gone && !changed && entry.kind != BorrowOrigin.INVALIDATED) || !BorrowSet.has(set, i)) {
                 continue;
             }
             ByteBuffer* message = ByteBuffer.create();
             message.append("'");
             message.append(holder.name);
             message.append("' borrows '");
-            message.append(entry.variable!.name);
-            message.append(gone ? "', whose scope has ended" : "', which was moved or assigned since");
+            message.append(this.source_name(entry));
+            message.append(gone ? "', whose scope has ended" : (changed ? "', which was changed since: its memory may have moved" : "', which was moved or assigned since"));
             this.error(at!, gone ? DiagnosticErrors.BORROW_OUTLIVES_VALUE : DiagnosticErrors.BORROW_CONFLICT, message.cstr());
             return;
         }
+    }
+
+    ptr<i8> source_name(BorrowOrigin* entry) {
+        if (entry.variable != null) {
+            return entry.variable!.name;
+        }
+        i32 at = this.function.is_instance ? entry.index - 1 : entry.index;
+        if (entry.kind == BorrowOrigin.CHANGED && entry.atom != 0u) {
+            return Atoms.get().text(entry.atom);
+        }
+        if (at < 0) {
+            return "this";
+        }
+        return this.function.node!.child(at)!.text();
     }
 
     // What a place in memory belongs to, as a pointer to it would hold.
@@ -221,6 +236,9 @@ impl BorrowFlow {
     BorrowSet*? unary(Node* node) {
         TokenKind op = node.op_kind();
         BorrowSet*? held = this.value(node.first());
+        if (op == TokenKind::PLUS_PLUS || op == TokenKind::MINUS_MINUS) {
+            this.change_place(node.first()!, false);
+        }
         if (op == TokenKind::AMPERSAND) {
             return BorrowSet.join(this.storage(node.first()), this.behind_pointer(held));
         }
@@ -249,22 +267,22 @@ impl BorrowFlow {
         }
         if (Types.is_pointer(base.value_type())) {
             BorrowSet*? field = this.field_of(this.project(held, BorrowFlow.INSIDE, BorrowFlow.EVERY), (FieldInfo*)node.symbol());
-            return BorrowSet.join(field, this.owned_by((FieldInfo*?)node.symbol(), held));
+            return BorrowSet.join(field, this.owned_by((FieldInfo*?)node.symbol(), held, this.path_of(base)));
         }
-        return BorrowSet.join(this.field_of(held, (FieldInfo*)node.symbol()), this.owned_by((FieldInfo*?)node.symbol(), this.storage(base)));
+        return BorrowSet.join(this.field_of(held, (FieldInfo*)node.symbol()), this.owned_by((FieldInfo*?)node.symbol(), this.storage(base), this.path_of(base)));
     }
 
-    // A pointer or a view in a struct that frees its memory ('array.data') lasts as long as the struct.
-    unsafe BorrowSet*? owned_by(FieldInfo*? field, BorrowSet*? holder) {
+    // A pointer or a view in a struct with its own 'disposable()' ('array.data') lasts as long as the struct.
+    unsafe BorrowSet*? owned_by(FieldInfo*? field, BorrowSet*? holder, BorrowPath*? path) {
         if (field == null) {
             return null;
         }
         StructInfo*? owner = field.owner;
         bool points = Types.is_pointer(field.type) || this.types.is_view(field.type);
-        if (!points || owner == null || this.slot_of_field(field) >= 0 || !Ownership.needs_dispose(this.symbols, owner.type_id)) {
+        if (!points || owner == null || this.slot_of_field(field) >= 0 || !Ownership.is_disposable(owner)) {
             return null;
         }
-        return this.owned_memory(this.project(holder, BorrowOrigin.OUTER, BorrowOrigin.OUTER));
+        return this.owned_memory(this.project(holder, BorrowOrigin.OUTER, BorrowOrigin.OUTER), path);
     }
 
     // What one field of a value that borrows 'held' borrows: the entries of its lifetime when the struct names it.
@@ -419,6 +437,7 @@ impl BorrowFlow {
             LocalVariable* assigned = (LocalVariable*)target.symbol();
             this.check_disposal(assigned, this.open.length);
             this.invalidate(assigned);
+            assigned.flow_reseated = this.run;
             this.hold((LocalVariable*?)target.symbol(), set);
             return set;
         }
@@ -430,6 +449,16 @@ impl BorrowFlow {
         }
         if (target.symbol_kind() == SymbolKind.PROPERTY_SET || target.symbol_kind() == SymbolKind.INDEX_SET) {
             this.storage(target.first());
+        }
+        if (target.symbol_kind() == SymbolKind.PROPERTY_SET && target.kind() == NodeKind::FIELD_ACCESS && target.symbol() != null) {
+            FunctionInfo* setter = (FunctionInfo*)target.symbol();
+            Node* base = target.first()!;
+            bool through = Types.is_pointer(base.value_type());
+            if (BorrowFlow.is_mutating(setter)) {
+                this.change(base, through ? this.pointed(this.value(base)) : this.storage(base), this.path_of(base), BorrowFlow.call_name(setter));
+            }
+        } else if (target.symbol_kind() != SymbolKind.INDEX_SET && target.symbol_kind() != SymbolKind.PROPERTY_SET) {
+            this.change_place(target, true);
         }
         if (set != null && this.types.may_hold(target.value_type())) {
             this.store(target, set);
@@ -486,7 +515,7 @@ impl BorrowFlow {
             }
             if (entry.kind == BorrowOrigin.LOCAL) {
                 this.hold_more(entry.variable!, this.project(set, BorrowFlow.EVERY, BorrowOrigin.ANY));
-            } else if (!entry.is_local() && entry.slot == BorrowOrigin.OUTER) {
+            } else if (!entry.is_local() && entry.kind != BorrowOrigin.CHANGED && entry.slot == BorrowOrigin.OUTER) {
                 if (entry.kind == BorrowOrigin.PARAMETER && entry.index == 0 && this.function.is_instance) {
                     this.note_stored(set);
                 }
