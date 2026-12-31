@@ -1,0 +1,192 @@
+namespace djinnc;
+
+// '{ .name = value, ... }' where an 'object' is expected: a struct declared by its shape, boxed like any other value.
+// It is always reflected, so what was written can be read back at run time.
+impl TypeChecker {
+    unsafe bool builds_object_literal(Node* node, u32 expected) {
+        if (node.type() != null || node.flag() || node.count() == 0) {
+            return false;
+        }
+        bool nested = expected == 0 && this.object_literal_depth > 0;
+        u32 boxed = this.core_type("object");
+        if (!nested && (boxed == 0 || expected != boxed)) {
+            return false;
+        }
+        // '{ .type = info, .data = pointer }' writes the two fields of an 'object' itself.
+        mut bool raw = true;
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* init = node.child(i)!;
+            if (init.text() == null) {
+                return false;
+            }
+            str name = (str)init.text();
+            NodeKind kind = init.first()!.kind();
+            bool written = kind == NodeKind::STRING_LITERAL || kind == NodeKind::STRUCT_INIT || kind == NodeKind::ARRAY_LITERAL
+                || kind == NodeKind::INT_LITERAL || kind == NodeKind::FLOAT_LITERAL;
+            raw = raw && (name == "type" || name == "data") && !written;
+        }
+        return nested || !raw;
+    }
+
+    unsafe u32 check_object_literal(Node* node) {
+        IdList* types = IdList.create();
+        this.object_literal_depth = this.object_literal_depth + 1;
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* value = node.child(i)!.first()!;
+            u32 hint = value.kind() == NodeKind::STRING_LITERAL ? this.core_type("str") : 0;
+            if (this.holds_object_literals(value)) {
+                this.literal_element_hint = this.core_type("object");
+            }
+            mut u32 type = this.check_expression(value, hint);
+            if (value.kind() == NodeKind::NULL_LITERAL || type == 0 || Types.is_void(type)) {
+                this.error_code(value, DiagnosticErrors.LITERAL_NEEDS_CONTEXT, "a field of an object literal takes its type from its value: write a value that has one");
+                type = Types.i32_type();
+            }
+            this.move_from(value, null);
+            // A nested value is boxed too: it carries its own type info, so reading it needs no table of types, which
+            // a program does not have for the shapes written inside a library.
+            u32 boxed = this.core_type("object");
+            if (Types.is_struct(type) && type != boxed && type != this.core_type("str") && type != this.core_type("string")) {
+                this.reflect_value_type(type);
+                this.require_value_type(value, type, boxed);
+                type = boxed;
+            }
+            types.push(type);
+        }
+        this.object_literal_depth = this.object_literal_depth - 1;
+
+        StructInfo* shape = this.object_shape(node, types);
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* init = node.child(i)!;
+            SymbolTable* symbols = this.symbols;
+            FieldInfo*? field = symbols.find_field(shape, init.name());
+            if (field != null) {
+                init.set_symbol(SymbolKind.FIELD, (ptr)field);
+            }
+        }
+        this.request_reflection(shape.type_id);
+        return shape.type_id;
+    }
+
+    // An array of literals is an array of objects: their shapes need not match, nor compare.
+    unsafe bool holds_object_literals(Node* value) {
+        if (value.kind() != NodeKind::ARRAY_LITERAL) {
+            return false;
+        }
+        for (mut i32 i = 0; i < value.count(); i = i + 1) {
+            Node* item = value.child(i)!;
+            if (item.kind() == NodeKind::STRUCT_INIT && item.type() == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Named from the shape the way a written '{ i32 a, str b }' type is, so the two are the same type.
+    unsafe StructInfo* object_shape(Node* node, IdList* types) {
+        SymbolTable* symbols = this.symbols;
+        ByteBuffer* text = ByteBuffer.create();
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            symbols.describe_type(types.get(i), text);
+            text.append_char(' ');
+            text.append(node.child(i)!.text());
+            text.append_char(';');
+        }
+        mut u64w hash = 14695981039346656037;
+        ptr<i8> shape = text.cstr();
+        i32 length = strlen(shape);
+        for (mut i32 i = 0; i < length; i = i + 1) {
+            hash = (hash ^ (u64w)(u8)shape[i]) * 1099511628211;
+        }
+        ByteBuffer* name = ByteBuffer.create();
+        name.append("__anon_");
+        name.append_int((i64)(hash >> 2));
+        // Types of the same name from two namespaces describe the same way: the fields tell them apart.
+        while (true) {
+            u32 atom = Ast.intern_base_name(name.cstr(), (i32)strlen(name.cstr()));
+            StructInfo*? known = symbols.find_core_struct(atom);
+            if (known == null) {
+                return this.declare_object_shape(node, types, name.cstr());
+            }
+            if (this.has_shape(known, node, types)) {
+                return known;
+            }
+            name.append_char('_');
+        }
+        return this.declare_object_shape(node, types, name.cstr());
+    }
+
+    unsafe bool has_shape(StructInfo* info, Node* node, IdList* types) {
+        PointerList*? fields = info.fields;
+        if (fields == null || fields.length != node.count()) {
+            return false;
+        }
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            if (field.name_atom != node.child(i)!.name() || field.type != types.get(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    unsafe StructInfo* declare_object_shape(Node* node, IdList* types, ptr<i8> name) {
+        Node* declaration = Node.create_list(NodeKind::STRUCT_DECL, node.token);
+        declaration.set_text(Strings.duplicate(name, strlen(name)));
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            Node* init = node.child(i)!;
+            Node* member = Node.create(NodeKind::FIELD_DECL, init.token);
+            member.set_text(init.text());
+            declaration.add(member);
+        }
+        SymbolTable* symbols = this.symbols;
+        SemanticAnalyzer* analyzer = symbols.analyzer;
+        StructInfo* info = analyzer.new_struct(declaration, 0, declaration.text(), declaration.name());
+        symbols.add_struct(info);
+        analyzer.finish_struct(info, declaration);
+        PointerList*? fields = info.fields;
+        for (mut i32 i = 0; i < fields!.length && i < types.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields!.get(i);
+            field.type = types.get(i);
+        }
+        return info;
+    }
+
+    unsafe void request_reflection(u32 type) {
+        SymbolTable* symbols = this.symbols;
+        if (symbols.reflect_requests == null) {
+            symbols.reflect_requests = IdList.create();
+        }
+        IdList*? requests = symbols.reflect_requests;
+        requests!.push(type);
+    }
+
+    // '[Reflect]' on a parameter reflects the type of what is passed to it. An 'object' argument says it only when it
+    // is a local that was declared with a value of that type.
+    unsafe void request_argument_reflection(Node* argument, Node*? declaration, i32 position) {
+        if (!Attributes.reflects_parameters() || declaration == null || declaration.count() == 0) {
+            return;
+        }
+        i32 last = declaration.count() - 1;
+        Node* parameter = declaration.child(position < last ? position : last)!;
+        if (parameter.kind() != NodeKind::PARAMETER || !Attributes.has(parameter, "Reflect")) {
+            return;
+        }
+        mut u32 type = argument.value_type();
+        u32 boxed = this.core_type("object");
+        if (type == boxed && argument.kind() == NodeKind::IDENTIFIER && argument.symbol_kind() == SymbolKind.LOCAL) {
+            LocalVariable* variable = (LocalVariable*)argument.symbol();
+            Node*? declared = variable.node;
+            if (declared != null && declared.first() != null) {
+                type = declared.first()!.value_type();
+            }
+        }
+        this.reflect_value_type(type);
+    }
+
+    unsafe void reflect_value_type(u32 type) {
+        if (type != 0 && type != this.core_type("object") && type != this.core_type("str") && type != this.core_type("string")) {
+            this.request_reflection(type);
+        }
+    }
+}

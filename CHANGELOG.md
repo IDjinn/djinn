@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- Object literals: where an `object` is expected, `{ .user = { .name = "Ada" } }` builds a reflected struct from its
+  shape.
+- The language server shows the fields of an object literal: hover on `.name` and on reads of it, and completion after the `.`.
+- An `object` passed to the `...` of a C function is an error (C read it as whatever the format said).
+- A chain through a member that does not exist is one error, under that member, not one per step under the last.
+- Language feature `dynamic-access` (off by default): `(T)obj.a.b`, `try obj.a.b` with `InvalidAccessError`, and
+  `obj#fields` on an `object`.
+- `[Reflect]` on a parameter of a function or a lambda reflects the type of what is passed to it.
+- Inside an initializer, a value may name its type with positional fields: `{ .size = Size { 3, 4 } }`.
+- VS Code extension: `main` and `mainsync` snippets for the entry point, asynchronous by default.
+
+### Fixed
+
+- `E6027` no longer reports a cast inside an `if constexpr` branch that is discarded, as in the float branches of
+  `vector<T, N>`.
+- The `.sync` of a task is highlighted as `await` is, instead of as a property.
+- The language server shows the compiler's hints, with their quick fixes, on an open file of a library that is in the
+  workspace, such as the `std` folder of this repository.
+
 ## [0.15.8] - 2026-12-30
 
 ### Added

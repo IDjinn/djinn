@@ -1,0 +1,176 @@
+namespace djinnc;
+
+// The fields of a '{ .name = value }' literal, as far as the text shows them: at the '.name' itself, and behind a
+// local declared with a literal. An 'object' that arrives from elsewhere has no shape to show.
+struct Literals {
+    // The field a name after '.' stands for, when a literal tells; null leaves it to the usual member lookup.
+    public static unsafe Sym* member(Unit* u, i32 c) {
+        if (Literals.is_designator(u, c)) {
+            i32 brace = Literals.enclosing_brace(u, c);
+            ptr<i8> type_name = Literals.type_of_literal(u, brace);
+            if (type_name == null) {
+                return (Sym*)0;
+            }
+            if (!Strings.same(type_name, "object")) {
+                return Resolve.member(type_name, u.word_at(c));
+            }
+            return Literals.field(u, c);
+        }
+        i32 literal = Literals.behind(u, c - 2);
+        if (literal < 0 || !Strings.same(Literals.type_of_literal(u, literal) ?: "", "object")) {
+            return (Sym*)0;
+        }
+        i32 designator = Literals.find(u, literal, u.word_at(c));
+        if (designator < 0) {
+            return (Sym*)0;
+        }
+        return Literals.field(u, designator);
+    }
+
+    // The '{' of the object literal whose value ends at 'c', or -1.
+    public static unsafe i32 behind(Unit* u, i32 c) {
+        if (c < 1 || !u.is_name(c)) {
+            return 0 - 1;
+        }
+        if (u.is_member_access(c - 1)) {
+            i32 outer = Literals.behind(u, c - 2);
+            if (outer < 0) {
+                return 0 - 1;
+            }
+            i32 designator = Literals.find(u, outer, u.word_at(c));
+            return designator < 0 ? 0 - 1 : Literals.brace_of_value(u, designator + 2);
+        }
+        Sym* local = Resolve.at(u, u.code[c]);
+        if (local == null || !local.is_local() || local.unit != u) {
+            return 0 - 1;
+        }
+        i32 name = u.code_of[local.name_tok];
+        if (name < 0 || !u.is_punct(name + 1, 61)) {
+            return 0 - 1;
+        }
+        return Literals.brace_of_value(u, name + 2);
+    }
+
+    // The next '.name' written directly in the literal at or after 'c', or -1.
+    public static unsafe i32 next_field(Unit* u, i32 brace, i32 c) {
+        i32 close = u.match[brace];
+        for (mut i32 i = c; i < close; i = i + 1) {
+            if (u.is_punct(i, 123) || u.is_punct(i, 40) || u.is_punct(i, 91)) {
+                if (u.match[i] > i) {
+                    i = u.match[i];
+                }
+            } else if (u.is_punct(i, 46) && (i == brace + 1 || u.is_punct(i - 1, 44)) && u.is_name(i + 1)) {
+                return i + 1;
+            }
+        }
+        return 0 - 1;
+    }
+
+    static unsafe i32 find(Unit* u, i32 brace, ptr<i8> name) {
+        mut i32 field = Literals.next_field(u, brace, brace + 1);
+        while (field >= 0 && !Strings.same(u.word_at(field), name)) {
+            field = Literals.next_field(u, brace, field + 1);
+        }
+        return field;
+    }
+
+    // The declaration that a '.name' of an object literal is. Not kept in the unit: it lives as long as the request.
+    public static unsafe Sym* field(Unit* u, i32 c) {
+        i32 raw = u.code[c];
+        Sym* owner = (Sym*)Memory.zalloc(sizeof(Sym));
+        owner.kind = SK.STRUCT;
+        owner.name = "object";
+        owner.unit = u;
+        Sym* sym = (Sym*)Memory.zalloc(sizeof(Sym));
+        sym.kind = SK.FIELD;
+        sym.name = u.word_at(c);
+        sym.name_tok = raw;
+        sym.name_end_tok = raw;
+        sym.first_tok = raw;
+        sym.last_tok = raw;
+        sym.body_open = 0 - 1;
+        sym.body_close = 0 - 1;
+        sym.scope_end = 0 - 1;
+        sym.parent = owner;
+        sym.unit = u;
+        sym.type_name = u.is_punct(c + 1, 61) ? Literals.type_of_value(u, c + 2) : (ptr<i8>)0;
+        ByteBuffer* detail = ByteBuffer.create();
+        detail.append(sym.type_name ?: "object");
+        detail.append(" ");
+        detail.append(sym.name);
+        sym.detail = detail.cstr();
+        return sym;
+    }
+
+    static unsafe ptr<i8> type_of_value(Unit* u, i32 c) {
+        if (u.is_punct(c, 123)) {
+            return "object";
+        }
+        if (u.is_word(c, "true") || u.is_word(c, "false")) {
+            return "bool";
+        }
+        if (u.is_punct(c, 45)) {
+            return Literals.type_of_value(u, c + 1);
+        }
+        if (u.is_name(c) && u.is_punct(c + 1, 123)) {
+            return u.word_at(c);
+        }
+        // only a value that is one token or one call: the type of 'a.b' is not the type of 'a'
+        if (u.is_punct(c + 1, 44) || u.is_punct(c + 1, 125) || u.is_punct(c + 1, 40)) {
+            return Resolve.type_of(u, c);
+        }
+        return (ptr<i8>)0;
+    }
+
+    static unsafe i32 brace_of_value(Unit* u, i32 c) {
+        if (u.is_punct(c, 123)) {
+            return c;
+        }
+        if (u.is_name(c) && u.is_punct(c + 1, 123)) {
+            return c + 1;
+        }
+        return 0 - 1;
+    }
+
+    static unsafe bool is_designator(Unit* u, i32 c) {
+        return u.is_punct(c - 1, 46) && (u.is_punct(c - 2, 123) || u.is_punct(c - 2, 44));
+    }
+
+    static unsafe i32 enclosing_brace(Unit* u, i32 c) {
+        for (mut i32 i = c - 1; i >= 0; i = i - 1) {
+            if (u.is_punct(i, 125) || u.is_punct(i, 41) || u.is_punct(i, 93)) {
+                if (u.match[i] >= 0 && u.match[i] < i) {
+                    i = u.match[i];
+                }
+            } else if (u.is_punct(i, 123)) {
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    // What the literal at 'brace' builds: the type written before it, or the one its place asks for.
+    static unsafe ptr<i8> type_of_literal(Unit* u, i32 brace) {
+        if (brace < 1) {
+            return (ptr<i8>)0;
+        }
+        if (u.is_name(brace - 1)) {
+            return u.word_at(brace - 1);
+        }
+        if (!u.is_punct(brace - 1, 61) || !u.is_name(brace - 2)) {
+            return (ptr<i8>)0;
+        }
+        if (Literals.is_designator(u, brace - 2)) {
+            ptr<i8> outer = Literals.type_of_literal(u, Literals.enclosing_brace(u, brace - 2));
+            if (outer == null || Strings.same(outer, "object")) {
+                return outer;
+            }
+            Sym* declared = Resolve.member(outer, u.word_at(brace - 2));
+            return declared == null ? (ptr<i8>)0 : declared.type_name;
+        }
+        if (u.is_name(brace - 3)) {
+            return u.word_at(brace - 3);
+        }
+        return Resolve.type_of(u, brace - 2);
+    }
+}

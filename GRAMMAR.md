@@ -98,6 +98,8 @@ attribute name is an error. A named argument is written `name = value` or `name:
 `attribute` declaration can have defaults (`i32 index = -1;`), used when a use leaves them out.
 `[ReflectTypeArguments]` on a generic struct reflects the type arguments of each of its instances, and every type they
 reach through fields, variant payloads and type arguments (`std::cli::commands<T>` reads `T` this way).
+On a parameter of a function or a lambda, `[Reflect]` reflects the type of what each call passes, the same way. An
+`object` argument tells its type only when it is an object literal or a local declared with a value of that type.
 
 `[Platform(p, ...)]` keeps a declaration (a top-level declaration or a struct member) only when the target is one of the
 platforms `windows`, `linux`, `macos`, `android`, `ios`, `web`, or a group: `desktop` (windows, linux, macos), `mobile`
@@ -173,6 +175,33 @@ names the subexpression that is not constant. A struct
 initializer that leaves the field out gets the default instead of zero, and so does an attribute use. Reflection marks
 such a field with flag `2` and `TypeInfoExt.defaults` points to an instance holding every default. A field of a generic
 struct cannot have one yet (`E3099`).
+
+An initializer may name its type (`Size { .width = 3 }`); inside another initializer the fields may also be positional
+(`{ .size = Size { 3, 4 } }`).
+
+#### Object literals
+
+Where an `object` is expected, `{ .name = value, ... }` with no type builds a struct declared by its shape (the one the
+type `{ i32 name }` names), always reflected, and boxes it. Each field takes the type of its value; a nested `{ ... }`
+is boxed again as an `object`, and an array of such literals is an `arr<object>`. `{ .type = t, .data = p }` with no literal
+value still writes the two fields of `object` itself.
+
+The values may come from `const` members, `constexpr` globals and `consteval` calls, but the literal itself is boxed
+while the program runs: a `const` or `constexpr` object literal is an error.
+
+```djinn
+object json = { .user = { .name = "Ada", .tags = ["a"] }, .size = Size { 3, 4 } };
+```
+
+With the language feature `dynamic-access` (off unless named, in `language-features:` or `--lang-feature`), the value
+is read back while the program runs:
+
+- `(T)obj` and `(T)obj.a.b` check the type and panic (`R10015`) on a missing property or another type; `(str)` reads a
+  `str` or a `string`. A type that has an owner (`string`, a `Disposable`) cannot be taken out.
+- `try obj.a.b` (an `object`) and `try (T)obj.a.b` throw `InvalidAccessError` instead, so `?:` and `throws` apply.
+- `obj#fields` lists the fields of the value, empty when it is not a reflected struct.
+
+The fields of `object` itself (`type`, `data`) win over the value's, except under `try`.
 
 `impl T { ... }` adds methods to a struct, enum or primitive; `impl Iface for T { ... }` also declares conformance, checked
 at compile time. With nothing to add, `impl Iface for T;` needs no body. `struct i32 : IIntegral;` names a number of the
@@ -431,7 +460,8 @@ inspect_decl         = "$" "inspect" qualified_name "{" { "generate" "{" { membe
 ```
 
 `typeof(type)` gives `TypeInfo*`, `typeof(function)` gives `MethodInfo*`, `typeof(Interface)` a `TypeInfo*` that is also a
-`TypeInfoExt`. `Type#fields` and friends are compile-time lists; `$inspect` appends generated members to its target.
+`TypeInfoExt`. `Type#fields` and friends are compile-time lists (`obj#fields` on an `object` under `dynamic-access` is
+read at run time); `$inspect` appends generated members to its target.
 
 ### Generics
 

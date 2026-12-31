@@ -1,0 +1,384 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// '{ .a = { .b = 1 } }' where an 'object' is expected, and the checked reads '(T)obj.a.b' and 'try obj.a.b'.
+struct ObjectLiteralTests {
+    [Test]
+    void nested_literals_are_read_back_by_name() {
+        str source = """
+i32 read(object json) throws(InvalidAccessError) {
+    object second = try json.first.second;
+    i32 count = (i32)second.count;
+    str third = try (str)json.first.second.third;
+    str direct = (str)json.first.second.third;
+    if (third != "Hello, World!" || direct != third) {
+        return 1;
+    }
+    return count;
+}
+
+i32 main() {
+    object json = {
+        .first = {
+            .second = {
+                .third = "Hello, World!",
+                .count = 5,
+            }
+        },
+        .items = [{ .a = 1 }, { .a = 2 }],
+    };
+    return try read(json) ?: 100;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").runs(Expected.exit(5));
+        Verify.source(source).with_std().with_flag("--lang-feature=dynamic-access").runs(Expected.exit(5));
+    }
+
+    [Test]
+    void a_missing_property_or_another_type_is_an_error_under_try() {
+        str source = """
+i32 main() {
+    object json = { .user = { .age = 30 } };
+    i32 missing = try (i32)json.user.name ?: 1;
+    i32 other = try (i32)json.nobody.age ?: 2;
+    i32 mismatched = (i32)(try (i64)json.user.age ?: 4);
+    object fallback = try json.user.name ?: json;
+    return missing + other + mismatched + (i32)fallback.user.age;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").runs(Expected.exit(37));
+    }
+
+    [Test]
+    void without_try_a_missing_property_panics() {
+        str source = """
+i32 main() {
+    object json = { .user = { .age = 30 } };
+    return (i32)json.user.name;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").crashes(Expected.contains("R10015: the object has no such property"));
+    }
+
+    [Test]
+    void without_try_another_type_panics() {
+        str source = """
+i32 main() {
+    object json = { .age = 30 };
+    object boxed = json;
+    return (i32)(i64)boxed.age;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").crashes(Expected.contains("R10015: the object does not hold a value of the requested type"));
+    }
+
+    [Test]
+    void a_reflect_parameter_reflects_what_it_is_given() {
+        str source = """
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+struct Size {
+    i32 width;
+}
+
+i32 keep([Reflect] object input) {
+    return 0;
+}
+
+i32 main() {
+    Point point = { .x = 1, .y = 2 };
+    Size size = { .width = 4 };
+    object boxed = size;
+    auto lambda = ([Reflect] object input) => {
+        return 0;
+    };
+    keep(point);
+    lambda(boxed);
+    object first = point;
+    return (i32)first.x + (i32)first.y + (i32)boxed.width;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").runs(Expected.exit(7));
+        Verify.source(source).with_std().with_flag("--lang-feature=dynamic-access").runs(Expected.exit(7));
+    }
+
+    [Test]
+    void reading_a_property_needs_the_feature() {
+        str source = """
+i32 main() {
+    object json = { .age = 30 };
+    return (i32)json.age;
+}
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.UNKNOWN_FIELD).at(3, 22));
+    }
+
+    // C would print the bytes of the box as text: the value has to be cast to what it holds.
+    [Test]
+    void an_object_is_not_a_c_variadic_argument() {
+        str source = """
+extern "C" {
+    i32 printf(i8* format, ...);
+}
+
+void show([Reflect] object input) {
+    printf("%s", input.first);
+}
+
+i32 main() {
+    object json = { .first = "Hello" };
+    show(json);
+    return 0;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").diagnostics(Expected.error(DiagnosticErrors.VALUE_TYPE_MISMATCH).at(6, 18));
+    }
+
+    // One error, under the first member that names nothing: not under the last one of the chain, nor one per step.
+    [Test]
+    void a_chain_of_unknown_members_is_reported_once_at_the_first() {
+        str chain = """
+i32 main() {
+    object json = { .age = 30 };
+    return (i32)json.first.second.third;
+}
+""";
+        str field = """
+struct Point { public i32 x; }
+
+i32 main() {
+    Point p = { .x = 1 };
+    return (i32)p.first.second.third;
+}
+""";
+        str call = """
+struct Point { public i32 x; }
+
+i32 main() {
+    Point p = { .x = 1 };
+    return (i32)p.first.second();
+}
+""";
+        Verify.source(chain).diagnostics(Expected.error(DiagnosticErrors.UNKNOWN_FIELD).at(3, 22));
+        Verify.source(field).diagnostics(Expected.error(DiagnosticErrors.UNKNOWN_FIELD).at(5, 19));
+        Verify.source(call).diagnostics(Expected.error(DiagnosticErrors.UNKNOWN_FIELD).at(5, 19));
+    }
+
+    [Test]
+    void a_type_written_before_the_braces_keeps_that_type() {
+        str source = """
+struct Size {
+    i32 width;
+    i32 height;
+}
+
+i32 main() {
+    object json = { .named = Size { .width = 3, .height = 4 }, .positional = Size { 5, 6 } };
+    Size named = (Size)json.named;
+    Size positional = (Size)json.positional;
+    Size plain = Size { .width = 1, .height = 2 };
+    return named.width + named.height + positional.width + positional.height + plain.width;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").runs(Expected.exit(19));
+    }
+
+    [Test]
+    void fields_of_an_object_are_those_of_its_value() {
+        str source = """
+i32 count([Reflect] object input) {
+    FieldList fields = input#fields;
+    return fields.length;
+}
+
+i32 generic<T>([Reflect] T input) {
+    return input#fields.length;
+}
+
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+i32 main() {
+    Point point = { .x = 1, .y = 2 };
+    object json = { .a = 1, .b = "two", .c = 3 };
+    return count(json) * 100 + count(point) * 10 + generic(point);
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").runs(Expected.exit(322));
+    }
+
+    [Test]
+    void const_and_compile_time_values_fill_a_literal() {
+        str source = """
+constexpr i32 PORT = 80;
+constexpr str NAME = "djinn";
+
+consteval i32 twice(i32 value) {
+    return value * 2;
+}
+
+constexpr i32 next(i32 value) {
+    return value + 1;
+}
+
+struct Config {
+    const i32 LIMIT = 9;
+    i32 port;
+
+    static consteval i32 width() {
+        return 3;
+    }
+}
+
+constexpr i32 count<T>([Reflect] T input) {
+    return input#fields.length;
+}
+
+constexpr i32 peek(object input) {
+    return (i32)input.port;
+}
+
+i32 main() {
+    const i32 local = 4;
+    object json = {
+        .port = PORT,
+        .name = NAME,
+        .twice = twice(PORT),
+        .next = next(local),
+        .limit = Config.LIMIT,
+        .width = Config.width(),
+        .nested = { .flag = true, .label = NAME },
+    };
+    Config config = { .port = 1 };
+    if ((i32)json.port != 80 || (str)json.name != NAME || (i32)json.twice != 160 || (i32)json.next != 5) {
+        return 1;
+    }
+    if ((i32)json.limit != 9 || (i32)json.width != 3 || (str)json.nested.label != NAME || !(bool)json.nested.flag) {
+        return 2;
+    }
+    return peek(json) + count(config) * 10 + json#fields.length;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").runs(Expected.exit(97));
+    }
+
+    [Test]
+    void a_property_is_not_a_compile_time_constant() {
+        str source = """
+i32 main() {
+    object json = { .x = 1 };
+    constexpr i32 x = (i32)json.x;
+    return x;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access")
+            .diagnostics(Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(3, 23));
+    }
+
+    [Test]
+    void an_object_literal_is_not_a_constant() {
+        str global = """
+constexpr object JSON = { .x = 1 };
+
+i32 main() {
+    return 0;
+}
+""";
+        str local = """
+i32 main() {
+    const object json = { .x = 1 };
+    return 0;
+}
+""";
+        Verify.source(global).diagnostics(Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(1, 25));
+        Verify.source(local).diagnostics(Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(2, 25));
+    }
+
+    [Test]
+    void a_parsed_json_document_fills_a_literal() {
+        str source = """
+import std::types;
+import std::sys;
+import std::util;
+
+i32 read(object json) throws(InvalidAccessError) {
+    str name = try (str)json.user.name;
+    i64 age = try (i64)json.user.age;
+    f64 score = try (f64)json.user.score;
+    bool active = try (bool)json.user.active;
+    arr<object> tags = try (arr<object>)json.user.tags;
+    i64 ids = (i64)tags[0].id * (i64)10 + (i64)tags[1].id;
+    str label = try (str)tags[1].label;
+    Console.writeLineSync($"{name}|{age}|{active}|{ids}|{label}|{json.user#fields.length}");
+    return score == 9.5 ? 0 : 1;
+}
+
+i32 main() {
+    str text = "{\"user\":{\"name\":\"Ada \\\"L\\\"\",\"age\":36,\"score\":9.5,\"active\":true,\"tags\":[{\"id\":1,\"label\":\"a\"},{\"id\":2,\"label\":\"b\"}]}}";
+    JsonDocument doc = try JsonDocument.parse(text) ?: JsonDocument.literal("null");
+    JsonValue user = doc.root().get("user");
+    JsonValue first = user.get("tags").at(0);
+    JsonValue second = user.get("tags").at(1);
+    object json = {
+        .user = {
+            .name = user.get("name").as_str(),
+            .age = user.get("age").as_i64(),
+            .score = user.get("score").as_f64(),
+            .active = user.get("active").as_bool(),
+            .tags = [
+                { .id = first.get("id").as_i64(), .label = first.get("label").as_str() },
+                { .id = second.get("id").as_i64(), .label = second.get("label").as_str() }
+            ],
+        }
+    };
+    return try read(json) ?: 100;
+}
+""";
+        Verify.source(source).with_std().with_flag("--lang-feature=dynamic-access")
+            .runs(Expected.exit(0).stdout("Ada \"L\"|36|true|12|b|5\n"));
+    }
+
+    [Test]
+    void literals_of_a_library_are_read_by_the_program() {
+        str library = """
+namespace shapes;
+
+struct Size {
+    i32 width;
+}
+
+object make() {
+    object json = { .user = { .age = 36, .tags = [{ .id = 4 }] }, .size = Size { 8 } };
+    return json;
+}
+
+i32 count([Reflect] object input) {
+    return input#fields.length;
+}
+""";
+        str source = """
+import shapes;
+
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+i32 main() {
+    object json = make();
+    Point point = { .x = 1, .y = 2 };
+    arr<object> tags = (arr<object>)json.user.tags;
+    return (i32)json.user.age + count(point) * 100 + (i32)tags[0].id + (i32)json.size.width;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=dynamic-access").links_library(library, Expected.exit(248));
+    }
+}
