@@ -111,6 +111,7 @@ compiler:
 |---|---|---|
 | `namespace-externs` | 0.8 | Reserved for the visibility of `extern` declarations without `public`; it changes nothing yet. |
 | `lifetimes` | 0.15 | A borrow that outlives what it points at is error `E5006` (a warning, `E6024`, without the feature), and a safe function whose result may borrow from several parameters says which with a lifetime (`E5011`). See "Lifetimes" in `GRAMMAR.md`. |
+| `mutable-this` | 0.16 | What changes a value needs `mut` on the variable, the `T*` parameter or the method (`E5014`), and a `mut` method ends the borrows of the memory the value owns (`E5003`). Needs `lifetimes`. See "Mut methods" in `GRAMMAR.md`. |
 
 ## Options
 
