@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.8] - 2026-12-30
+
 ### Added
 
 - std: `isNear(other)` on floating-point numbers, with a relative tolerance for each type, and
@@ -17,7 +19,16 @@
 
 ### Changed
 
+- **Breaking:** std: `toCString()` returns a literal that ends in NUL without copying it. Free the result only when it is
+  not the text's own data.
+- **Breaking:** std: `ThreadId` is an opaque `i64` with `==`.
+- std: `Utf8.is_valid_text` no longer needs `unsafe` from the caller.
+- std: the library is documented with `///` XML comments.
 - std: `object.hash()` and the hash of a `string` are written more simply.
+
+### Fixed
+
+- std: `object.isTriviallyComparable` named a `TypeInfoKind` that does not exist and stopped std from building.
 
 ## [0.15.7] - 2026-12-29
 
