@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The language server crashed when a file was opened before `initialized` and its check came due.
+
 ## [0.15.10] - 2026-12-31
 
 ### Added
