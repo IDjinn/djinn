@@ -20,6 +20,8 @@
 - `E6027` no longer reports a cast inside an `if constexpr` branch that is discarded, as in the float branches of
   `vector<T, N>`.
 - The `.sync` of a task is highlighted as `await` is, instead of as a property.
+- The language server shows the compiler's hints, with their quick fixes, on an open file of a library that is in the
+  workspace, such as the `std` folder of this repository.
 
 ## [0.15.8] - 2026-12-30
 

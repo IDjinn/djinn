@@ -87,5 +87,25 @@ with tempfile.TemporaryDirectory() as folder:
     check("the fixed program does the same", exit_code(SOURCE, folder, "before") == exit_code(text, folder, "after"), text)
     client.close()
 
+# a file of the std folder of this repository is a library to the server, and still shows its hints and their fixes
+repository = os.path.abspath(os.path.join(here, "..", ".."))
+std_file = os.path.join(repository, "std", "types", "characters.djinn")
+client = Client(exe)
+client.request("initialize", {"processId": None, "rootUri": uri_of(repository), "capabilities": {}, "initializationOptions": {"runtimeDir": runtime, "compilerPath": compiler}})
+client.notify("initialized", {})
+std_uri = uri_of(std_file)
+# as the editor sends it: the line breaks of the file, not converted
+with open(std_file, encoding="utf-8", newline="") as handle:
+    std_text = handle.read()
+client.notify("textDocument/didOpen", {"textDocument": {"uri": std_uri, "languageId": "djinn", "version": 1, "text": std_text}})
+try:
+    found = client.wait_for("textDocument/publishDiagnostics", lambda p: p["uri"].lower() == std_uri.lower() and any(d.get("code") == "E6029" for d in p["diagnostics"]), 60)
+    hint = next(d for d in found["diagnostics"] if d.get("code") == "E6029")
+    actions = client.request("textDocument/codeAction", {"textDocument": {"uri": std_uri}, "range": hint["range"], "context": {"diagnostics": [hint]}})
+    check("a std file of the workspace shows the hint with its fix", any(a["title"] == "Return the value directly" for a in actions), actions)
+except Exception as error:
+    check("a std file of the workspace shows the hint with its fix", False, error)
+client.close()
+
 print("%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)
