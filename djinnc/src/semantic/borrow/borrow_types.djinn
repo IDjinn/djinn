@@ -6,11 +6,14 @@ struct BorrowTypes {
     SymbolTable* symbols;
     // by type: 1 under way, 2 no, 3 yes
     U32Map* known;
+    // the same for 'reaches_borrow'
+    U32Map* reached;
 
     public static unsafe BorrowTypes* create(SymbolTable* symbols) {
         BorrowTypes* types = (BorrowTypes*)Memory.zalloc(sizeof(BorrowTypes));
         types.symbols = symbols;
         types.known = U32Map.create(Memory.arena(), 256);
+        types.reached = U32Map.create(Memory.arena(), 256);
         return types;
     }
 
@@ -63,6 +66,60 @@ struct BorrowTypes {
         bool answer = this.struct_holds_borrow(type, info);
         known.put(type, answer ? 3u : 2u);
         return answer;
+    }
+
+    // Whether a value of the type may borrow, even if nothing in its type says so: a type that frees its memory with a
+    // 'T*' field may own what it points at or not, and only what was stored there tells.
+    public bool may_hold(u32 type) {
+        return this.holds_borrow(type) || this.reaches_borrow(type);
+    }
+
+    // A pointer or a view anywhere in the type, the ones of types that free their memory included.
+    unsafe bool reaches_borrow(u32 type) {
+        if (type == 0 || Types.is_void(type)) {
+            return false;
+        }
+        if (Types.is_pointer(type)) {
+            return BorrowTypes.is_reference(type);
+        }
+        if (Types.is_array(type)) {
+            return this.reaches_borrow(Types.element(type));
+        }
+        StructInfo* info = this.struct_of(type) ?: return false;
+        i64 found = this.reached.find(type);
+        if (found > 0) {
+            return found == 3;
+        }
+        this.reached.put(type, 1);
+        bool answer = this.struct_reaches_borrow(info);
+        this.reached.put(type, answer ? 3u : 2u);
+        return answer;
+    }
+
+    unsafe bool struct_reaches_borrow(StructInfo* info) {
+        IdList*? arguments = info.type_args;
+        for (mut i32 i = 0; arguments != null && i < arguments.length; i = i + 1) {
+            if (!Types.is_value(arguments.get(i)) && this.reaches_borrow(arguments.get(i))) {
+                return true;
+            }
+        }
+        PointerList*? fields = info.fields;
+        for (mut i32 i = 0; fields != null && i < fields.length; i = i + 1) {
+            FieldInfo*? field = (FieldInfo*)fields.get(i);
+            if (this.reaches_borrow(field.type)) {
+                return true;
+            }
+        }
+        PointerList*? constants = info.is_enum && info.has_payload ? info.constants : null;
+        for (mut i32 c = 0; constants != null && c < constants.length; c = c + 1) {
+            Node*? variant = (Node*)constants.get(c);
+            for (mut i32 p = 0; p < variant.payload_count(); p = p + 1) {
+                if (this.reaches_borrow(variant.child(p)!.value_type())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // Whether a parameter is one a result without a lifetime may borrow from. What a 'T' holds is part of the 'T', so
@@ -140,12 +197,13 @@ struct BorrowTypes {
         return false;
     }
 
-    public unsafe bool borrows_through_handle(u32 type) {
-        if (!Types.is_struct(type)) {
-            return false;
+    // A result of the type borrows what the body of the function put in it, and the signature cannot say what.
+    public bool borrows_unwritten(u32 type) {
+        if (!this.holds_borrow(type)) {
+            return this.reaches_borrow(type);
         }
         StructInfo* info = this.struct_of(type) ?: return false;
-        return Ownership.needs_dispose(this.symbols, type) && this.keeps_handle(info);
+        return Types.is_struct(type) && Ownership.needs_dispose(this.symbols, type) && this.keeps_handle(info);
     }
 
     // The lifetimes a struct declares, or null.

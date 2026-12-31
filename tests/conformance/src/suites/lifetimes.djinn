@@ -105,6 +105,141 @@ i32 main() {
 """, 42);
     }
 
+    // --- a type that frees memory and keeps a pointer no lifetime tells about
+
+    [Test]
+    void disposable_struct_that_points_at_a_local() {
+        this.is_rejected_with_std("""
+import std::types;
+struct Holder : Disposable { i32* at; public void disposable() { } }
+Holder make() {
+    i32 x = 7;
+    Holder made = { .at = &x };
+    return made;
+}
+i32 main() { return *make().at; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void disposable_struct_whose_constructor_keeps_a_local() {
+        this.is_rejected_with_std("""
+import std::types;
+struct Holder : Disposable { i32* at; Holder(i32* given) { this.at = given; } public void disposable() { } }
+Holder wrap(i32* given) { return Holder(given); }
+Holder make() {
+    i32 x = 7;
+    return wrap(&x);
+}
+i32 main() { return *make().at; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void disposable_struct_that_copies_what_it_is_given() {
+        this.runs_with_std("""
+import std::types;
+struct Copy : Disposable {
+    i32* at;
+    Copy(i32* given) { unsafe { this.at = (i32*)__djinn_alloc(4u); *this.at = *given; } }
+    public void disposable() { __djinn_free(this.at); }
+}
+Copy make() {
+    i32 x = 7;
+    return Copy(&x);
+}
+i32 main() {
+    Copy made = make();
+    return *made.at;
+}
+""", 7);
+    }
+
+    // --- a holder is disposed after what it borrows from
+
+    [Test]
+    void holder_declared_before_its_pool() {
+        this.is_rejected_with_std("""
+import std::types;
+import std::memory;
+struct Lease : Disposable {
+    pool* home;
+    i8* block;
+    public void disposable() { unsafe { this.home.release(this.block); } }
+}
+unsafe i32 main() {
+    pool spare = pool(64u, 4u);
+    mut Lease lease = { .home = &spare, .block = spare.acquire() };
+    pool blocks = pool(64u, 4u);
+    lease = { .home = &blocks, .block = blocks.acquire() };
+    return 0;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void holder_of_a_pool_of_an_inner_scope() {
+        this.is_rejected_with_std("""
+import std::types;
+import std::memory;
+struct Lease : Disposable {
+    pool* home;
+    i8* block;
+    public void disposable() { unsafe { this.home.release(this.block); } }
+}
+unsafe i32 main() {
+    pool spare = pool(64u, 4u);
+    mut Lease lease = { .home = &spare, .block = spare.acquire() };
+    {
+        pool blocks = pool(64u, 4u);
+        lease = { .home = &blocks, .block = blocks.acquire() };
+    }
+    return 0;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void container_declared_before_its_pool() {
+        this.is_rejected_with_std("""
+import std::collections;
+import std::memory;
+i32 main() {
+    mut array<i32> list = array<i32>();
+    pool blocks = pool(64u, 4u);
+    unsafe {
+        list = array<i32>(allocator.from_pool(&blocks));
+        list.push(1);
+    }
+    return 0;
+}
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void holders_in_order_and_views_disposal_does_not_read_are_accepted() {
+        this.runs_with_std("""
+import std::collections;
+import std::memory;
+string name(i32 n) { return $"n{n}"; }
+void eat(array<i32> list) { }
+i32 main() {
+    array<str> names = array<str>();
+    mut array<i32> moved = array<i32>();
+    string late = name(1);
+    pool blocks = pool(64u, 4u);
+    array<i32> list = array<i32>(allocator.from_pool(&blocks));
+    unsafe {
+        names.push(late);
+        list.push(3);
+        moved = array<i32>(allocator.from_pool(&blocks));
+        eat(moved);
+        return (i32)names.get(0u).length + list.get(0u);
+    }
+}
+""", 5);
+    }
+
     void is_dangling(str source, i32 line, i32 column) {
         Verify.source(source).with_flag("--lang=0.15").diagnostics(Expected.error(DiagnosticErrors.BORROW_OUTLIVES_VALUE).at(line, column));
     }
