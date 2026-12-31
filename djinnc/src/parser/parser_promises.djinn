@@ -1,0 +1,232 @@
+namespace djinnc;
+
+// The attributes the parser takes apart itself: [Suppress(E6016)], [Assume(x != null)] and the version of [Obsolete].
+impl Parser {
+    // Parses the codes of [Suppress(...)]. The scope it opens covers what follows, until 'close_suppressed'.
+    unsafe void parse_suppress(AttributeUse* use) {
+        IdList* codes = IdList.create();
+        this.expect(TokenKind::LPAREN, "expected '(' and the warnings to suppress, as in [Suppress(E6016)]");
+        while (!this.check(TokenKind::RPAREN) && !this.at_end() && !this.failed) {
+            i32 token = this.advance();
+            if (this.token_is(token, "reason") && this.match(TokenKind::COLON)) {
+                this.expect(TokenKind::STRING_LITERAL, "expected the reason as a text");
+            } else {
+                i32 code = this.warning_code(token);
+                if (DiagnosticWarnings.exists(code)) {
+                    codes.push((u32)code);
+                } else {
+                    this.attribute_error(token, "[Suppress] takes the codes of warnings and hints, such as E6016; an error cannot be suppressed");
+                }
+            }
+            if (!this.match(TokenKind::COMMA)) {
+                break;
+            }
+        }
+        i32 close = this.expect(TokenKind::RPAREN, "expected ')' after the warnings to suppress");
+        if (codes.length == 0 && !this.failed && this.kind_of(close - 1) == TokenKind::LPAREN) {
+            this.attribute_error(close, "[Suppress] needs the code of at least one warning, such as E6016");
+        }
+        Diagnostics* diagnostics = this.diagnostics;
+        use.scope = WarningScopes.open(diagnostics.file, codes, use.line, use.column);
+    }
+
+    void attribute_error(i32 token, ptr<i8> message) {
+        this.diagnostics.error(DiagnosticErrors.INVALID_ATTRIBUTE_ARGUMENT, this.line_of(token), this.column_of(token), message);
+    }
+
+    bool token_is(i32 token, str word) {
+        return this.kind_of(token) == TokenKind::IDENTIFIER && str.view(this.text_of(token), (u32)this.length_of(token)) == word;
+    }
+
+    // The number of 'E6016', or 0 when the token is not a code.
+    i32 warning_code(i32 token) {
+        ptr<i8> text = this.text_of(token);
+        i32 length = this.length_of(token);
+        if (this.kind_of(token) != TokenKind::IDENTIFIER || length != 5 || Strings.char_at(text, 0) != 'E') {
+            return 0;
+        }
+        mut i32 code = 0;
+        for (mut i32 i = 1; i < length; i = i + 1) {
+            char digit = Strings.char_at(text, i);
+            if (!Strings.is_digit(digit)) {
+                return 0;
+            }
+            code = code * 10 + (i32)digit - 48;
+        }
+        return code;
+    }
+
+    bool at_suppress() {
+        return this.check(TokenKind::LBRACKET) && this.token_is(this.peek_token(1), "Suppress") && this.kind_of(this.peek_token(2)) == TokenKind::LPAREN;
+    }
+
+    // The attributes before an expression, where only [Suppress] has a meaning.
+    unsafe PointerList* parse_expression_attributes() {
+        PointerList* found = PointerList.create();
+        while (this.at_suppress() && !this.failed) {
+            this.parse_attribute_group(found);
+        }
+        Diagnostics* diagnostics = this.diagnostics;
+        for (AttributeUse* use in found.items<AttributeUse>()) {
+            if (use.scope == null) {
+                diagnostics.error(DiagnosticErrors.INVALID_ATTRIBUTE_ARGUMENT, use.line, use.column, "only [Suppress] can be written on an expression");
+            }
+        }
+        return found;
+    }
+
+    // Ends the scopes of the [Suppress] attributes in 'found' at the last token parsed.
+    unsafe void close_suppressed(PointerList* found) {
+        for (AttributeUse* use in found.items<AttributeUse>()) {
+            WarningScope*? scope = use.scope;
+            if (scope != null && scope.end_line == 0) {
+                this.end_scope(scope);
+            }
+        }
+    }
+
+    void end_scope(WarningScope* scope) {
+        scope.end_line = this.line_of(this.pos - 1);
+        scope.end_column = this.column_of(this.pos - 1);
+    }
+
+    static unsafe bool takes_version(AttributeUse* use) {
+        return (str)use.name == "Obsolete" || (str)use.name == "Experimental";
+    }
+
+    // Turns 'version: "0.16"' into the 'std::util::Version' the attribute declares.
+    unsafe Node*? version_literal(AttributeUse* use, i32 token, Node*? value) {
+        if (value == null || value.kind() != NodeKind::STRING_LITERAL) {
+            return value;
+        }
+        ptr<i8> text = this.copy_of(token);
+        RangeReader* reader = RangeReader.create(text);
+        PartialVersion*? version = reader.partial();
+        if (version == null || version.wildcard || !reader.done()) {
+            this.attribute_error(token, "the version must be a semantic version, such as \"0.16\" or \"1.2.0-beta\"");
+            return value;
+        }
+        use.version = text;
+        Node* literal = Node.create_list(NodeKind::STRUCT_INIT, token);
+        literal.add(this.number_field(token, "major", version.major));
+        literal.add(this.number_field(token, "minor", version.minor));
+        literal.add(this.number_field(token, "patch", version.patch));
+        if (strlen(version.pre_release) > 0) {
+            AtomTable* atoms = Atoms.get();
+            u32 length = (u32)strlen(version.pre_release);
+            TokenList* tokens = this.tokens;
+            i32 written = tokens.push_synthetic(TokenKind::STRING_LITERAL, atoms.intern_copy(version.pre_release, length) + 1, token, token);
+            Node* pre_release = Node.create(NodeKind::STRING_LITERAL, written);
+            pre_release.set_int_value((i64)length);
+            literal.add(this.version_field(token, "pre_release", pre_release));
+        }
+        return literal;
+    }
+
+    Node* version_field(i32 token, ptr<i8> name, Node* value) {
+        Node* field = Node.create(NodeKind::FIELD_INIT, token);
+        field.set_text(name);
+        field.set_first(value);
+        return field;
+    }
+
+    Node* number_field(i32 token, ptr<i8> name, i32 number) {
+        ByteBuffer* digits = ByteBuffer.create();
+        digits.append_int((i64)number);
+        Node* value = Node.create(NodeKind::INT_LITERAL, token);
+        value.set_int_value((i64)number);
+        value.set_text(digits.cstr());
+        return this.version_field(token, name, value);
+    }
+
+    // [Assume(condition)] is an 'assume(condition)' where the value starts to exist: before the body for a parameter,
+    // after the declaration for a local and before each 'return' for a result. It has the text of the condition, which
+    // makes a debug build check it.
+    unsafe void parse_assume(AttributeUse* use) {
+        i32 open = this.expect(TokenKind::LPAREN, "expected '(' and the condition to assume, as in [Assume(x != null)]");
+        use.condition = this.parse_expression();
+        i32 close = this.expect(TokenKind::RPAREN, "expected ')' after the assumed condition");
+        use.text_arg = this.clause_text(open - 1, close);
+    }
+
+    Node* assume_statement(AttributeUse* use, i32 token) {
+        Node* assumed = Node.create(NodeKind::INTRINSIC, token);
+        assumed.set_op(Intrinsic.ASSUME);
+        assumed.set_first(Node.clone(use.condition));
+        assumed.set_text(use.text_arg);
+        Node* statement = Node.create(NodeKind::EXPR_STMT, token);
+        statement.set_first(assumed);
+        return statement;
+    }
+
+    unsafe void apply_assume(AttributeUse* use, Node* target) {
+        Node*? condition = use.condition;
+        if (condition == null || this.failed) {
+            return;
+        }
+        NodeKind kind = target.kind();
+        if (kind == NodeKind::PARAMETER) {
+            if (this.assumed_parameters == null) {
+                this.assumed_parameters = PointerList.create();
+            }
+            PointerList* assumed = this.assumed_parameters!;
+            assumed.push((ptr)this.assume_statement(use, condition.token));
+            return;
+        }
+        if (kind == NodeKind::VAR_DECL) {
+            if (this.queued_statements == null) {
+                this.queued_statements = PointerList.create();
+            }
+            PointerList* queued = this.queued_statements!;
+            queued.push((ptr)this.assume_statement(use, condition.token));
+            return;
+        }
+        Node*? body = target.first();
+        if (kind != NodeKind::FUNCTION || body == null) {
+            this.assume_error(use, "[Assume] needs a function with a body, a parameter of one or a local variable");
+            return;
+        }
+        TypeRef*? returned = this.returned_type(target);
+        if (returned == null || returned.is_void()) {
+            this.assume_error(use, "[Assume] on a function is about its 'result', and this function returns nothing");
+            return;
+        }
+        Parser.rename_result(condition);
+        PointerList* checks = PointerList.create();
+        checks.push((ptr)this.assume_statement(use, condition.token));
+        target.set_first(this.with_ensures(target.token, target, body, checks, PointerList.create(), Parser.ASSUMED_RESULT));
+    }
+
+    void assume_error(AttributeUse* use, ptr<i8> message) {
+        this.diagnostics.error(DiagnosticErrors.INVALID_ATTRIBUTE_ARGUMENT, use.line, use.column, message);
+    }
+
+    // An 'ensure' of the same function names the value 'result' too, so this one gets a name of its own.
+    static unsafe void rename_result(Node* node) {
+        if (node.kind() == NodeKind::IDENTIFIER && (str)node.text() == "result") {
+            node.set_text(Parser.ASSUMED_RESULT);
+            return;
+        }
+        for (Node* child in node.children().items<Node>()) {
+            Parser.rename_result(child);
+        }
+    }
+
+    unsafe PointerList*? take_assumed() {
+        PointerList*? assumed = this.assumed_parameters;
+        this.assumed_parameters = null;
+        return assumed;
+    }
+
+    unsafe Node*? with_assumed(Node*? body, PointerList*? assumed) {
+        if (assumed == null) {
+            return body;
+        }
+        if (body == null) {
+            Node* statement = (Node*)assumed.get(0);
+            this.attribute_error(statement.token, "[Assume] on a parameter needs a function with a body");
+            return null;
+        }
+        return this.prepend(body.token, body, assumed);
+    }
+}

@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- Default arguments of generic parameters: `struct Box<T = i32>`, `i32 sum<config opt = (config)false>(...)`. A default can
+  name the parameters before it, and `sum<(config)false>(1, 2)` takes a cast constant without more parentheses.
+- `[Obsolete("message", version: "0.16")]` and `[Experimental("message")]`: a warning at each use (`E6033`, `E6034`). The
+  version is a `std::util::Version`.
+- `[MustUse("reason")]` on a function or a struct: a warning when the result is dropped (`E6035`).
+- `[Suppress(E6034)]` before a declaration, a statement or an expression hides those warnings there.
+- `[Assume(condition)]` on a parameter, a result or a local variable: checked in debug, known to the compiler and to LLVM.
+- `nameof(x)`: the name of a variable, member, function or type as a `str` constant.
+- `[AllowFallthrough]` before a `switch`: its arms run on into the next one until a `break`.
+- `[Generated]` is reserved for the compiler (`E8007`).
+
+### Changed
+
+- `assume(condition)` tells djinnc itself, not only LLVM: after `assume(x != null)` the pointer is not null. The same goes
+  for a function that assumes its parameter (`Debug.assert(x != null, "...")`, `Assert.is_true`), also from a library, for
+  `likely(...)` and `unlikely(...)`, and after a branch that ends in a `[NoReturn]` call.
+
 ## [0.15.9] - 2026-12-31
 
 ### Added

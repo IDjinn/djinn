@@ -1,0 +1,111 @@
+namespace djinnc;
+
+// Collects what the 'assume' statements of a body say about its parameters. Only the statements every call runs count,
+// and the body may not be checked yet, so parameters are found by name.
+struct PromiseScan {
+    FunctionInfo* info;
+    Node* declaration;
+    // names of locals, which hide a parameter of the same name
+    IdList* shadowed;
+    u32 promised;
+
+    // False when what follows 'node' may not run although the function returns.
+    unsafe bool statement(Node*? node) {
+        if (node == null) {
+            return true;
+        }
+        if (node.kind() == NodeKind::BLOCK) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                if (!this.statement(node.child(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (PromiseScan.may_return(node)) {
+            return false;
+        }
+        if (node.kind() == NodeKind::VAR_DECL) {
+            IdList* shadowed = this.shadowed;
+            shadowed.push(node.name());
+            return true;
+        }
+        if (node.kind() == NodeKind::EXPR_STMT) {
+            Node* expression = node.first()!;
+            if (expression.kind() == NodeKind::INTRINSIC && expression.op() == Intrinsic.ASSUME && !RangeAnalysis.writes(expression)) {
+                this.condition(expression.first()!, true);
+            }
+        }
+        return true;
+    }
+
+    static bool may_return(Node* node) {
+        return RangeAnalysis.contains_kind(node, NodeKind::RETURN) || RangeAnalysis.contains_kind(node, NodeKind::THROW_STMT)
+            || RangeAnalysis.contains_kind(node, NodeKind::TRY_EXPR);
+    }
+
+    unsafe void condition(Node* condition, bool truth) {
+        Node*? inner = PathFacts.inner_condition(condition);
+        if (inner != null) {
+            this.condition(inner, truth != PathFacts.inverts(condition));
+            return;
+        }
+        NodeKind kind = condition.kind();
+        if (kind == NodeKind::IDENTIFIER) {
+            this.promise(condition, truth ? PathFact.HOLDS : PathFact.FAILS);
+            return;
+        }
+        if (kind == NodeKind::UNARY && condition.op_kind() == TokenKind::BANG) {
+            this.condition(condition.first()!, !truth);
+            return;
+        }
+        if (kind != NodeKind::BINARY) {
+            return;
+        }
+        TokenKind op = condition.op_kind();
+        Node* left = condition.first()!;
+        Node* right = condition.second()!;
+        if ((op == TokenKind::AND_AND && truth) || (op == TokenKind::OR_OR && !truth)) {
+            this.condition(left, truth);
+            this.condition(right, truth);
+            return;
+        }
+        if ((op == TokenKind::BANG_EQUAL && truth) || (op == TokenKind::EQUAL_EQUAL && !truth)) {
+            if (right.kind() == NodeKind::NULL_LITERAL) {
+                this.promise(left, PathFact.NOT_NULL);
+            } else if (left.kind() == NodeKind::NULL_LITERAL) {
+                this.promise(right, PathFact.NOT_NULL);
+            }
+        }
+    }
+
+    unsafe bool is_shadowed(u32 name) {
+        IdList* shadowed = this.shadowed;
+        for (mut i32 i = 0; i < shadowed.length; i = i + 1) {
+            if (shadowed.get(i) == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void promise(Node* named, i32 kind) {
+        if (named.kind() != NodeKind::IDENTIFIER || this.is_shadowed(named.name())) {
+            return;
+        }
+        FunctionInfo* info = this.info;
+        Node* declaration = this.declaration;
+        IdList*? types = info.param_types;
+        i32 receiver = info.is_instance ? 1 : 0;
+        for (mut i32 i = 0; i < declaration.count() && i < PathFacts.TRACKED; i = i + 1) {
+            Node* parameter = declaration.child(i)!;
+            // a 'mut' parameter may hold something else than the argument by then
+            if (parameter.name() != named.name() || parameter.flag() || types == null) {
+                continue;
+            }
+            if (kind == PathFact.NOT_NULL || types.get(i + receiver) == Types.bool_type()) {
+                this.promised = this.promised | PathFacts.bit(i, kind);
+            }
+        }
+    }
+}

@@ -88,6 +88,8 @@ With `--strict-externs`, an extern is visible only in the file that declares it 
 ```ebnf
 attributes           = { "[" attribute { "," attribute } "]" } ;
 attribute            = IDENTIFIER [ "(" [ attr_arg { "," attr_arg } ] ")" ] ;
+suppress             = "[" "Suppress" "(" WARNING_CODE { "," WARNING_CODE } [ "," "reason" ":" STRING_LITERAL ] ")" "]" ;   (* E6016 *)
+assume_attribute     = "[" "Assume" "(" expression ")" "]" ;
 attr_arg             = [ IDENTIFIER ( "=" | ":" ) ] ( INTEGER_LITERAL | FLOAT_LITERAL | STRING_LITERAL | "true" | "false" | qualified_name ) ;
 attribute_decl       = "attribute" IDENTIFIER "(" targets ")" ( ";" | "{" { field } "}" ) ;
 ```
@@ -96,6 +98,14 @@ Valid on functions, parameters, fields, structs, enums, unions, interfaces and, 
 `[NoUnroll]`, `[Vectorize]`, `[NoVectorize]`), the statement before a loop. `[Reflect]` drives reflection. An unknown
 attribute name is an error. A named argument is written `name = value` or `name: value`; the fields of an
 `attribute` declaration can have defaults (`i32 index = -1;`), used when a use leaves them out.
+`[Obsolete("message", version: "0.16")]` and `[Experimental]` warn at each use of what they mark (`E6033`, `E6034`), and
+`[MustUse]` at a call whose result is dropped (`E6035`). `[Suppress(...)]` goes before a declaration, a statement or an
+expression and hides those warnings and hints there; before an expression that starts a larger one it covers all of it, and
+before an operand only that operand. It takes no code of an error (`E8005`). `[Generated]` is reserved for the compiler
+(`E8007`).
+`[Assume(condition)]` goes on a parameter, a local variable or a function, where `result` is the returned value: the
+condition is known from there on, as after `assume(condition)`. A debug build checks it (`R10013`), in a release build a
+false one is undefined behavior, and an argument that is known to break it is an error (`E7020`).
 `[ReflectTypeArguments]` on a generic struct reflects the type arguments of each of its instances, and every type they
 reach through fields, variant payloads and type arguments (`std::cli::commands<T>` reads `T` this way).
 On a parameter of a function or a lambda, `[Reflect]` reflects the type of what each call passes, the same way. An
@@ -383,6 +393,9 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | `E6030` (hint) | three or more elements of an array or pointer written one by one right after it is declared | a value that reads the array; indexes that are not `0, 1, 2, ...` |
 | `E6031` (hint) | a `"..."` literal with a line break inside its quotes | `"""` literals |
 | `E6032` (hint) | three or more fields of a new or zeroed struct assigned one by one | from the first value that reads the variable on |
+| `E6033` | a use of something `[Obsolete]` | a use inside what is marked |
+| `E6034` | a use of something `[Experimental]` | a use inside what is marked |
+| `E6035` | a call statement that drops the result of a `[MustUse]` function, or a `[MustUse]` struct | |
 
 ### Native errors (`[NativeError]`)
 
@@ -468,10 +481,11 @@ read at run time); `$inspect` appends generated members to its target.
 ```ebnf
 generic_params       = "<" ( lifetime_param | generic_param ) { "," ( lifetime_param | generic_param ) } ">" ;   (* lifetimes first *)
 lifetime_param       = LIFETIME [ ":" LIFETIME ] ;                     (* "'a : 'b": 'a lives at least as long as 'b *)
-generic_param        = [ type ] IDENTIFIER ;                           (* "i32 N": a constant parameter *)
+generic_param        = [ type ] IDENTIFIER [ "=" generic_arg ] ;       (* "i32 N": a constant parameter; "T = i32": a default *)
 generic_args         = "<" ( LIFETIME | generic_arg ) { "," ( LIFETIME | generic_arg ) } ">" ;
 generic_arg          = type | constant_arg ;
-constant_arg         = INTEGER_LITERAL | "-" INTEGER_LITERAL | CHAR_LITERAL | "true" | "false" | "(" expression ")" ;
+constant_arg         = INTEGER_LITERAL | "-" INTEGER_LITERAL | CHAR_LITERAL | "true" | "false" | "(" expression ")"
+                     | "(" type ")" constant_arg ;                     (* "(config)false" *)
 where_clause         = "where" constraint { ";" "where" constraint } ;
 constraint           = IDENTIFIER ":" bound { "," bound } | LIFETIME ":" LIFETIME ;
 bound                = type | "new" "(" [ type { "," type } ] ")" ;
@@ -483,6 +497,10 @@ the arguments or the expected type when omitted: from `T`, `T*`, `Box<T>`, `T?` 
 one explicit argument per parameter (`E3004`). `impl Box<T> { ... }` names its own parameters: distinct names, not types
 (`E3006`; there is no impl for one set of arguments). A `where` bound names an interface (`E3007`). A member cannot be
 `void` (`E3048`) or hold its own type by value (`E4003`), in a generic instance too.
+
+A parameter with a default can be left out: `Box` is `Box<i32>` for `struct Box<T = i32>`. A call infers it first and
+uses the default for what the arguments do not say. A default can name the parameters before it (`<T, U = T>`), and a
+parameter after it needs a default too, unless a call infers it. A parameter of an interface has no default (`E3082`).
 
 A type parameter is built by value with `T(args)` (the constructor of the type argument, found when the generic is
 instantiated; `new T(args)` still gives `T*`), and a generic struct infers its type arguments from its constructor:
@@ -652,7 +670,7 @@ expression_stmt      = expression ";" ;
 ```
 
 Range bounds: the start is inclusive unless the bracket is `(`; the end is inclusive with `..=` or `]`, exclusive with `..`
-or `)`. `for (0..5) { }` repeats without a variable. The `switch` statement has no fallthrough, except that a `case`/`default` label with no statements shares the body of the arm after it (`case 1: case 2: body`); `break` leaves it. Its value is an integer, a payload-less enum, a `str` or a `string`; text labels have the same type as the value and are tested in order with `operator ==`.
+or `)`. `for (0..5) { }` repeats without a variable. The `switch` statement has no fallthrough, except that a `case`/`default` label with no statements shares the body of the arm after it (`case 1: case 2: body`); `break` leaves it. `[AllowFallthrough]` before the `switch` makes every arm run on into the next one until a `break`. Its value is an integer, a payload-less enum, a `str` or a `string`; text labels have the same type as the value and are tested in order with `operator ==`.
 
 ### Expressions
 
@@ -694,6 +712,7 @@ brace_initializer    = [ type ] "{" [ init_element { "," init_element } ] "}" ;
 init_element         = [ "." IDENTIFIER "=" ] expression ;
 new_expression       = "new" type [ "(" [ arg_list ] ")" | brace_initializer ] ;
 type_expression      = IDENTIFIER [ generic_args ] "::" IDENTIFIER [ "(" [ arg_list ] ")" ] ;
+nameof_expr          = "nameof" "(" ( expression | type ) ")" ;   (* the last name written, a str constant; nothing is evaluated *)
 intrinsic_call       = ( "sizeof" | "alignof" | "typeof" | "likely" | "unlikely" | "expect" | "prefetch" | "bounds_check" | "compiler_barrier" | "value_barrier" ) "(" arg_list ")"
                      | "type_trait" "(" type "," IDENTIFIER ")" | "same_type" "(" type "," type ")" ;
 arg_list             = argument { "," argument } ;
