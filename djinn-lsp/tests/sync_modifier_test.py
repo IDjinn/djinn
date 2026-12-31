@@ -48,7 +48,7 @@ def flatten(symbols):
 
 
 client = Client(exe)
-client.request("initialize", {"processId": None, "rootUri": uri_of(root), "capabilities": {}, "initializationOptions": {"runtimeDir": os.path.abspath(runtime), "checkOnChange": False}})
+started = client.request("initialize", {"processId": None, "rootUri": uri_of(root), "capabilities": {}, "initializationOptions": {"runtimeDir": os.path.abspath(runtime), "checkOnChange": False}})
 uri = uri_of(os.path.join(root, "src", "sync_modifier_probe.djinn"))
 client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "djinn", "version": 1, "text": SOURCE}})
 names = {s["name"] for s in flatten(client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}))}
@@ -57,6 +57,18 @@ check("a task function is declared by its name", "forwarded" in names, names)
 check("a sync method is declared by its name", "flush" in names, names)
 check("a method may be named sync", "sync" in names, names)
 check("the return type of a sync function is not a symbol", "i32" not in names, names)
+legend = started["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
+data = client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"]
+lines = SOURCE.split("\n")
+painted = []
+line = character = 0
+for i in range(0, len(data), 5):
+    dl, ds, length, kind, _ = data[i:i + 5]
+    line += dl
+    character = ds if dl else character + ds
+    painted.append((lines[line][character:character + length], lines[line].strip(), legend[kind]))
+# no token of its own: the grammar colors the wait as it colors 'await'
+check("'.sync' is left to the grammar", not [p for p in painted if p[0] == "sync" and p[1] == "forwarded().sync;"], painted)
 client.close()
 print("%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)
