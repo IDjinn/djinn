@@ -2,8 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- `arena.create(value)`, `pool.create(value)` and `allocator.create(value)` move a value into their memory and return its
+  `owner<T>`, which gives the memory back to where it came from. It cannot outlive the arena or pool (`E5006`), nor be
+  used or disposed after that was moved or, with `mutable-this`, reset (`E5003`).
+
+### Changed
+
+- **Breaking:** building an `owner<T>` or a `shared<T>` field by field needs `unsafe` (`E3052`): `{ .pointer = a.pointer }`
+  made a second owner that freed the same memory (#397).
+- **Breaking:** a value replaced through a pointer in safe code (`cell.held = x` with a `Cell* cell`, `*p = x`) is disposed
+  first; it leaked. In `unsafe` code nothing is disposed, as before: write there what fills in raw memory.
+- `owner<T>` takes two pointers instead of one.
+
 ### Fixed
 
+- `[UnsafeFields]` had no effect on a generic struct.
+- What a generic of a library lends is read from its body. With `std.djlib` the borrow checker accepted pointers into a
+  `shared<T>` that the std compiled from source rejects, so `--sanitize` changed which programs compile.
+- Disposing an `owner<T>` or a `shared<T>` that is still zero read a null pointer.
+- `alignof` ignored the `[Align(n)]` of a struct.
 - The `djinnc_parser` fuzz target reset the compiler state after each input but not the list of `[Suppress]` warning scopes,
   so the next input read freed memory and the fuzzer reported false SEGVs.
 - A `uow` whose `writes(...)` place has no variable at its root (`writes(9)`) crashed the compiler with a null pointer panic;

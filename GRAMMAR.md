@@ -637,7 +637,7 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
   a pointer to another element type (integers of the same width excepted), by a cast or implicitly; the arguments of
   `extern` functions are exempt from the implicit rule. Turning a byte pointer into text (implicitly, by a cast or in an
   interpolation) needs `unsafe` too, and the `data` of `arr<T>`, `str` and `string` is a raw pointer. A `T*` does not start as null in safe code, and
-  the fields of `str`, `string`, `arr`, the std collections and an `[UnsafeFields]` struct are changed or filled in only by
+  the fields of `str`, `string`, `arr`, the std collections, `owner<T>`, `shared<T>` and an `[UnsafeFields]` struct are changed or filled in only by
   their own methods or in `unsafe`. `T?` is `optional<T>` (`T*?` uses the pointer niche), `T[]` is `arr<T>`, `i8[n]` is a stack array (any primitive or struct type: `Point[n]` gives a `Point*`).
 - `[Dereferenceable(n)]` / `[DereferenceableOrNull(n)]` (the first `n` bytes behind a `T*` or `ptr` can be read; the
   second also admits null), `[NoUndef]` and `[NoFree]` go on parameters, and on a function for its result (`NoFree` on a
