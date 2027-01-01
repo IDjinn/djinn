@@ -6,6 +6,8 @@
 
 - The `djinnc_parser` fuzz target reset the compiler state after each input but not the list of `[Suppress]` warning scopes,
   so the next input read freed memory and the fuzzer reported false SEGVs.
+- A `uow` whose `writes(...)` place has no variable at its root (`writes(9)`) crashed the compiler with a null pointer panic;
+  the access check now reports its error.
 
 ## [0.15.11] - 2026-12-31
 
