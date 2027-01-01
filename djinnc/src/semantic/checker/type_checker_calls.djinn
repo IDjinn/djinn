@@ -156,7 +156,7 @@ impl TypeChecker {
         }
         message.append("', '");
         mut i32 base_length = 0;
-        while (candidate.name[base_length] != 0 && candidate.name[base_length] != 36) {
+        while (candidate.name[base_length] != 0 && (char)candidate.name[base_length] != '$') {
             base_length = base_length + 1;
         }
         message.append_slice(candidate.name, base_length);
@@ -278,8 +278,8 @@ impl TypeChecker {
         SymbolTable* symbols = this.symbols;
         mut FunctionInfo*? other = head;
         while (other != null) {
-            if (other.is_extern && other.const_kind == 1 && chosen.const_kind == 0 && symbols.same_extern_declaration(chosen, other)) {
-                chosen.const_kind = 1;
+            if (other.is_extern && other.const_kind == ConstKind::CONSTEXPR && chosen.const_kind == ConstKind::RUNTIME && symbols.same_extern_declaration(chosen, other)) {
+                chosen.const_kind = ConstKind::CONSTEXPR;
             }
             other = other.overload;
         }
@@ -531,7 +531,7 @@ impl TypeChecker {
             message.append("' constructor");
         } else {
             mut i32 length = 0;
-            while (callee.name[length] != 0 && callee.name[length] != 36) {
+            while (callee.name[length] != 0 && (char)callee.name[length] != '$') {
                 length = length + 1;
             }
             message.append_char('\'');
@@ -609,11 +609,11 @@ impl TypeChecker {
     bool mark_text_conversion(Node* value, u32 passed, u32 wanted) {
         if (this.is_byte_pointer(wanted) && value.kind() != NodeKind::NULL_LITERAL) {
             if (passed == this.core_type("str")) {
-                value.set_text_conversion(3);
+                value.set_text_conversion(TextConversion::STR_TO_POINTER);
                 return true;
             }
             if (passed == this.core_type("string")) {
-                value.set_text_conversion(4);
+                value.set_text_conversion(TextConversion::STRING_TO_POINTER);
                 return true;
             }
         }
@@ -623,12 +623,12 @@ impl TypeChecker {
         }
         if (wanted == this.core_type("str")) {
             this.require_unsafe_text(value);
-            value.set_text_conversion(1);
+            value.set_text_conversion(TextConversion::POINTER_TO_STR);
             return true;
         }
         if (wanted == this.core_type("string")) {
             this.require_unsafe_text(value);
-            value.set_text_conversion(2);
+            value.set_text_conversion(TextConversion::POINTER_TO_STRING);
             return true;
         }
         return false;
@@ -654,15 +654,15 @@ impl TypeChecker {
     // Whether the expression names memory that outlives it, rather than a copy.
     bool stays_in_memory(Node* node) {
         NodeKind kind = node.kind();
-        i32 symbol = node.symbol_kind();
+        SymbolKind symbol = node.symbol_kind();
         if (kind == NodeKind::IDENTIFIER) {
-            return symbol == SymbolKind.LOCAL || symbol == SymbolKind.IMPLICIT_FIELD;
+            return symbol == SymbolKind::LOCAL || symbol == SymbolKind::IMPLICIT_FIELD;
         }
         if (kind == NodeKind::UNARY) {
             return node.op_kind() == TokenKind::STAR;
         }
-        bool member = kind == NodeKind::FIELD_ACCESS && symbol == SymbolKind.FIELD;
-        bool element = kind == NodeKind::INDEX && symbol != SymbolKind.INDEX_GET && symbol != SymbolKind.STACK_ARRAY;
+        bool member = kind == NodeKind::FIELD_ACCESS && symbol == SymbolKind::FIELD;
+        bool element = kind == NodeKind::INDEX && symbol != SymbolKind::INDEX_GET && symbol != SymbolKind::STACK_ARRAY;
         if (!member && !element) {
             return false;
         }
@@ -792,12 +792,12 @@ impl TypeChecker {
         return owner != null && owner.node != null && (Attributes.has(owner.node, "intrinsic") || Attributes.has(owner.node, "no_mangle"));
     }
 
-    // 2 for a struct declared in extern "JS", 4 for extern "C", 0 otherwise.
+    // StructModifier.EXTERN_JS or EXTERN_C for a struct declared in such a block, 0 otherwise.
     i32 extern_kind_of(StructInfo*? owner) {
         if (owner == null || owner.node == null || owner.node!.kind() != NodeKind::STRUCT_DECL) {
             return 0;
         }
-        return owner.node!.op() & 6;
+        return owner.node!.op() & StructModifier.EXTERN;
     }
 
     void check_abstract_call(Node*? callee, FunctionInfo* info) {
@@ -805,13 +805,13 @@ impl TypeChecker {
             return;
         }
         i32 kind = this.extern_kind_of(info.owner);
-        if (kind == 2) {
+        if (kind == StructModifier.EXTERN_JS) {
             if (!Target.is_web()) {
                 this.error_code(callee!, DiagnosticErrors.ABSTRACT_CALL, "an extern \"JS\" binding is only available with --target web");
             }
             return;
         }
-        if (kind == 4) {
+        if (kind == StructModifier.EXTERN_C) {
             if (Target.is_web()) {
                 this.error_code(callee!, DiagnosticErrors.ABSTRACT_CALL, "an extern \"C\" binding is not available with --target web");
             }
@@ -827,10 +827,10 @@ impl TypeChecker {
     }
 
     void check_abstract_instantiation(Node*? at, StructInfo* owner) {
-        if (owner.node == null || owner.node!.kind() != NodeKind::STRUCT_DECL || (owner.node!.op() & 7) == 0 || this.provided_by_core(owner)) {
+        if (owner.node == null || owner.node!.kind() != NodeKind::STRUCT_DECL || (owner.node!.op() & StructModifier.WITHOUT_BODIES) == 0 || this.provided_by_core(owner)) {
             return;
         }
-        if ((owner.node!.op() & 6) != 0) {
+        if ((owner.node!.op() & StructModifier.EXTERN) != 0) {
             this.error_code(at!, DiagnosticErrors.ABSTRACT_INSTANTIATION, "an extern struct cannot be instantiated; a value comes from a binding that returns it");
             return;
         }
@@ -854,7 +854,7 @@ impl TypeChecker {
         StructInfo* owner = symbols.struct_at(Types.struct_index(type));
         this.check_abstract_instantiation(node, owner);
         FunctionInfo*? constructor = this.check_constructor_arguments(node, owner);
-        callee.set_symbol(SymbolKind.CONSTRUCTOR, (ptr)constructor);
+        callee.set_symbol(SymbolKind::CONSTRUCTOR, (ptr)constructor);
         return type;
     }
 
@@ -867,7 +867,7 @@ impl TypeChecker {
         StructInfo* owner = symbols.struct_at(Types.struct_index(type));
         this.check_abstract_instantiation(node, owner);
         FunctionInfo*? constructor = this.check_constructor_arguments(node, owner);
-        node.set_symbol(SymbolKind.CONSTRUCTOR, (ptr)constructor);
+        node.set_symbol(SymbolKind::CONSTRUCTOR, (ptr)constructor);
         return Types.pointer_to(type);
     }
 
@@ -903,7 +903,7 @@ impl TypeChecker {
         if (symbols.find_constant(owner, Ast.intern_base_name("Unknown", 7)) == null) {
             this.error_code(node, DiagnosticErrors.UNKNOWN_VARIANT, "parseValue returns the 'Unknown' variant for a value that matches no variant: declare one");
         }
-        callee.set_symbol(SymbolKind.ENUM_PARSE_VALUE, (ptr)owner);
+        callee.set_symbol(SymbolKind::ENUM_PARSE_VALUE, (ptr)owner);
         return owner.type_id;
     }
 
@@ -915,7 +915,7 @@ impl TypeChecker {
         i32 length = (i32)strlen(text);
         mut i32 split = -1;
         for (mut i32 i = 0; i + 1 < length; i = i + 1) {
-            if (text[i] == 58 && text[i + 1] == 58) {
+            if ((char)text[i] == ':' && (char)text[i + 1] == ':') {
                 split = i;
             }
         }
@@ -1016,7 +1016,7 @@ impl TypeChecker {
                     Node* payload = variant.child(a)!;
                     this.check_payload(node.child(a)!, payload.value_type(), returned);
                 }
-                callee.set_symbol(SymbolKind.CONSTANT, (ptr)variant);
+                callee.set_symbol(SymbolKind::CONSTANT, (ptr)variant);
                 return variant.value_type();
             }
             if (callee.flag() && callee.type() != null) {
@@ -1062,7 +1062,7 @@ impl TypeChecker {
                     return Types.i32_type();
                 }
             }
-            callee.set_symbol(SymbolKind.FUNCTION, (ptr)info);
+            callee.set_symbol(SymbolKind::FUNCTION, (ptr)info);
         } else if (callee.kind() == NodeKind::FIELD_ACCESS) {
             Node* base = callee.first()!;
             if (this.ambiguous_type_name(base)) {
@@ -1074,7 +1074,7 @@ impl TypeChecker {
                 if (owner == null) {
                     owner = this.named_struct(base);
                 }
-                base.set_symbol(SymbolKind.STRUCT_NAME, (ptr)owner);
+                base.set_symbol(SymbolKind::STRUCT_NAME, (ptr)owner);
                 info = symbols.find_method(owner, callee.name());
                 if (info == null && owner != null && owner.is_enum && !owner.has_payload && !owner.is_template
                     && callee.name() == Ast.intern_base_name("parseValue", 10)) {
@@ -1100,7 +1100,7 @@ impl TypeChecker {
                         return Types.i32_type();
                     }
                 }
-                callee.set_symbol(SymbolKind.STATIC_METHOD, (ptr)info);
+                callee.set_symbol(SymbolKind::STATIC_METHOD, (ptr)info);
             } else {
                 if (base.kind() == NodeKind::ARRAY_LITERAL && node.count() == 1 && callee.name() == Ast.intern_base_name("contains", 8)) {
                     this.literal_element_hint = this.searched_element(base, node.child(0)!);
@@ -1115,17 +1115,17 @@ impl TypeChecker {
                 }
                 if (info == null && owner.is_enum && !owner.has_payload && node.count() == 0
                     && callee.name() == Ast.intern_base_name("getValue", 8)) {
-                    callee.set_symbol(SymbolKind.ENUM_VALUE, null);
+                    callee.set_symbol(SymbolKind::ENUM_VALUE, null);
                     return Types.i32_type();
                 }
                 if (info == null && owner.is_enum && !owner.has_payload && node.count() == 0
                     && callee.name() == Ast.intern_base_name("hash", 4)) {
-                    callee.set_symbol(SymbolKind.ENUM_VALUE, null);
+                    callee.set_symbol(SymbolKind::ENUM_VALUE, null);
                     return Types.integer(64, false);
                 }
                 if (info == null && owner.is_primitive && Types.is_float(owner.type_id)) {
-                    i32 builtin = FloatBuiltin.lookup(callee.text());
-                    if (builtin != FloatBuiltin.NONE) {
+                    FloatBuiltin builtin = FloatBuiltin.lookup(callee.text());
+                    if (builtin != FloatBuiltin::NONE) {
                         return this.check_float_builtin(node, callee, Types.base_of(owner.type_id), builtin);
                     }
                 }
@@ -1149,7 +1149,7 @@ impl TypeChecker {
                 if (info != null && callee.name() == Ast.intern_base_name("disposable", 10) && node.count() == 0) {
                     this.error_code(callee, DiagnosticErrors.EXPLICIT_DISPOSE, "disposable() is run by the compiler at end of scope and by the field drop glue, an explicit call frees twice");
                 }
-                callee.set_symbol(SymbolKind.INSTANCE_METHOD, (ptr)info);
+                callee.set_symbol(SymbolKind::INSTANCE_METHOD, (ptr)info);
                 offset = 1;
             }
         } else {
@@ -1226,7 +1226,7 @@ impl TypeChecker {
             return this.task_of(info.return_type, this.result_mode(info), this.error_of(info), node);
         }
         bool handled_here = info.has_throws && this.try_target == node;
-        if (info.const_kind != 0 && !info.is_instance && !info.is_template && !handled_here) {
+        if (info.const_kind != ConstKind::RUNTIME && !info.is_instance && !info.is_template && !handled_here) {
             this.fold_call(node, info);
         }
         return info.return_type;
@@ -1275,7 +1275,7 @@ impl TypeChecker {
         ptr<i8> path = Strings.duplicate(call.file_name(), strlen(call.file_name()));
         i32 length = strlen(path);
         for (mut i32 i = 0; i < length; i = i + 1) {
-            if (path[i] == 92) {
+            if ((char)path[i] == '\\') {
                 path[i] = 47;
             }
         }

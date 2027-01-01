@@ -29,7 +29,7 @@ struct ConstEval {
     ptr<i64> highs;
     ptr<f64> floats;
     ptr<i32> shapes;
-    ptr<i32> struct_cache;
+    ptr<StructUse> struct_cache;
     ptr<i64> block_base;
     ptr<i64> block_size;
     ptr<i64> block_live;
@@ -62,18 +62,18 @@ struct ConstEval {
         ConstEval* evaluator = (ConstEval*)arena.zalloc(sizeof(ConstEval), 8);
         evaluator.checker = checker;
         evaluator.shapes = (ptr<i32>)arena.zalloc((u64)ConstEval.SHAPE_CAPACITY * 4, 4);
-        evaluator.struct_cache = (ptr<i32>)arena.zalloc((u64)ConstEval.SHAPE_CAPACITY * 4, 4);
+        evaluator.struct_cache = (ptr<StructUse>)arena.zalloc((u64)ConstEval.SHAPE_CAPACITY * 4, 4);
         return evaluator;
     }
 
-    public static i32 kind_of(i32 op) {
-        if ((op & 4) != 0) {
-            return 2;
+    public static ConstKind kind_of(i32 op) {
+        if ((op & FunctionModifier.CONSTEVAL) != 0) {
+            return ConstKind::CONSTEVAL;
         }
-        if ((op & 2) != 0) {
-            return 1;
+        if ((op & FunctionModifier.CONSTEXPR) != 0) {
+            return ConstKind::CONSTEXPR;
         }
-        return 0;
+        return ConstKind::RUNTIME;
     }
 
     void ensure_storage() {
@@ -449,19 +449,19 @@ struct ConstEval {
             case NodeKind::FIELD_ACCESS: return this.eval_member(node);
             case NodeKind::STRUCT_INIT: return this.eval_struct_init(node);
         }
-        if (kind == NodeKind::INTRINSIC && node.op() == Intrinsic.FLOAT_BITS) {
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::FLOAT_BITS) {
             return this.eval_float_bits(node);
         }
-        if (kind == NodeKind::INTRINSIC && node.op() == Intrinsic.SIZEOF) {
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::SIZEOF) {
             return this.eval_sizeof(node);
         }
-        if (kind == NodeKind::INTRINSIC && node.op() == Intrinsic.ALIGNOF) {
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::ALIGNOF) {
             return this.eval_alignof(node);
         }
-        if (kind == NodeKind::INTRINSIC && (node.op() == Intrinsic.LIKELY || node.op() == Intrinsic.UNLIKELY)) {
+        if (kind == NodeKind::INTRINSIC && (node.intrinsic() == Intrinsic::LIKELY || node.intrinsic() == Intrinsic::UNLIKELY)) {
             return this.eval_condition(node.first()!);
         }
-        if (kind == NodeKind::INTRINSIC && node.op() == Intrinsic.ASSUME) {
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::ASSUME) {
             if (!this.eval_condition(node.first()!)) {
                 return false;
             }
@@ -470,8 +470,8 @@ struct ConstEval {
             }
             return true;
         }
-        if (kind == NodeKind::INTRINSIC && node.op() == Intrinsic.CONTRACT) {
-            if ((node.int_value() >> 4) == ContractMode.IGNORE) {
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::CONTRACT) {
+            if (node.contract_mode() == ContractMode::IGNORE) {
                 return true;
             }
             if (!this.eval_condition(node.first()!)) {
@@ -482,7 +482,7 @@ struct ConstEval {
             }
             return true;
         }
-        if (kind == NodeKind::INTRINSIC && (node.op() == Intrinsic.UNREACHABLE || node.op() == Intrinsic.DEBUGTRAP)) {
+        if (kind == NodeKind::INTRINSIC && (node.intrinsic() == Intrinsic::UNREACHABLE || node.intrinsic() == Intrinsic::DEBUGTRAP)) {
             return this.fail(node, "execution reached a trap or unreachable code");
         }
         return this.fail(node, "expression cannot be evaluated at compile time");
@@ -550,10 +550,10 @@ struct ConstEval {
     }
 
     unsafe bool eval_identifier(Node*? node) {
-        i32 symbol_kind = node!.symbol_kind();
-        if (symbol_kind == SymbolKind.LOCAL) {
+        SymbolKind symbol_kind = node!.symbol_kind();
+        if (symbol_kind == SymbolKind::LOCAL) {
             LocalVariable* variable = (LocalVariable*)node!.symbol();
-            if (variable.const_state == 2) {
+            if (variable.const_state == ConstState::SCALAR) {
                 this.load_constant(variable);
                 return true;
             }
@@ -563,20 +563,20 @@ struct ConstEval {
             }
             return this.fail(node!, "variable is not a compile-time constant");
         }
-        if (symbol_kind == SymbolKind.GLOBAL) {
+        if (symbol_kind == SymbolKind::GLOBAL) {
             LocalVariable* variable = (LocalVariable*)node!.symbol();
-            if (variable.const_state == 0 && variable.node != null) {
+            if (variable.const_state == ConstState::UNCHECKED && variable.node != null) {
                 Node*? declaration = variable.node;
-                if (declaration!.op() != 0) {
+                if (declaration!.is_constant()) {
                     TypeChecker* checker = this.checker;
                     checker.ensure_global(variable);
                 }
             }
-            if (variable.const_state == 2) {
+            if (variable.const_state == ConstState::SCALAR) {
                 this.load_constant(variable);
                 return true;
             }
-            if (variable.const_state == 1) {
+            if (variable.const_state == ConstState::EVALUATING) {
                 return this.fail(node!, "constant depends on itself");
             }
             return this.fail(node!, "global is not a compile-time constant");
@@ -585,13 +585,13 @@ struct ConstEval {
     }
 
     unsafe bool eval_member(Node* node) {
-        if (node.symbol_kind() == SymbolKind.FIELD) {
+        if (node.symbol_kind() == SymbolKind::FIELD) {
             if ((this.shape_of(node.first()!.value_type()) & ConstEval.STRUCT) != 0) {
                 return this.eval_struct_field(node);
             }
             return this.eval_text_length(node);
         }
-        if (node.symbol_kind() != SymbolKind.CONSTANT) {
+        if (node.symbol_kind() != SymbolKind::CONSTANT) {
             return this.fail(node, "field access cannot be evaluated at compile time");
         }
         Node* constant = (Node*)node.symbol();
@@ -707,7 +707,7 @@ struct ConstEval {
     unsafe bool eval_unary(Node* node) {
         TokenKind op = node.op_kind();
         Node* operand = node.first()!;
-        if (node.symbol_kind() == SymbolKind.OPERATOR) {
+        if (node.symbol_kind() == SymbolKind::OPERATOR) {
             return this.eval_operator(node, false);
         }
         switch (op) {
@@ -780,10 +780,10 @@ struct ConstEval {
 
     unsafe bool eval_binary(Node* node) {
         TokenKind op = node.op_kind();
-        i32 operator_kind = node.symbol_kind();
+        SymbolKind operator_kind = node.symbol_kind();
         bool text_operands = ((this.shape_of(node.first()!.value_type()) | this.shape_of(node.second()!.value_type())) & (ConstEval.STRING | ConstEval.TEXT)) != 0;
-        if (!text_operands && (operator_kind == SymbolKind.OPERATOR || operator_kind == SymbolKind.NEGATED_OPERATOR)) {
-            return this.eval_operator(node, operator_kind == SymbolKind.NEGATED_OPERATOR);
+        if (!text_operands && (operator_kind == SymbolKind::OPERATOR || operator_kind == SymbolKind::NEGATED_OPERATOR)) {
+            return this.eval_operator(node, operator_kind == SymbolKind::NEGATED_OPERATOR);
         }
         Node* left = node.first()!;
         Node* right = node.second()!;
@@ -1100,11 +1100,11 @@ struct ConstEval {
 
     unsafe bool eval_count(Node* node) {
         Node* target = node.first()!;
-        if (target.kind() != NodeKind::IDENTIFIER || target.symbol_kind() != SymbolKind.LOCAL) {
+        if (target.kind() != NodeKind::IDENTIFIER || target.symbol_kind() != SymbolKind::LOCAL) {
             return this.fail(node, "only local variables can be changed at compile time");
         }
         LocalVariable* variable = (LocalVariable*)target.symbol();
-        if (!this.in_frame || variable.eval_slot == 0 || variable.const_state == 2) {
+        if (!this.in_frame || variable.eval_slot == 0 || variable.const_state == ConstState::SCALAR) {
             return this.fail(node, "variable cannot be assigned at compile time");
         }
         i32 shape = this.shape_of(variable.type);
@@ -1144,7 +1144,7 @@ struct ConstEval {
     unsafe bool eval_assign(Node* node) {
         Node* target = node.first()!;
         NodeKind target_kind = target.kind();
-        if (target_kind == NodeKind::FIELD_ACCESS && target.symbol_kind() == SymbolKind.FIELD) {
+        if (target_kind == NodeKind::FIELD_ACCESS && target.symbol_kind() == SymbolKind::FIELD) {
             return this.eval_field_store(node, target, node.second()!);
         }
         if (target_kind == NodeKind::INDEX) {
@@ -1153,11 +1153,11 @@ struct ConstEval {
         if (target_kind == NodeKind::UNARY && target.op_kind() == TokenKind::STAR) {
             return this.eval_pointer_store(node, target, node.second()!);
         }
-        if (target_kind != NodeKind::IDENTIFIER || target.symbol_kind() != SymbolKind.LOCAL) {
+        if (target_kind != NodeKind::IDENTIFIER || target.symbol_kind() != SymbolKind::LOCAL) {
             return this.fail(node, "only local variables, fields and pointer targets can be assigned at compile time");
         }
         LocalVariable* variable = (LocalVariable*)target.symbol();
-        if (!this.in_frame || variable.eval_slot == 0 || variable.const_state == 2) {
+        if (!this.in_frame || variable.eval_slot == 0 || variable.const_state == ConstState::SCALAR) {
             return this.fail(node, "variable cannot be assigned at compile time");
         }
         Node* value = node.second()!;
@@ -1176,10 +1176,10 @@ struct ConstEval {
             return true;
         }
         TypeChecker* checker = this.checker;
-        if (info.check_state == 0) {
+        if (info.check_state == CheckProgress::UNCHECKED) {
             checker.ensure_checked(info);
         }
-        if (info.check_state != 2) {
+        if (info.check_state != CheckProgress::CHECKED) {
             return this.fail(at, "function is still being checked");
         }
         Node*? declaration = info.node;
@@ -1235,8 +1235,8 @@ struct ConstEval {
     }
 
     bool eval_float_builtin(Node* node, Node* callee) {
-        i32 builtin = (i32)(u64)callee.symbol();
-        if (builtin == FloatBuiltin.FMA || node.count() != 1) {
+        FloatBuiltin builtin = (FloatBuiltin)(i32)(u64)callee.symbol();
+        if (builtin == FloatBuiltin::FMA || node.count() != 1) {
             return this.fail(node, "this floating-point operation cannot be evaluated at compile time");
         }
         i32 shape = this.shape_of(node.value_type());
@@ -1315,7 +1315,7 @@ struct ConstEval {
 
     bool eval_libm(Node*? node, ptr<i8> name, FunctionInfo* info) {
         i32 arity = node!.count();
-        if (info.node == null || info.const_kind == 0) {
+        if (info.node == null || info.const_kind == ConstKind::RUNTIME) {
             return this.fail(node!, "call to a function that is not constexpr or consteval");
         }
         if (arity < 1 || arity > 2 || !this.takes_and_returns_f64(info, arity)) {
@@ -1346,12 +1346,12 @@ struct ConstEval {
 
     unsafe bool eval_call(Node* node) {
         Node* callee = node.first()!;
-        i32 symbol_kind = callee.symbol_kind();
-        if (symbol_kind == SymbolKind.FLOAT_BUILTIN) {
+        SymbolKind symbol_kind = callee.symbol_kind();
+        if (symbol_kind == SymbolKind::FLOAT_BUILTIN) {
             return this.eval_float_builtin(node, callee);
         }
-        bool constructing = symbol_kind == SymbolKind.CONSTRUCTOR;
-        if (!constructing && symbol_kind != SymbolKind.FUNCTION && symbol_kind != SymbolKind.STATIC_METHOD && symbol_kind != SymbolKind.INSTANCE_METHOD) {
+        bool constructing = symbol_kind == SymbolKind::CONSTRUCTOR;
+        if (!constructing && symbol_kind != SymbolKind::FUNCTION && symbol_kind != SymbolKind::STATIC_METHOD && symbol_kind != SymbolKind::INSTANCE_METHOD) {
             return this.fail(node, "only calls to constexpr functions can be evaluated");
         }
         FunctionInfo*? info = (FunctionInfo*?)callee.symbol();
@@ -1381,10 +1381,10 @@ struct ConstEval {
             }
             return this.eval_libm(node, external, info);
         }
-        if (info == null || info.const_kind == 0) {
+        if (info == null || info.const_kind == ConstKind::RUNTIME) {
             return this.fail(node, "call to a function that is not constexpr or consteval");
         }
-        if (symbol_kind == SymbolKind.INSTANCE_METHOD && node.count() == 1 && LoweringPass.is_membership(info, callee)) {
+        if (symbol_kind == SymbolKind::INSTANCE_METHOD && node.count() == 1 && LoweringPass.is_membership(info, callee)) {
             Node*? table = LoweringPass.membership_table(callee.first()!);
             if (table != null) {
                 return this.eval_membership(node.child(0)!, table);
@@ -1393,8 +1393,8 @@ struct ConstEval {
         if (this.is_text_hash(node, callee, info)) {
             return this.eval_text_hash(callee.first());
         }
-        bool scalar_receiver = info.is_instance && symbol_kind == SymbolKind.INSTANCE_METHOD && (this.shape_of(callee.first()!.value_type()) & ConstEval.NUMERIC) != 0;
-        bool struct_receiver = info.is_instance && symbol_kind == SymbolKind.INSTANCE_METHOD && (this.shape_of(callee.first()!.value_type()) & ConstEval.STRUCT) != 0;
+        bool scalar_receiver = info.is_instance && symbol_kind == SymbolKind::INSTANCE_METHOD && (this.shape_of(callee.first()!.value_type()) & ConstEval.NUMERIC) != 0;
+        bool struct_receiver = info.is_instance && symbol_kind == SymbolKind::INSTANCE_METHOD && (this.shape_of(callee.first()!.value_type()) & ConstEval.STRUCT) != 0;
         bool has_receiver = scalar_receiver || struct_receiver || constructing;
         if ((info.is_instance && !has_receiver) || info.is_async || info.is_extern || info.is_variadic || info.is_template) {
             return this.fail(node, "this function cannot be evaluated at compile time");
@@ -1477,14 +1477,14 @@ struct ConstEval {
         this.return_shape = callee_return;
         this.depth = this.depth + 1;
         this.trace_names[this.depth] = info.name;
-        i32 status = this.exec(declaration!.first()!);
+        EvalStatus status = this.exec(declaration!.first()!);
         this.depth = this.depth - 1;
         this.base = saved_base;
         this.in_frame = saved_frame;
         this.return_shape = saved_return;
         this.top = frame_base;
 
-        if (status == EvalStatus.FAILED) {
+        if (status == EvalStatus::FAILED) {
             return false;
         }
         if (constructing) {
@@ -1492,13 +1492,13 @@ struct ConstEval {
             this.rf = 0.0;
             return true;
         }
-        if (status != EvalStatus.RETURN && !Types.is_void(info.return_type)) {
+        if (status != EvalStatus::RETURN && !Types.is_void(info.return_type)) {
             return this.fail(node, "function ended without returning a value");
         }
         return true;
     }
 
-    i32 exec(Node* node) {
+    EvalStatus exec(Node* node) {
         return switch node.kind() {
             BLOCK -> this.exec_block(node),
             EXPR_STMT -> this.exec_expression_statement(node),
@@ -1508,72 +1508,72 @@ struct ConstEval {
             WHILE -> this.exec_loop(node),
             DO_WHILE -> this.exec_loop(node),
             FOR -> this.exec_loop(node),
-            BREAK -> EvalStatus.BREAK,
-            CONTINUE -> EvalStatus.CONTINUE,
+            BREAK -> EvalStatus::BREAK,
+            CONTINUE -> EvalStatus::CONTINUE,
             SWITCH -> this.exec_switch(node),
             _ -> this.exec_unsupported(node)
         };
     }
 
-    i32 exec_block(Node* node) {
-        mut i32 status = EvalStatus.NORMAL;
+    EvalStatus exec_block(Node* node) {
+        mut EvalStatus status = EvalStatus::NORMAL;
         mut i32 reached = 0;
-        for (mut i32 i = 0; i < node.count() && status == EvalStatus.NORMAL; i = i + 1) {
+        for (mut i32 i = 0; i < node.count() && status == EvalStatus::NORMAL; i = i + 1) {
             status = this.exec(node.child(i)!);
             reached = i;
-            if (status == EvalStatus.NORMAL) {
+            if (status == EvalStatus::NORMAL) {
                 reached = i + 1;
             }
         }
-        if (status == EvalStatus.FAILED) {
+        if (status == EvalStatus::FAILED) {
             return status;
         }
         if (!this.dispose_scope(node, reached)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         return status;
     }
 
-    i32 exec_expression_statement(Node* node) {
+    EvalStatus exec_expression_statement(Node* node) {
         if (!this.tick(node)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         if (this.eval(node.first()!)) {
-            return EvalStatus.NORMAL;
+            return EvalStatus::NORMAL;
         }
-        return EvalStatus.FAILED;
+        return EvalStatus::FAILED;
     }
 
-    i32 exec_return(Node* node) {
+    EvalStatus exec_return(Node* node) {
         if (node.first() != null) {
             Node* value = node.first()!;
             if (!this.eval(value)) {
-                return EvalStatus.FAILED;
+                return EvalStatus::FAILED;
             }
             this.convert(this.shape_of(value.value_type()), this.return_shape);
             this.own_value(value, value.value_type());
         }
-        return EvalStatus.RETURN;
+        return EvalStatus::RETURN;
     }
 
-    i32 exec_unsupported(Node* node) {
+    EvalStatus exec_unsupported(Node* node) {
         this.fail(node, "statement cannot be evaluated at compile time");
-        return EvalStatus.FAILED;
+        return EvalStatus::FAILED;
     }
 
-    unsafe i32 exec_declaration(Node* node) {
+    unsafe EvalStatus exec_declaration(Node* node) {
         LocalVariable*? variable = (LocalVariable*?)node.symbol();
         if (variable == null || variable.eval_slot == 0) {
             this.fail(node, "variable cannot be evaluated at compile time");
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
-        if (variable.const_state == 2) {
-            return EvalStatus.NORMAL;
+        if (variable.const_state == ConstState::SCALAR) {
+            return EvalStatus::NORMAL;
         }
         i32 shape = this.shape_of(variable.type);
         if ((shape & ConstEval.SCALAR) == 0) {
             this.fail(node, "variable type cannot be evaluated at compile time");
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         i32 index = this.base + variable.eval_slot - 1;
         Node*? initial = node.first();
@@ -1585,33 +1585,33 @@ struct ConstEval {
             if (fresh != null && !Types.is_pointer(variable.type)) {
                 this.ints[index] = (i64)this.new_struct(fresh);
             }
-            return EvalStatus.NORMAL;
+            return EvalStatus::NORMAL;
         }
         if (!this.eval(initial)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         this.convert(this.shape_of(initial.value_type()), shape);
         this.own_value(initial, variable.type);
         this.store_slot(index);
-        return EvalStatus.NORMAL;
+        return EvalStatus::NORMAL;
     }
 
-    i32 exec_if(Node* node) {
-        i32 mode = node.op();
-        if (mode == 2) {
+    EvalStatus exec_if(Node* node) {
+        IfForm form = node.if_form();
+        if (form == IfForm::KEEPS_THEN) {
             return this.exec(node.second()!);
         }
-        if (mode == 3) {
+        if (form == IfForm::KEEPS_ELSE) {
             if (node.third() != null) {
                 return this.exec(node.third()!);
             }
-            return EvalStatus.NORMAL;
+            return EvalStatus::NORMAL;
         }
         if (!this.tick(node)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         if (!this.eval_condition(node.first()!)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         if (this.ri != 0) {
             return this.exec(node.second()!);
@@ -1619,18 +1619,18 @@ struct ConstEval {
         if (node.third() != null) {
             return this.exec(node.third()!);
         }
-        return EvalStatus.NORMAL;
+        return EvalStatus::NORMAL;
     }
 
-    unsafe i32 exec_loop(Node* node) {
+    unsafe EvalStatus exec_loop(Node* node) {
         NodeKind kind = node.kind();
         mut Node*? condition = node.first();
         mut Node* body = node.second()!;
         mut Node*? step = null;
         if (kind == NodeKind::FOR) {
             if (node.first() != null) {
-                i32 started = this.exec(node.first()!);
-                if (started != EvalStatus.NORMAL) {
+                EvalStatus started = this.exec(node.first()!);
+                if (started != EvalStatus::NORMAL) {
                     return started;
                 }
             }
@@ -1642,31 +1642,31 @@ struct ConstEval {
         mut bool first_pass = kind == NodeKind::DO_WHILE;
         while (true) {
             if (!this.tick(node)) {
-                return EvalStatus.FAILED;
+                return EvalStatus::FAILED;
             }
             if (!first_pass && condition != null) {
                 if (!this.eval_condition(condition)) {
-                    return EvalStatus.FAILED;
+                    return EvalStatus::FAILED;
                 }
                 if (this.ri == 0) {
-                    return EvalStatus.NORMAL;
+                    return EvalStatus::NORMAL;
                 }
             }
             first_pass = false;
-            i32 status = this.exec(body);
-            if (status == EvalStatus.BREAK) {
-                return EvalStatus.NORMAL;
+            EvalStatus status = this.exec(body);
+            if (status == EvalStatus::BREAK) {
+                return EvalStatus::NORMAL;
             }
-            if (status == EvalStatus.RETURN || status == EvalStatus.FAILED) {
+            if (status == EvalStatus::RETURN || status == EvalStatus::FAILED) {
                 return status;
             }
             if (step != null) {
                 if (!this.eval(step)) {
-                    return EvalStatus.FAILED;
+                    return EvalStatus::FAILED;
                 }
             }
         }
-        return EvalStatus.NORMAL;
+        return EvalStatus::NORMAL;
     }
 
     // A 'contains' over constants compares them directly: the elements of a literal receiver are not in any memory.
@@ -1703,12 +1703,12 @@ struct ConstEval {
         return true;
     }
 
-    i32 exec_switch(Node* node) {
+    EvalStatus exec_switch(Node* node) {
         if (!this.tick(node)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         if (!this.eval(node.first()!)) {
-            return EvalStatus.FAILED;
+            return EvalStatus::FAILED;
         }
         i64 subject = this.ri;
         i32 subject_shape = this.shape_of(node.first()!.value_type());
@@ -1722,7 +1722,7 @@ struct ConstEval {
                 fallback = i;
             } else {
                 if (!this.eval(arm.first()!)) {
-                    return EvalStatus.FAILED;
+                    return EvalStatus::FAILED;
                 }
                 mut bool same = this.ri == subject;
                 if (ConstEval.wide(subject_shape)) {
@@ -1742,21 +1742,21 @@ struct ConstEval {
             selected = fallback;
         }
         if (selected < 0) {
-            return EvalStatus.NORMAL;
+            return EvalStatus::NORMAL;
         }
         while (true) {
             Node* chosen = node.child(selected)!;
             for (mut i32 j = 0; j < chosen.count(); j = j + 1) {
-                i32 status = this.exec(chosen.child(j)!);
-                if (status == EvalStatus.BREAK) {
-                    return EvalStatus.NORMAL;
+                EvalStatus status = this.exec(chosen.child(j)!);
+                if (status == EvalStatus::BREAK) {
+                    return EvalStatus::NORMAL;
                 }
-                if (status != EvalStatus.NORMAL) {
+                if (status != EvalStatus::NORMAL) {
                     return status;
                 }
             }
             if (!node.falls_through(selected)) {
-                return EvalStatus.NORMAL;
+                return EvalStatus::NORMAL;
             }
             selected = selected + 1;
         }

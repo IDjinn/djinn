@@ -10,6 +10,8 @@
 - An undeclared type or function that another namespace declares (`string_builder` without `import std::text;`) says
   which one, with a quick fix that adds the `import`.
 - The `naming` hint of the language server has a quick fix: it renames to the suggested name in every file that uses it.
+- `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
+  to the kinds of a `TypeInfo` that already had a name.
 
 ### Fixed
 

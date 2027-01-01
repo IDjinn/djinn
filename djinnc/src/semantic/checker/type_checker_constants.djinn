@@ -91,7 +91,7 @@ impl TypeChecker {
     }
 
     unsafe void check_global(LocalVariable* variable) {
-        if (variable.const_state != 0) {
+        if (variable.const_state != ConstState::UNCHECKED) {
             return;
         }
         this.scope = variable.namespace_id;
@@ -100,13 +100,13 @@ impl TypeChecker {
         scopes.reset_to(0);
         Node*? declaration = variable.node;
         declaration!.set_value_type(variable.type);
-        if (declaration!.op() == 0) {
-            variable.const_state = 3;
+        if (!declaration!.is_constant()) {
+            variable.const_state = ConstState::RUNTIME;
             this.require_value_type(declaration!.first()!, this.check_expression(declaration!.first()!, variable.type), variable.type);
             this.evaluate_global_initializer(variable, declaration!);
             return;
         }
-        variable.const_state = 1;
+        variable.const_state = ConstState::EVALUATING;
         this.require_value_type(declaration!.first()!, this.check_expression(declaration!.first()!, variable.type), variable.type);
         this.evaluate_variable(variable, declaration);
     }
@@ -115,9 +115,9 @@ impl TypeChecker {
         if (node.kind() != NodeKind::CALL) {
             return false;
         }
-        i32 callee = node.first()!.symbol_kind();
-        return callee == SymbolKind.FUNCTION || callee == SymbolKind.STATIC_METHOD || callee == SymbolKind.INSTANCE_METHOD
-            || callee == SymbolKind.CONSTRUCTOR;
+        SymbolKind callee = node.first()!.symbol_kind();
+        return callee == SymbolKind::FUNCTION || callee == SymbolKind::STATIC_METHOD || callee == SymbolKind::INSTANCE_METHOD
+            || callee == SymbolKind::CONSTRUCTOR;
     }
 
     // A global is static data: no code runs before main, so a call, a struct or an array is computed here.
@@ -149,7 +149,7 @@ impl TypeChecker {
     }
 
     public void ensure_checked(FunctionInfo* info) {
-        if (info.check_state != 0 || info.is_extern || info.is_template) {
+        if (info.check_state != CheckProgress::UNCHECKED || info.is_extern || info.is_template) {
             return;
         }
         CheckState* state = this.enter_nested();
@@ -189,7 +189,7 @@ impl TypeChecker {
     }
 
     public void ensure_global(LocalVariable* variable) {
-        if (variable.const_state != 0 || variable.node == null) {
+        if (variable.const_state != ConstState::UNCHECKED || variable.node == null) {
             return;
         }
         CheckState* state = this.enter_nested();
@@ -208,12 +208,12 @@ impl TypeChecker {
         Node*? initial = declaration.first();
         if (initial == null) {
             this.error_code(declaration, DiagnosticErrors.CONSTEXPR_NEEDS_INITIALIZER, "a constexpr variable needs an initializer");
-            variable.const_state = 3;
+            variable.const_state = ConstState::RUNTIME;
             return;
         }
         if (variable.type == this.core_type("string")) {
             this.error_code(declaration, DiagnosticErrors.INVALID_CONSTANT_EXPRESSION, "a constexpr variable cannot be a string: it must own heap memory, use str");
-            variable.const_state = 3;
+            variable.const_state = ConstState::RUNTIME;
             return;
         }
         if (this.array_element(variable.type) != 0 || initial.kind() == NodeKind::STRUCT_INIT) {
@@ -225,11 +225,11 @@ impl TypeChecker {
             variable.const_int = evaluator.ri;
             variable.const_high = evaluator.rh;
             variable.const_float = evaluator.rf;
-            variable.const_state = 2;
+            variable.const_state = ConstState::SCALAR;
             evaluator.fold(initial, variable.type);
             return;
         }
-        variable.const_state = 3;
+        variable.const_state = ConstState::RUNTIME;
         mut Node*? at = evaluator.failure_node;
         if (at == null) {
             at = initial;
@@ -237,18 +237,18 @@ impl TypeChecker {
         this.error_reason(at, "not a compile-time constant: ", evaluator.failure);
     }
 
-    // A constexpr array or struct global becomes read-only static data (const_state 4 for an array, 5 for a struct): no
+    // A constexpr array or struct global becomes read-only static data (STATIC_ARRAY or STATIC_STRUCT): no
     // allocation per use. Its leaves are numbers, booleans, chars and text literals (str, string), nested in array
     // literals and struct initializers.
     void evaluate_static_data_variable(LocalVariable* variable, Node* initial) {
         if (!this.is_static_data(initial, variable.type)) {
-            variable.const_state = 3;
+            variable.const_state = ConstState::RUNTIME;
             return;
         }
         if (this.array_element(variable.type) != 0) {
-            variable.const_state = 4;
+            variable.const_state = ConstState::STATIC_ARRAY;
         } else {
-            variable.const_state = 5;
+            variable.const_state = ConstState::STATIC_STRUCT;
         }
     }
 
@@ -318,15 +318,15 @@ impl TypeChecker {
                 at = condition;
             }
             this.error_reason(at, "compile-time condition is not constant: ", evaluator.failure);
-            node.set_op(3);
+            node.set_if_form(IfForm::KEEPS_ELSE);
             return;
         }
         if (evaluator.ri != 0) {
-            node.set_op(2);
+            node.set_if_form(IfForm::KEEPS_THEN);
             this.check_statement(node.second()!);
             return;
         }
-        node.set_op(3);
+        node.set_if_form(IfForm::KEEPS_ELSE);
         if (node.third() != null) {
             this.check_statement(node.third()!);
         }
@@ -448,18 +448,18 @@ impl TypeChecker {
     }
 
     unsafe u32 fold_constant(Node*? node, u32 type) {
-        i32 symbol_kind = node!.symbol_kind();
-        if (symbol_kind != SymbolKind.LOCAL && symbol_kind != SymbolKind.GLOBAL) {
+        SymbolKind symbol_kind = node!.symbol_kind();
+        if (symbol_kind != SymbolKind::LOCAL && symbol_kind != SymbolKind::GLOBAL) {
             return type;
         }
         LocalVariable* variable = (LocalVariable*)node!.symbol();
-        if (variable.const_state == 0 && symbol_kind == SymbolKind.GLOBAL && variable.node != null) {
+        if (variable.const_state == ConstState::UNCHECKED && symbol_kind == SymbolKind::GLOBAL && variable.node != null) {
             Node*? declaration = variable.node;
-            if (declaration!.op() != 0) {
+            if (declaration!.is_constant()) {
                 this.ensure_global(variable);
             }
         }
-        if (variable.const_state != 2) {
+        if (variable.const_state != ConstState::SCALAR) {
             return type;
         }
         ConstEval* evaluator = this.const_eval;
@@ -475,8 +475,8 @@ impl TypeChecker {
             return;
         }
         FunctionInfo*? current = this.function;
-        bool inside_compile_time = current != null && current.const_kind != 0;
-        if (info.const_kind == 2 && !inside_compile_time) {
+        bool inside_compile_time = current != null && current.const_kind != ConstKind::RUNTIME;
+        if (info.const_kind == ConstKind::CONSTEVAL && !inside_compile_time) {
             mut Node*? at = evaluator.failure_node;
             if (at == null) {
                 at = node;
