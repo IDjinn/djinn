@@ -70,7 +70,7 @@ Immutable by default; `mut` requires the `unsafe` prefix. `mut const` is an erro
 ### Extern Block
 
 `constexpr`, `const` (the same) or `consteval` on an extern function say that the compiler can run it at compile time,
-for now the `f64` functions of the C math library (`extern "C" constexpr f64 sqrt(f64 x);`); a `consteval` one can only
+for now the `f64` functions of the C math library, `strlen` and `strcmp` (`extern "C" constexpr f64 sqrt(f64 x);`); a `consteval` one can only
 be called there. They replace the `[Foldable]` attribute, which is obsolete (`W6033`).
 
 ```ebnf
@@ -247,7 +247,7 @@ methods, constructors and operators can be overloaded by parameter types.
 not in generic functions, constructors, operators, interface methods, variadics or `main`). The compiler makes one overload
 per number of arguments a call may leave out, so a default is read in the scope of the declaration, may use the
 parameters before it (`i64 length = strlen(message)`) and is computed at each call that needs it. It may only call
-`constexpr` or `consteval` functions (`E3101`; `strlen` counts); with constant arguments the call can be evaluated at
+`constexpr` or `consteval` functions (`E3101`); with constant arguments the call can be evaluated at
 compile time.
 
 ### Error handling (throw / throws / try)
