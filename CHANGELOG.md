@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A `uow` whose `writes(...)` place has no variable at its root (`writes(9)`) crashed the compiler with a null pointer panic;
+  the access check now reports its error.
+
 ## [0.15.11] - 2026-12-31
 
 ### Changed
