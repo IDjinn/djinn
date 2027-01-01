@@ -9,6 +9,7 @@
   uses of the constants as integers then need a cast.
 - An undeclared type or function that another namespace declares (`string_builder` without `import std::text;`) says
   which one, with a quick fix that adds the `import`.
+- The `naming` hint of the language server has a quick fix: it renames to the suggested name in every file that uses it.
 
 ### Fixed
 
