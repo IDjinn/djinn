@@ -39,19 +39,19 @@ extern "C" {
 #define assume(x)   __assume(x)
 #define djinn_trap()        __assume(0)
 #define djinn_unreachable() __assume(0)
-#define DJINN_ASSERT_COLD_NORETURN __declspec(noreturn)
+#define DJINN_NORETURN __declspec(noreturn)
 #else
 #define likely(x)   __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #define assume(x)   __builtin_assume((x))
 #define djinn_trap()        __builtin_trap()
 #define djinn_unreachable() __builtin_unreachable()
-#define DJINN_ASSERT_COLD_NORETURN __attribute__((cold, __noreturn__))
+#define DJINN_NORETURN __attribute__((cold, __noreturn__))
 #endif
 
 void __djinn_hook_fire(int32_t kind, const char* message, const char* file, uint32_t line);
 
-DJINN_ASSERT_COLD_NORETURN
+DJINN_NORETURN
 static void djinn_assert_fail(const char* msg, const char* file, const int line, const char* function_name)
 {
     __djinn_hook_fire(6, msg, file, (uint32_t)line);
@@ -288,15 +288,15 @@ typedef struct djinn_error_info
 #define DJINN_ERROR_REPORT_SIZE 2048
 extern char __djinn_last_error_report[DJINN_ERROR_REPORT_SIZE];
 
-void __djinn_runtime_error(const djinn_error_info_t* info);
-void __djinn_runtime_error_message(const char* message); /* legacy simple trap */
+DJINN_NORETURN void __djinn_runtime_error(const djinn_error_info_t* info);
+DJINN_NORETURN void __djinn_runtime_error_message(const char* message); /* legacy simple trap */
 
 // Release-build trap: scalar-argument variant of __djinn_runtime_error. The
 // generator emits one call per site with no descriptor struct and no per-site
 // strings (file/message globals are deduplicated per module); the runtime
 // fills a djinn_error_info_t and renders location + operand note without the
 // source snippet, variable history or stack trace.
-void __djinn_runtime_error_min(const char* message, const char* file, uint32_t line, uint32_t column,
+DJINN_NORETURN void __djinn_runtime_error_min(const char* message, const char* file, uint32_t line, uint32_t column,
                                uint8_t op, uint8_t bits, uint8_t is_signed, uint8_t has_operands,
                                uint64_t left, uint64_t right);
 
@@ -306,7 +306,7 @@ void __djinn_runtime_error_min(const char* message, const char* file, uint32_t l
 // propagates) and — when frames exist — the stack snapshot captured at the
 // throw site, into __djinn_last_error_report (so JIT hosts can capture it),
 // prints it to stderr and aborts.
-void __djinn_uncaught_error(int tag, const char* type_name, const char* message,
+DJINN_NORETURN void __djinn_uncaught_error(int tag, const char* type_name, const char* message,
                             const char* origin_file, uint32_t origin_line, uint32_t origin_column);
 
 // ── Variable assignment history ──
@@ -348,7 +348,7 @@ void __djinn_capture_error_stack(uint32_t line);
 const char* __djinn_error_stack_text(void);
 
 // Unrecoverable failure (a bug, not an error value): prints the message with the live stack and aborts.
-void __djinn_panic(const char* message, const char* file, uint32_t line);
+DJINN_NORETURN void __djinn_panic(const char* message, const char* file, uint32_t line);
 void __djinn_contract_observed(const char* message, const char* file, uint32_t line);
 int32_t __djinn_errno(void);
 void __djinn_errno_clear(void);

@@ -730,13 +730,13 @@ int32_t close(int32_t fd) { (void)fd; return -1; }
 char* getenv(const char* name) { (void)name; return 0; }
 int32_t system(const char* command) { (void)command; return -1; }
 
-void abort(void)
+_Noreturn void abort(void)
 {
     web_panic("abort", 5);
     __builtin_trap();
 }
 
-void exit(int32_t code)
+_Noreturn void exit(int32_t code)
 {
     web_exit(code);
     __builtin_trap();
@@ -996,7 +996,7 @@ void __djinn_panic_default_report(const char* message, const char* file, uint32_
     append_stack(__djinn_last_error_report, sizeof(__djinn_last_error_report));
 }
 
-void __djinn_panic(const char* message, const char* file, uint32_t line)
+_Noreturn void __djinn_panic(const char* message, const char* file, uint32_t line)
 {
     panic_hook_t hook = (panic_hook_t)hooks[0];
     if (hook && !in_panic_hook)
@@ -1087,7 +1087,7 @@ void __djinn_runtime_error_message(const char* message)
     fail_with_report();
 }
 
-void __djinn_uncaught_error(int tag, const char* type_name, const char* message, const char* origin_file,
+_Noreturn void __djinn_uncaught_error(int tag, const char* type_name, const char* message, const char* origin_file,
                             uint32_t origin_line, uint32_t origin_column)
 {
     (void)tag;
