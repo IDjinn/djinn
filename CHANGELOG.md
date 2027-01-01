@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.15.11] - 2026-12-31
+
 ### Changed
 
 - What ends the program says so to the compiler and to LLVM (`[NoReturn]`, `noreturn cold`): `panic`, an uncaught error,
