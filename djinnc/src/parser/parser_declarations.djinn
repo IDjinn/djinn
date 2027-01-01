@@ -460,10 +460,15 @@ impl Parser {
     }
 
     Node*? parse_extern_function(PointerList*? found, i32 access) {
+        mut i32 compile_time = 0;
+        while (this.check(TokenKind::CONSTEXPR) || this.check(TokenKind::CONSTEVAL) || this.check(TokenKind::CONST)) {
+            i32 word = this.advance();
+            compile_time = this.kind_of(word) == TokenKind::CONSTEVAL ? FunctionModifier.CONSTEVAL : FunctionModifier.CONSTEXPR;
+        }
         i32 start = this.current();
         Node* node = Node.create_list(NodeKind::EXTERN_FUNCTION, start);
-        if (access != 0) {
-            node.set_op(access);
+        if ((access | compile_time) != 0) {
+            node.set_op(access | compile_time);
         }
         AttributeUse*? native = this.take_native_error(found);
         node.set_type(this.parse_type());
@@ -471,6 +476,7 @@ impl Parser {
         node.set_text(this.copy_of(name));
         this.expect(TokenKind::LPAREN, "expected '(' after function name");
         this.parse_parameters(node);
+        IdList*? defaults = this.take_defaults();
         for (mut i32 i = 0; i < node.count(); i = i + 1) {
             Node* parameter = node.child(i)!;
             if (parameter.op() == 2) {
@@ -484,6 +490,15 @@ impl Parser {
         }
         this.expect(TokenKind::SEMICOLON, "expected ';' after extern function");
         this.with_assumed(null, this.take_assumed());
+        PointerList* overloads = PointerList.create();
+        if (defaults != null && !this.failed) {
+            if (native != null) {
+                this.default_error(name, "a [NativeError] function cannot have default arguments");
+            } else {
+                this.extern_with_defaults(node, defaults, overloads);
+                this.remember_overloads(node, overloads);
+            }
+        }
         if (found != null) {
             this.attach_attributes(found, node, AttributeTarget.FUNCTION);
         }
@@ -494,6 +509,7 @@ impl Parser {
     }
 
     unsafe void parse_parameters(Node* owner) {
+        this.parameter_defaults = null;
         if (this.check(TokenKind::RPAREN)) {
             return;
         }
@@ -543,6 +559,15 @@ impl Parser {
             }
             if (found != null) {
                 this.attach_attributes(found, parameter, AttributeTarget.PARAMETER);
+            }
+            if (this.match(TokenKind::EQUAL)) {
+                if (parameter.op() == 2) {
+                    this.default_error(this.current(), "a variadic parameter cannot have a default value");
+                }
+                this.skip_default(owner);
+            } else if (this.parameter_defaults != null) {
+                IdList*? defaults = this.parameter_defaults;
+                defaults!.push(4294967295u);
             }
             owner.add(parameter);
 
@@ -634,6 +659,7 @@ impl Parser {
         this.attach_outer_lifetimes(function);
         this.expect(TokenKind::LPAREN, "expected '(' after function name");
         this.parse_parameters(function);
+        IdList*? defaults = this.take_defaults();
         PointerList*? assumed = this.take_assumed();
         this.expect(TokenKind::RPAREN, "expected ')' after parameters");
         if (this.check(TokenKind::WHERE)) {
@@ -659,6 +685,7 @@ impl Parser {
         if (body != null) {
             function.set_first(this.with_contracts(this.body_token, function, body, contracts));
         }
+        this.declare_default_overloads(function, defaults);
         return function;
     }
 
@@ -754,6 +781,7 @@ impl Parser {
         this.attach_outer_lifetimes(function);
         this.expect(TokenKind::LPAREN, "expected '(' after the operator");
         this.parse_parameters(function);
+        this.reject_defaults("an operator cannot have default arguments");
         PointerList*? assumed = this.take_assumed();
         this.expect(TokenKind::RPAREN, "expected ')' after parameters");
         this.expect(TokenKind::THIN_ARROW, "expected '->' and the return type of the operator");

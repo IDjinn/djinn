@@ -69,9 +69,13 @@ Immutable by default; `mut` requires the `unsafe` prefix. `mut const` is an erro
 
 ### Extern Block
 
+`constexpr`, `const` (the same) or `consteval` on an extern function say that the compiler can run it at compile time,
+for now the `f64` functions of the C math library (`extern "C" constexpr f64 sqrt(f64 x);`); a `consteval` one can only
+be called there. They replace the `[Foldable]` attribute, which is obsolete (`W6033`).
+
 ```ebnf
 extern_block         = [ "public" | "internal" ] "extern" [ STRING_LITERAL ] ( "{" { extern_function } "}" | extern_function ) ;
-extern_function      = [ attributes ] type IDENTIFIER "(" [ param_list ] [ "," "..." ] ")" ";" ;
+extern_function      = [ attributes ] [ "constexpr" | "const" | "consteval" ] type IDENTIFIER "(" [ param_list ] [ "," "..." ] ")" ";" ;
 extern_binding       = "extern" ( "C" | "JS" ) "{" { [ attributes ] extern_struct } "}" ;
 extern_struct        = "struct" IDENTIFIER [ generic_params ] "{" { [ attributes ] extern_method } "}" ;
 extern_method        = [ "public" ] [ "static" ] type IDENTIFIER [ generic_params ] "(" [ param_list ] ")" ";" ;
@@ -238,6 +242,13 @@ parameter            = [ attributes ] type [ "..." ] IDENTIFIER [ "=" expression
 `T... name` (last) collects extra arguments into `arr<T>`; `...name` alone means `object... name` (std); a bare `...` in an
 extern is a C variadic. Calls accept named arguments after positional ones (`clamp(50, high: 10, low: 0)`). Functions,
 methods, constructors and operators can be overloaded by parameter types.
+
+`= expression` gives a parameter a default value for the calls that leave it out (`E2016`: only the last parameters, and
+not in generic functions, constructors, operators, interface methods, variadics or `main`). The compiler makes one overload
+per number of arguments a call may leave out, so a default is read in the scope of the declaration, may use the
+parameters before it (`i64 length = strlen(message)`) and is computed at each call that needs it. It may only call
+`constexpr` or `consteval` functions (`E3101`; `strlen` counts); with constant arguments the call can be evaluated at
+compile time.
 
 ### Error handling (throw / throws / try)
 

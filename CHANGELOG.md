@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+## [0.15.12] - 2027-01-01
+
 ### Added
 
+- Default arguments: `void log(str text, i32 level = 1)`. A default can use the parameters before it and call
+  `constexpr` or `consteval` functions (`i64 length = strlen(message)`). Not yet in generic functions, constructors,
+  operators or interface methods.
+- `constexpr`, `const` and `consteval` on `extern "C"` functions, for functions the compiler can run at compile time.
 - `Arch.*` for the other architectures LLVM builds for (`Mips`, `Mips64`, `PowerPc`, `PowerPc64`, `SystemZ`, `Sparc`,
   `Sparc64`, `LoongArch64`, `Avr`, `Msp430`, `Wasm64`, `AnyArm`), `Platform.FreeBsd`, `OpenBsd`, `NetBsd`, `TvOs`,
   `WatchOs`, `VisionOs`, `Wasi`, `Apple` and `Unix`, `Runtime.PointerBits` and `Runtime.CacheLineSize`.
@@ -20,6 +26,7 @@
 
 ### Changed
 
+- `[Foldable]` is obsolete (`W6033`): write `constexpr` before the extern function.
 - The text fields of the std attributes (`Location.fileName`, `Deprecated.message`, `Llvm.attr`, `Target.features`,
   `Simd.operation`) are `str`.
 - The `naming` hint asks for UPPER_CASE constants.
