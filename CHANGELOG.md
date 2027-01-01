@@ -17,9 +17,22 @@
 - `arena.create(value)`, `pool.create(value)` and `allocator.create(value)` move a value into their memory and return its
   `owner<T>`, which gives the memory back to where it came from. It cannot outlive the arena or pool (`E5006`), nor be
   used or disposed after that was moved or, with `mutable-this`, reset (`E5003`).
+- `delete p;`, the pair of `new`: it disposes the value and frees it with the function that matches the alignment of its
+  type. It needs `unsafe`, and a local pointer cannot be used after it (`E5001`). It is the language feature
+  `delete-statement`, on from language 0.16 (#400).
+- `Alignment` in `std::memory`, a number that is a power of two: a wrong constant is an error (`E3087`) and another number
+  needs `(Alignment!)n`.
+- `pool(size, count, alignment)` gives blocks with an alignment, and `arena.alloc(size, alignment)` takes any, not only up
+  to 16. `create` of an arena, a pool and an `allocator` takes types with an alignment above 16.
+- `alignof` of a number, `bool` or `char` type can be used in a compile-time constant.
+- `__djinn_thread_destroy` in the runtime waits for a thread and frees its handle, which nothing could free.
 
 ### Changed
 
+- **Breaking:** the alignment of `arena.alloc` and `arena.alloc_zeroed` is an `Alignment`: one that is not a constant needs
+  `(Alignment!)n`. `arena.MAX_ALIGNMENT` is gone.
+- A value moved on a path that left (`if (done) { consume(x); return; }`) can be used on the others, and a value moved
+  before a loop that may not run is still moved after it, also when the loop gives it a new one.
 - The text fields of the std attributes (`Location.fileName`, `Deprecated.message`, `Llvm.attr`, `Target.features`,
   `Simd.operation`) are `str`.
 - The `naming` hint asks for UPPER_CASE constants.
@@ -31,6 +44,11 @@
 
 ### Fixed
 
+- `owner<T>` and `shared<T>` of a struct with an alignment above 16 were not aligned to it (#400).
+- On the web, an aligned allocation was not zeroed nor always aligned, and a size that does not fit in an address gave a
+  small block; now the program ends (#400).
+- The runtime used `malloc` and `free` next to `__djinn_alloc` and `__djinn_free`, which made the live bytes of the allocation
+  statistics wrong, and read null when memory ran out in the scheduler (#400).
 - `Location.fileName` was always empty.
 - `[UnsafeFields]` had no effect on a generic struct.
 - What a generic of a library lends is read from its body. With `std.djlib` the borrow checker accepted pointers into a
