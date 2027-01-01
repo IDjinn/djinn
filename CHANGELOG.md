@@ -4,12 +4,25 @@
 
 ### Added
 
+- `Arch.*` for the other architectures LLVM builds for (`Mips`, `Mips64`, `PowerPc`, `PowerPc64`, `SystemZ`, `Sparc`,
+  `Sparc64`, `LoongArch64`, `Avr`, `Msp430`, `Wasm64`, `AnyArm`), `Platform.FreeBsd`, `OpenBsd`, `NetBsd`, `TvOs`,
+  `WatchOs`, `VisionOs`, `Wasi`, `Apple` and `Unix`, `Runtime.PointerBits` and `Runtime.CacheLineSize`.
+  With the std, `PointerSize` and `CacheLineSize` are `Bytes` and `PointerBits` is `Bits` (`.count()` gives the number). The std
+  declares `Endian`, `ABI`, `Threads`, `CPU` and the other members the compiler already had, so editors know them.
+- `Build.ArtifactCache` and `artifact-cache:` in `djinn.proj`. `Build.StaticCache` and `static-cache:` still work.
+- `[Location]` fills `str expression` with the call as it was written.
+- `[Issue("id", "description", "url")]` in `std::util`. The VS Code extension shows it on hover and, with
+  `djinn.issues.showState`, the state of a GitHub issue or pull request.
+- The language server explains the words of `[Platform(...)]` on hover and completes them.
 - `arena.create(value)`, `pool.create(value)` and `allocator.create(value)` move a value into their memory and return its
   `owner<T>`, which gives the memory back to where it came from. It cannot outlive the arena or pool (`E5006`), nor be
   used or disposed after that was moved or, with `mutable-this`, reset (`E5003`).
 
 ### Changed
 
+- The text fields of the std attributes (`Location.fileName`, `Deprecated.message`, `Llvm.attr`, `Target.features`,
+  `Simd.operation`) are `str`.
+- The `naming` hint asks for UPPER_CASE constants.
 - **Breaking:** building an `owner<T>` or a `shared<T>` field by field needs `unsafe` (`E3052`): `{ .pointer = a.pointer }`
   made a second owner that freed the same memory (#397).
 - **Breaking:** a value replaced through a pointer in safe code (`cell.held = x` with a `Cell* cell`, `*p = x`) is disposed
@@ -18,6 +31,7 @@
 
 ### Fixed
 
+- `Location.fileName` was always empty.
 - `[UnsafeFields]` had no effect on a generic struct.
 - What a generic of a library lends is read from its body. With `std.djlib` the borrow checker accepted pointers into a
   `shared<T>` that the std compiled from source rejects, so `--sanitize` changed which programs compile.
