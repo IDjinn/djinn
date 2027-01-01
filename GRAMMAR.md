@@ -414,6 +414,7 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | `E6034` | a use of something `[Experimental]` | a use inside what is marked |
 | `E6035` | a call statement that drops the result of a `[MustUse]` function, or a `[MustUse]` struct | |
 | `E6036` | an optimization asked for with `[TailCall(warn)]` or `[AsyncElision(warn)]` that is not possible, with the reason | |
+| `E6037` (hint) | three or more integer constants of a struct numbered `0, 1, 2...` in order, a last `COUNT` allowed. `djinn-lsp` declares the `enum`, moves the methods into an `impl` and gives the enum type to the parameters they compare with the constants | fewer than three; flags or other values; a struct with fields or generic parameters |
 
 ### Native errors (`[NativeError]`)
 

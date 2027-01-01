@@ -64,7 +64,38 @@ i32 stopped(i32 x, bool quit) {
     return n;
 }
 
+i32 explained(i32 x) {
+    if (x == 1) {
+        return 1;
+    }
+    if (x == 2 || x == 3
+        || x == 4) {
+        return 2;
+    }
+    // no version has it
+    if (x == 5) {
+        return 3;
+    }
+    return 0;
+}
+
+i32 otherwise(i32 x) {
+    if (x == 1) {
+        return 1;
+    // the rest of the small ones
+    } else if (x == 2) {
+        return 2;
+    } else if (x == 3) {
+        return 3;
+    }
+    // anything else
+    else {
+        return 0;
+    }
+}
+
 i32 main() {
+    if (explained(5) != 3 || otherwise(2) != 2) return 2;
     if (guarded(4, true, 0) != 4 || stopped(4, true) != 1) return 1;
     return chain(1) + chain(3) * 2 + either(Color::BLUE) * 100 + words("c") * 1000;
 }
@@ -108,7 +139,7 @@ with tempfile.TemporaryDirectory() as folder:
     client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "djinn", "version": 1, "text": SOURCE}})
     found = client.wait_for("textDocument/publishDiagnostics", lambda p: p["uri"].lower() == uri.lower() and any(d.get("code") == "E6026" for d in p["diagnostics"]))
     hints = sorted((d for d in found["diagnostics"] if d.get("code") == "E6026"), key=lambda d: d["range"]["start"]["line"])
-    check("the forms are reported on their first 'if'", [d["range"]["start"]["line"] for d in hints] == [3, 16, 23, 32, 44], hints)
+    check("the forms are reported on their first 'if'", [d["range"]["start"]["line"] for d in hints] == [3, 16, 23, 32, 44, 53, 68], hints)
 
     text = SOURCE
     # from the last one up, so the ranges of the others stay
@@ -122,6 +153,7 @@ with tempfile.TemporaryDirectory() as folder:
     check("the other 'if' stays", "if (w.length == 0)" in text, text)
     check("a condition that is not a comparison stays", "if (x == 4 && ready) return 4;" in text and "if (x == other) return 5;" in text and "case 4 && ready" not in text, text)
     check("a 'break' of the loop stays", "if (x == 4) { if (quit) break; continue; }" in text, text)
+    check("a comment goes above its case", "// no version has it\n        case 5:" in text and "// the rest of the small ones\n        case 2:" in text and "// anything else\n        default:" in text, text)
     check("the fixed program does the same", exit_code(SOURCE, folder, "before") == exit_code(text, folder, "after"), text)
     client.close()
 

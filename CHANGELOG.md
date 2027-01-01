@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hint `E6037`: a struct of integer constants numbered `0, 1, 2...` is better an `enum`. The quick fix declares it,
+  moves the methods into an `impl` and gives the enum type to the parameters they compare with the constants; other
+  uses of the constants as integers then need a cast.
+- An undeclared type or function that another namespace declares (`string_builder` without `import std::text;`) says
+  which one, with a quick fix that adds the `import`.
+- The `naming` hint of the language server has a quick fix: it renames to the suggested name in every file that uses it.
+
+### Fixed
+
+- The quick fix of `E6026` (turn the `if`s into a `switch`) is offered when there are comments between the `if`s: they
+  go above their `case`.
+
 ## [0.15.12] - 2027-01-01
 
 ### Added
