@@ -29,6 +29,8 @@ struct HttpServerOptions {
     Duration send_timeout = Duration.from_seconds(30);
     /// <summary>The requests served before the connection is closed.</summary>
     i32 max_requests_per_connection = 1000;
+    /// <summary>The connections served at the same time. More of them wait in the <c>backlog</c>. 0 for no limit.</summary>
+    i32 max_connections = 1024;
 }
 
 /// <summary>Why a request was rejected.</summary>
@@ -544,6 +546,10 @@ struct HttpServer<H> where H : HttpHandler {
     bool listening;
     /// <summary>Whether <see cref="stop"/> was called.</summary>
     bool stopping;
+    /// <summary>The time the open connections have after <see cref="stop"/>, or none for as long as they need.</summary>
+    Duration? grace;
+    /// <summary>The tasks that serve the connections.</summary>
+    TaskGroup connections;
     /// <summary>The logger.</summary>
     Logger log;
 
@@ -554,6 +560,9 @@ struct HttpServer<H> where H : HttpHandler {
         this.listener = { .fd = -1, .connected = false };
         this.listening = false;
         this.stopping = false;
+        this.grace = optional::Empty;
+        this.connections = TaskGroup();
+        this.connections.limit(options.max_connections);
     }
 
     /// <summary>Binds and listens.</summary>
@@ -587,16 +596,26 @@ struct HttpServer<H> where H : HttpHandler {
         return this.listener.local_port();
     }
 
-    /// <summary>Accepts connections until <see cref="stop"/> is called, each on its own task.</summary>
+    /// <summary>Gets the number of open connections.</summary>
+    public i32 open_connections() {
+        return this.connections.running();
+    }
+
+    /// <summary>Accepts connections until <see cref="stop"/> is called, each on its own task, and then waits for the open ones
+    /// to end.</summary>
     public unsafe async task<void> run() {
         while (this.listening && !this.stopping) {
+            await this.connections.slot();
+            if (this.stopping) {
+                break;
+            }
             Socket? next = await this.listener.try_accept();
             if (next is Value client) {
                 if (this.stopping) {
                     mut Socket late = client;
                     late.close();
                 } else {
-                    spawn HttpServerConnection.serve<H>(this, client);
+                    this.connections.start(HttpServerConnection.serve<H>(this, client));
                 }
             } else if (!this.stopping) {
                 await Task.delay(10);
@@ -604,15 +623,32 @@ struct HttpServer<H> where H : HttpHandler {
         }
         this.listener.close();
         this.listening = false;
+        Duration? grace = this.grace;
+        if (grace is Value limit) {
+            await this.connections.wait_all(limit);
+            this.connections.cancel();
+        }
+        await this.connections.wait_all();
     }
 
-    /// <summary>Stops accepting connections, so that <see cref="run"/> returns.</summary>
-    /// <remarks>Open connections finish their current request.</remarks>
+    /// <summary>Stops accepting connections, for <see cref="run"/> to return when the open ones end.</summary>
+    /// <param name="grace">How long requests that are being answered may take. Then their connections are cut and their handlers
+    /// see <see cref="Task.cancelled"/>.</param>
+    /// <remarks>It does not wait, so a handler may call it.</remarks>
+    public unsafe async task<void> stop(Duration grace) {
+        this.grace = optional::Value(grace);
+        await this.stop();
+    }
+
+    /// <summary>Stops accepting connections, for <see cref="run"/> to return when the open ones end.</summary>
+    /// <remarks>Open connections finish their current request; the ones without a request are closed. It does not wait, so a
+    /// handler may call it.</remarks>
     public unsafe async task<void> stop() {
         if (!this.listening || this.stopping) {
             return;
         }
         this.stopping = true;
+        this.connections.limit(0);
         Socket? waker = Socket.open();
         if (waker is Value socket) {
             mut Socket wake = socket;
@@ -628,6 +664,8 @@ struct HttpWatch {
     i64 socket;
     /// <summary>When to shut it down.</summary>
     Instant deadline;
+    /// <summary>Whether it waits for the next request.</summary>
+    bool idle;
     /// <summary>Whether the connection ended.</summary>
     bool finished;
     /// <summary>The tasks that still use this.</summary>
@@ -646,9 +684,10 @@ struct HttpServerConnection {
         HttpWatch* watch = (HttpWatch*)__djinn_alloc((size_long)sizeof(HttpWatch));
         watch.socket = client.fd;
         watch.deadline = Instant.now().plus(options.request_timeout);
+        watch.idle = true;
         watch.finished = false;
         watch.owners = 2;
-        spawn HttpServerConnection.watchdog(watch);
+        spawn HttpServerConnection.watchdog(watch, &server.stopping);
 
         mut string_builder pending = string_builder();
         i8* chunk = (i8*)__djinn_alloc((size_long)16384);
@@ -667,6 +706,7 @@ struct HttpServerConnection {
                     open = false;
                     break;
                 }
+                watch.idle = false;
                 if (pending.length() == 0u) {
                     watch.deadline = Instant.now().plus(options.request_timeout);
                 }
@@ -782,6 +822,7 @@ struct HttpServerConnection {
                 open = false;
             }
             watch.deadline = Instant.now().plus(options.idle_timeout);
+            watch.idle = pending.length() == 0u;
         }
 
         __djinn_free((void*)chunk);
@@ -790,12 +831,13 @@ struct HttpServerConnection {
         HttpServerConnection.release(watch);
     }
 
-    /// <summary>Shuts the socket down when the deadline passes.</summary>
+    /// <summary>Shuts the socket down when the deadline passes, or when it is idle and the server stops.</summary>
     /// <param name="watch">The shared state.</param>
-    static unsafe async task<void> watchdog(HttpWatch* watch) {
-        while (!watch.finished) {
+    /// <param name="stopping">Whether the server stops. It is there while the connection has not finished.</param>
+    static unsafe async task<void> watchdog(HttpWatch* watch, bool* stopping) {
+        while (!watch.finished && !Task.cancelled()) {
             Instant now = Instant.now();
-            if (!now.is_before(watch.deadline)) {
+            if (!now.is_before(watch.deadline) || (watch.idle && *stopping)) {
                 __djinn_socket_shutdown(watch.socket);
                 break;
             }

@@ -1,12 +1,26 @@
 namespace djinnc;
 
-// Moves a small block of '__djinn_alloc' that never leaves its function to the stack and drops its '__djinn_free'. It
-// runs after the optimizer, where inlining has put the allocation, its uses and the free in one function. LLVM's own
-// heap-to-stack is not used: it also takes allocations in loops, which grows the stack without bound.
+// A block that may move to the stack, and what has to change with it.
+struct StackBlock {
+    ptr call;
+    u64 bytes;
+    u64 alignment;
+    bool aligned;
+    bool stays;
+    PointerList* seen;
+    PointerList* frees;
+    PointerList* passed_on;
+    PointerList* partners;
+}
+
+// Moves a small block of '__djinn_alloc' or '__djinn_malloc_aligned' that never leaves its function to the stack and
+// drops its free. It runs after the optimizer, where inlining has put the allocation, its uses and the free in one
+// function. LLVM's own heap-to-stack is not used: it also takes allocations in loops, which grows the stack without bound.
 struct StackPromotion {
     const u64 MAX_BLOCK = 512;
     const u64 MAX_PER_FUNCTION = 2048;
     const u64 ALIGNMENT = 16;
+    const u64 MAX_ALIGNMENT = 64;
 
     public static unsafe i32 run(ptr module) {
         mut i32 promoted = 0;
@@ -19,36 +33,105 @@ struct StackPromotion {
     }
 
     static unsafe i32 run_function(ptr module, ptr function) {
-        PointerList* calls = PointerList.create();
+        PointerList* blocks = PointerList.create();
+        mut u64 used = 0;
         for (mut ptr block = LLVMGetFirstBasicBlock(function); block != null; block = LLVMGetNextBasicBlock(block)) {
             for (mut ptr instruction = LLVMGetFirstInstruction(block); instruction != null; instruction = LLVMGetNextInstruction(instruction)) {
-                if (StackPromotion.calls(instruction, "__djinn_alloc") || StackPromotion.calls(instruction, "__djinn_alloc_zeroed")) {
-                    calls.push(instruction);
+                StackBlock*? found = StackPromotion.candidate(instruction);
+                if (found == null || used + found.bytes > StackPromotion.MAX_PER_FUNCTION) {
+                    continue;
+                }
+                if (!StackPromotion.in_cycle(block) && StackPromotion.stays_inside(found, instruction)) {
+                    used = used + found.bytes;
+                    blocks.push((ptr)found);
                 }
             }
         }
-        mut u64 used = 0;
+        StackPromotion.drop_unmatched(blocks);
+        PointerList* freed = PointerList.create();
         mut i32 promoted = 0;
-        for (mut i32 i = 0; i < calls.length; i = i + 1) {
-            ptr call = calls.get(i);
-            ptr size = LLVMGetOperand(call, 0);
-            if (LLVMIsAConstantInt(size) == null) {
+        for (mut i32 i = 0; i < blocks.length; i = i + 1) {
+            StackBlock* block = (StackBlock*)blocks.get(i);
+            if (!block.stays) {
                 continue;
             }
-            u64 bytes = LLVMConstIntGetZExtValue(size);
-            if (bytes == 0 || bytes > StackPromotion.MAX_BLOCK || used + bytes > StackPromotion.MAX_PER_FUNCTION) {
-                continue;
+            for (mut i32 f = 0; f < block.frees.length; f = f + 1) {
+                if (!freed.contains(block.frees.get(f))) {
+                    freed.push(block.frees.get(f));
+                }
             }
-            PointerList* frees = PointerList.create();
-            PointerList* passed_on = PointerList.create();
-            if (StackPromotion.in_cycle(LLVMGetInstructionParent(call)) || !StackPromotion.stays_inside(call, call, frees, passed_on)) {
-                continue;
-            }
-            StackPromotion.replace(module, function, call, bytes, frees, passed_on);
-            used = used + bytes;
+            StackPromotion.replace(module, function, block);
             promoted = promoted + 1;
         }
+        for (mut i32 i = 0; i < freed.length; i = i + 1) {
+            LLVMInstructionEraseFromParent(freed.get(i));
+        }
         return promoted;
+    }
+
+    // The block a call allocates, or null when it is not an allocation of a small constant size.
+    static unsafe StackBlock*? candidate(ptr instruction) {
+        bool aligned = StackPromotion.calls(instruction, "__djinn_malloc_aligned");
+        if (!aligned && !StackPromotion.calls(instruction, "__djinn_alloc") && !StackPromotion.calls(instruction, "__djinn_alloc_zeroed")) {
+            return null;
+        }
+        ptr size = LLVMGetOperand(instruction, 0);
+        if (LLVMIsAConstantInt(size) == null) {
+            return null;
+        }
+        u64 bytes = LLVMConstIntGetZExtValue(size);
+        mut u64 alignment = StackPromotion.ALIGNMENT;
+        if (aligned) {
+            ptr wanted = LLVMGetOperand(instruction, 1);
+            if (LLVMIsAConstantInt(wanted) == null) {
+                return null;
+            }
+            alignment = LLVMConstIntGetZExtValue(wanted);
+            if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+                return null;
+            }
+        }
+        if (bytes == 0 || bytes > StackPromotion.MAX_BLOCK || alignment > StackPromotion.MAX_ALIGNMENT) {
+            return null;
+        }
+        StackBlock* found = (StackBlock*)Memory.zalloc(sizeof(StackBlock));
+        found.call = instruction;
+        found.bytes = bytes;
+        found.alignment = alignment;
+        found.aligned = aligned;
+        found.stays = true;
+        found.seen = PointerList.create();
+        found.frees = PointerList.create();
+        found.passed_on = PointerList.create();
+        found.partners = PointerList.create();
+        return found;
+    }
+
+    // A free of a pointer that is one block or another can only go when all of them move to the stack.
+    static unsafe void drop_unmatched(PointerList* blocks) {
+        mut bool changed = true;
+        while (changed) {
+            changed = false;
+            for (mut i32 i = 0; i < blocks.length; i = i + 1) {
+                StackBlock* block = (StackBlock*)blocks.get(i);
+                for (mut i32 p = 0; block.stays && p < block.partners.length; p = p + 1) {
+                    if (!StackPromotion.moves(blocks, block.partners.get(p))) {
+                        block.stays = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    static unsafe bool moves(PointerList* blocks, ptr call) {
+        for (mut i32 i = 0; i < blocks.length; i = i + 1) {
+            StackBlock* block = (StackBlock*)blocks.get(i);
+            if (block.call == call) {
+                return block.stays;
+            }
+        }
+        return false;
     }
 
     static unsafe bool calls(ptr instruction, str name) {
@@ -95,9 +178,72 @@ struct StackPromotion {
         return false;
     }
 
-    // Only the uses known to keep the address in the function are accepted; anything else, a phi included, leaves the
-    // block on the heap.
-    static unsafe bool stays_inside(ptr block, ptr value, PointerList* frees, PointerList* passed_on) {
+    // The blocks a freed pointer may be. False when it may be anything else.
+    static unsafe bool allocations_of(ptr value, PointerList* seen, PointerList* found) {
+        if (seen.contains(value) || LLVMIsNull(value) != 0) {
+            return true;
+        }
+        seen.push(value);
+        if (StackPromotion.calls_allocator(value)) {
+            found.push(value);
+            return true;
+        }
+        if (LLVMIsAInstruction(value) == null) {
+            return false;
+        }
+        i32 opcode = LLVMGetInstructionOpcode(value);
+        if (opcode != LlvmConst.OP_PHI && opcode != LlvmConst.OP_SELECT) {
+            return false;
+        }
+        mut i32 first = opcode == LlvmConst.OP_SELECT ? 1 : 0;
+        for (mut i32 i = first; i < LLVMGetNumOperands(value); i = i + 1) {
+            if (!StackPromotion.allocations_of(LLVMGetOperand(value, (u32)i), seen, found)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static unsafe bool calls_allocator(ptr value) {
+        return LLVMIsAInstruction(value) != null && (StackPromotion.calls(value, "__djinn_alloc")
+            || StackPromotion.calls(value, "__djinn_alloc_zeroed") || StackPromotion.calls(value, "__djinn_malloc_aligned"));
+    }
+
+    // The callee neither keeps the address nor frees it, as the optimizer found in its body. 'captures' alone is not
+    // enough: a function may free what it does not keep.
+    static unsafe bool only_lent(ptr call, ptr value) {
+        ptr callee = LLVMGetCalledValue(call);
+        if (LLVMIsAFunction(callee) == null || LLVMGetTailCallKind(call) == LlvmConst.TAIL_CALL_MUST) {
+            return false;
+        }
+        u32 captures = LLVMGetEnumAttributeKindForName("captures", 8);
+        u32 no_free = LLVMGetEnumAttributeKindForName("nofree", 6);
+        bool never_frees = LLVMGetEnumAttributeAtIndex(callee, AttributeIndex.FUNCTION, no_free) != null;
+        for (mut i32 i = 0; i < LLVMGetNumOperands(call) - 1; i = i + 1) {
+            if (LLVMGetOperand(call, (u32)i) != value) {
+                continue;
+            }
+            if (i >= (i32)LLVMCountParams(callee)) {
+                return false;
+            }
+            u32 index = (u32)i + 1;
+            ptr kept = LLVMGetEnumAttributeAtIndex(callee, index, captures);
+            if (kept == null || LLVMGetEnumAttributeValue(kept) != 0) {
+                return false;
+            }
+            if (!never_frees && LLVMGetEnumAttributeAtIndex(callee, index, no_free) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Only the uses known to keep the address in the function are accepted; anything else leaves the block on the heap.
+    static unsafe bool stays_inside(StackBlock* block, ptr value) {
+        if (block.seen.contains(value)) {
+            return true;
+        }
+        block.seen.push(value);
         for (mut ptr use = LLVMGetFirstUse(value); use != null; use = LLVMGetNextUse(use)) {
             ptr user = LLVMGetUser(use);
             i32 opcode = LLVMGetInstructionOpcode(user);
@@ -107,16 +253,19 @@ struct StackPromotion {
             if (opcode == LlvmConst.OP_STORE && LLVMGetOperand(user, 0) != value) {
                 continue;
             }
-            if (opcode == LlvmConst.OP_GEP && StackPromotion.stays_inside(block, user, frees, passed_on)) {
+            if ((opcode == LlvmConst.OP_GEP || opcode == LlvmConst.OP_PHI || opcode == LlvmConst.OP_SELECT) && StackPromotion.stays_inside(block, user)) {
                 continue;
             }
             if (opcode == LlvmConst.OP_CALL) {
-                if (value == block && StackPromotion.calls(user, "__djinn_free")) {
-                    frees.push(user);
+                if (StackPromotion.calls(user, block.aligned ? "__djinn_free_aligned" : "__djinn_free")) {
+                    if (!StackPromotion.allocations_of(value, PointerList.create(), block.partners)) {
+                        return false;
+                    }
+                    block.frees.push(user);
                     continue;
                 }
-                if (StackPromotion.is_memory_intrinsic(user)) {
-                    passed_on.push(user);
+                if (StackPromotion.is_memory_intrinsic(user) || StackPromotion.only_lent(user, value)) {
+                    block.passed_on.push(user);
                     continue;
                 }
             }
@@ -125,26 +274,23 @@ struct StackPromotion {
         return true;
     }
 
-    static unsafe void replace(ptr module, ptr function, ptr call, u64 bytes, PointerList* frees, PointerList* passed_on) {
+    static unsafe void replace(ptr module, ptr function, StackBlock* block) {
         ptr context = LLVMGetModuleContext(module);
         ptr builder = LLVMCreateBuilderInContext(context);
         ptr byte = LLVMIntTypeInContext(context, 8u);
         LLVMPositionBuilderBefore(builder, LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(function)));
-        ptr slot = LLVMBuildAlloca(builder, LLVMArrayType2(byte, bytes), "promoted");
-        LLVMSetAlignment(slot, (u32)StackPromotion.ALIGNMENT);
-        if (StackPromotion.calls(call, "__djinn_alloc_zeroed")) {
-            LLVMPositionBuilderBefore(builder, call);
-            LLVMBuildMemSet(builder, slot, LLVMConstInt(byte, 0u, 0), LLVMConstInt(LLVMIntTypeInContext(context, 64u), bytes, 0), (u32)StackPromotion.ALIGNMENT);
+        ptr slot = LLVMBuildAlloca(builder, LLVMArrayType2(byte, block.bytes), "promoted");
+        LLVMSetAlignment(slot, (u32)block.alignment);
+        if (!StackPromotion.calls(block.call, "__djinn_alloc")) {
+            LLVMPositionBuilderBefore(builder, block.call);
+            LLVMBuildMemSet(builder, slot, LLVMConstInt(byte, 0u, 0), LLVMConstInt(LLVMIntTypeInContext(context, 64u), block.bytes, 0), (u32)block.alignment);
         }
         // 'tail' promises that the callee does not touch the stack of the caller
-        for (mut i32 i = 0; i < passed_on.length; i = i + 1) {
-            LLVMSetTailCall(passed_on.get(i), 0);
+        for (mut i32 i = 0; i < block.passed_on.length; i = i + 1) {
+            LLVMSetTailCall(block.passed_on.get(i), 0);
         }
-        for (mut i32 i = 0; i < frees.length; i = i + 1) {
-            LLVMInstructionEraseFromParent(frees.get(i));
-        }
-        LLVMReplaceAllUsesWith(call, slot);
-        LLVMInstructionEraseFromParent(call);
+        LLVMReplaceAllUsesWith(block.call, slot);
+        LLVMInstructionEraseFromParent(block.call);
         LLVMDisposeBuilder(builder);
     }
 }

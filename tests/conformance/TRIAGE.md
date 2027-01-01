@@ -442,7 +442,7 @@ Os 30 bloqueados dependem de recursos que o djinnc ainda não tem (contratos e t
 | Object.ObjectStructDefinition | Portar | exit code 0 |
 | Object.TypeInfoKindInt | Portar | exit code 0 |
 | Object.TypeInfoKindFloat | Portar | exit code 1 |
-| Object.TypeInfoKindPointer | Reescrito | `language_rules.djinn` BoxedTextTests.a_string_literal_boxes_as_a_pointer; um literal é `i8*`, kind 2 |
+| Object.TypeInfoKindPointer | Reescrito | `language_rules.djinn` BoxedTextTests.a_string_literal_boxes_as_str; um literal é `str`, kind 5 |
 | Object.VariadicMethodCompiles | Portar | exit code 0 |
 | Object.VariadicEmptyArgs | Portar | exit code 0 |
 | Object.VariadicArgsLength | Portar | exit code 3 |
@@ -451,7 +451,7 @@ Os 30 bloqueados dependem de recursos que o djinnc ainda não tem (contratos e t
 | Object.SyncPrintIntViaVariadic | Portar | exit code 42 |
 | Object.BoxingIRContainsKind | Reescrito | `ObjectIrTests.BoxingIRContainsKind` |
 | Object.AutoBoxPrimitiveToObject | Portar | exit code 0 |
-| Object.AutoBoxStringToObject | Reescrito | `language_rules.djinn` BoxedTextTests.a_string_literal_boxes_as_a_pointer; um literal é `i8*`, kind 2 |
+| Object.AutoBoxStringToObject | Reescrito | `language_rules.djinn` BoxedTextTests.a_string_literal_boxes_as_str; um literal é `str`, kind 5 |
 | Object.AutoBoxStructToObject | Portar | exit code 8 |
 | Object.AutoBoxStructToObjectKind | Portar | exit code 3 |
 | Object.AutoBoxFloatToObject | Portar | exit code 1 |

@@ -1,0 +1,421 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// Who may write through a 'T*' ('exclusive-pointers'), what 'new' gives ('owned-new') and pointers used after they were
+// freed (issue 397).
+struct ExclusivePointerTests {
+    const str PRELUDE = """
+import std::memory;
+import std::types;
+import std::types::constraints;
+import std::collections;
+import std::libc;
+
+unsafe static mut i32 log = 0;
+
+struct Handle : Disposable {
+    i32 id;
+    public void disposable() { unsafe { log = log * 10 + this.id; } }
+}
+struct Point {
+    i32 x;
+    i32 y;
+    public mut void bump() { this.x = this.x + 1; }
+    public i32 sum() { return this.x + this.y; }
+}
+struct Node { i32 value; Node* next; }
+struct Two { Point a; Point b; }
+struct Made { i32 value; Made(i32 given) { this.value = given; } }
+[Align(64)] struct Lane { i64 a; }
+
+owner<Point> point() { return owner<Point>({ .x = 1, .y = 2 }); }
+void both(mut Point* a, Point* b) { a.x = b.x + 1; }
+void set(mut Point* a) { a.x = 9; }
+""";
+
+    Verify* program(str body) {
+        return Verify.source($"{ExclusivePointerTests.PRELUDE}i32 main() {{\n{body}\n}}\n").with_std().with_flag("--lang=0.15")
+            .with_flag("--lang-feature=mutable-this").with_flag("--lang-feature=delete-statement")
+            .with_flag("--lang-feature=exclusive-pointers").with_flag("--lang-feature=owned-new");
+    }
+
+    void exits(str body, i32 code) {
+        this.program(body).runs(Expected.exit(code));
+    }
+
+    void is_rejected(str body, i32 code) {
+        this.program(body).diagnostics(Expected.error(code));
+    }
+
+    [Test]
+    void a_write_ends_the_other_pointers() {
+        this.is_rejected("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    Point* q = a.get();
+    p.x = 5;
+    return q.x;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void a_write_needs_a_mut_pointer() {
+        this.is_rejected("""
+    owner<Point> a = point();
+    Point* p = a.get();
+    p.x = 5;
+    return p.x;
+""", DiagnosticErrors.NEEDS_MUT);
+    }
+
+    [Test]
+    void a_mut_pointer_writes_and_reads() {
+        this.exits("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    p.x = 5;
+    return p.x;
+""", 5);
+    }
+
+    [Test]
+    void a_pointer_made_after_the_write_reads_it() {
+        this.exits("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    p.x = 5;
+    Point* q = a.get();
+    return q.x;
+""", 5);
+    }
+
+    [Test]
+    void pointers_that_only_read_can_share() {
+        this.exits("""
+    owner<Point> a = point();
+    Point* p = a.get();
+    Point* q = a.get();
+    return p.x + q.y;
+""", 3);
+    }
+
+    [Test]
+    void a_pointer_outlives_the_one_made_from_it() {
+        this.exits("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    mut Point* q = p;
+    q.x = 5;
+    p.x = p.x + 1;
+    return p.x;
+""", 6);
+    }
+
+    [Test]
+    void a_write_ends_the_pointers_made_from_it() {
+        this.is_rejected("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    mut Point* q = p;
+    p.x = 5;
+    return q.x;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void pointers_to_different_fields_are_apart() {
+        this.exits("""
+    mut Two t = {};
+    mut Point* p = &t.a;
+    mut Point* q = &t.b;
+    p.x = 3;
+    q.x = 4;
+    return p.x + q.x;
+""", 7);
+    }
+
+    [Test]
+    void pointers_to_one_field_are_not_apart() {
+        this.is_rejected("""
+    mut Two t = {};
+    mut Point* p = &t.a;
+    Point* q = &t.a;
+    p.x = 3;
+    return q.x;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void a_call_cannot_change_what_another_argument_points_at() {
+        this.is_rejected("""
+    mut owner<Point> a = point();
+    both(a.get(), a.get());
+    return 0;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void a_pointer_lives_on_after_a_call_that_changes_its_value() {
+        this.exits("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    set(p);
+    return p.x;
+""", 9);
+    }
+
+    [Test]
+    void a_mut_parameter_needs_a_mut_pointer() {
+        this.is_rejected("""
+    mut owner<Point> a = point();
+    Point* p = a.get();
+    set(p);
+    return p.x;
+""", DiagnosticErrors.NEEDS_MUT);
+    }
+
+    [Test]
+    void a_mut_method_ends_the_other_pointers() {
+        this.is_rejected("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    Point* q = a.get();
+    p.bump();
+    return q.x;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void a_mut_method_needs_a_mut_pointer() {
+        this.is_rejected("""
+    mut owner<Point> a = point();
+    Point* p = a.get();
+    p.bump();
+    return p.x;
+""", DiagnosticErrors.NEEDS_MUT);
+    }
+
+    [Test]
+    void a_mut_method_can_be_called_again_through_the_pointer() {
+        this.exits("""
+    mut owner<Point> a = point();
+    mut Point* p = a.get();
+    p.bump();
+    p.bump();
+    return p.x;
+""", 3);
+    }
+
+    [Test]
+    void a_pointer_given_two_targets_is_not_apart_from_either() {
+        this.is_rejected("""
+    mut Two t = {};
+    mut Point* p = &t.a;
+    Point* q = &t.a;
+    p = &t.b;
+    p.x = 3;
+    if (t.b.y == 0) { p = &t.a;
+    } p.x = 2;
+    return q.x;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void a_view_taken_through_a_pointer_ends_when_it_grows() {
+        this.is_rejected("""
+    mut array<i32> xs = array<i32>();
+    xs.push(1);
+    mut array<i32>* p = &xs;
+    slice<i32> s = p.as_slice();
+    p.push(2);
+    return s[0];
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void a_container_grows_through_a_pointer() {
+        this.exits("""
+    mut array<i32> xs = array<i32>();
+    mut array<i32>* p = &xs;
+    p.push(1);
+    p.push(2);
+    return p.get(1);
+""", 2);
+    }
+
+    [Test]
+    void a_call_can_change_one_field_and_read_another() {
+        this.exits("""
+    mut Two t = {};
+    both(&t.a, &t.b);
+    return t.a.x;
+""", 1);
+    }
+
+    [Test]
+    void a_pointer_made_in_each_iteration_is_new() {
+        this.exits("""
+    mut owner<Point> a = point(); mut Point* p = a.get(); for (mut i32 i = 0; i < 3; i = i + 1) { Point* q = a.get(); i32 was = q.x; p.x = was + 1; } return p.x;
+""", 4);
+    }
+
+    [Test]
+    void a_write_ends_a_pointer_for_the_next_iteration() {
+        this.is_rejected("""
+    mut owner<Point> a = point(); mut Point* p = a.get(); Point* q = a.get(); mut i32 s = 0; for (mut i32 i = 0; i < 3; i = i + 1) { s = s + q.x; p.x = i; } return s;
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void unsafe_code_answers_for_its_pointers() {
+        this.exits("""
+    mut owner<Point> a = point();
+    Point* p = a.get();
+    Point* q = a.get();
+    unsafe { p.x = 5;
+    } return q.x;
+""", 5);
+    }
+
+    [Test]
+    void new_gives_an_owner() {
+        this.exits("""
+    owner<Point> p = new Point();
+    mut Point* at = p.get();
+    at.x = 4;
+    return at.sum();
+""", 4);
+    }
+
+    [Test]
+    void new_passes_arguments_to_the_constructor() {
+        this.exits("""
+    auto p = new Made(7);
+    return p.get().value;
+""", 7);
+    }
+
+    [Test]
+    void new_keeps_the_alignment_of_the_type() {
+        this.exits("""
+    owner<Lane> p = new Lane();
+    mut Lane* l = p.get();
+    l.a = 3;
+    return (i32)l.a;
+""", 3);
+    }
+
+    [Test]
+    void new_does_not_give_a_pointer() {
+        this.is_rejected("""
+    Point* p = new Point();
+    return p.x;
+""", DiagnosticErrors.VALUE_TYPE_MISMATCH);
+    }
+
+    [Test]
+    void an_owner_gives_up_its_pointer() {
+        this.exits("""
+    Point* p = owner<Point>.into_raw(new Point());
+    i32 got = p.x;
+    unsafe { delete p;
+    } return got + 2;
+""", 2);
+    }
+
+    [Test]
+    void a_deleted_pointer_cannot_be_read() {
+        this.is_rejected("""
+    Point* p = owner<Point>.into_raw(new Point());
+    unsafe { delete p;
+    } return p.x;
+""", DiagnosticErrors.USE_AFTER_MOVE);
+    }
+
+    [Test]
+    void an_owner_from_new_disposes_its_value() {
+        this.exits("""
+    { owner<Handle> h = new Handle();
+    unsafe { Handle* at = h.get();
+    at.id = 3;
+    } } unsafe { return log;
+    }
+""", 3);
+    }
+
+    [Test]
+    void a_freed_pointer_cannot_be_read() {
+        this.is_rejected("""
+    Point* p = owner<Point>.into_raw(new Point());
+    unsafe { __djinn_free((void*)p);
+    } return p.x;
+""", DiagnosticErrors.USE_AFTER_MOVE);
+    }
+
+    [Test]
+    void a_freed_pointer_cannot_be_freed_again() {
+        this.is_rejected("""
+    Point* p = owner<Point>.into_raw(new Point());
+    unsafe { __djinn_free(p);
+    __djinn_free(p);
+    } return 0;
+""", DiagnosticErrors.USE_AFTER_MOVE);
+    }
+
+    [Test]
+    void a_pointer_read_from_a_field_is_not_followed() {
+        str source = """
+struct Node { i32 value; Node* next; }
+i32 walk(mut Node* p) {
+    mut Node* q = p.next;
+    q.value = 3;
+    p.value = 4;
+    return q.value + p.value;
+}
+i32 main() {
+    unsafe {
+        mut Node m = {};
+        mut Node n = { .next = &m };
+        return walk(&n);
+    }
+}
+""";
+        Verify.source(source).with_flag("--lang=0.15").with_flag("--lang-feature=mutable-this")
+            .with_flag("--lang-feature=exclusive-pointers").runs(Expected.exit(7));
+    }
+
+    [Test]
+    void older_sources_keep_plain_pointers() {
+        str source = """
+import std::memory;
+import std::types;
+struct Point { i32 x; i32 y; }
+i32 main() {
+    owner<Point> a = owner<Point>({ .x = 1, .y = 0 });
+    Point* p = a.get();
+    Point* q = a.get();
+    p.x = 5;
+    Point* made = new Point();
+    i32 zero = made.y;
+    unsafe { __djinn_free((void*)made); }
+    return q.x + zero;
+}
+""";
+        Verify.source(source).with_std().with_flag("--lang=0.15").runs(Expected.exit(5));
+    }
+
+    [Test]
+    void owned_new_needs_the_std() {
+        str source = """
+struct Point { i32 x; }
+i32 main() {
+    auto p = new Point();
+    return 0;
+}
+""";
+        Verify.source(source).with_flag("--lang-feature=owned-new").diagnostics(Expected.error(DiagnosticErrors.UNKNOWN_TYPE));
+    }
+}

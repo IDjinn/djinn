@@ -45,7 +45,7 @@ python_patch() {
     printf '%s' "$4" | xxd -r -p | dd of="$2" bs=1 seek="$3" conv=notrunc status=none
 }
 cp "$out/mathlib.djlib" "$out/future.djlib"
-python_patch "$out/mathlib.djlib" "$out/future.djlib" 8 "02"
+python_patch "$out/mathlib.djlib" "$out/future.djlib" 8 "03"
 if "$compiler" "$sample/app.djinn" --lib "$out/future.djlib" -o "$out/future$exe" "${flags[@]}" > "$out/future.log" 2>&1; then fail "a greater format version must be rejected"; fi
 grep -q "unsupported library version" "$out/future.log" || { cat "$out/future.log"; fail "a greater format version must say so"; }
 

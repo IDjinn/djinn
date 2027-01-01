@@ -95,4 +95,67 @@ if "$nm_tool" "$out/inl_app$exe.obj" | grep -q "inlib"; then
 fi
 "$compiler" "$out/inl_lib.djinn" --library -o "$out/inlib_o0.djlib" "${flags[@]}" > /dev/null 2>&1
 "$compiler" --inspect-lib "$out/inlib_o0.djlib" | grep -q "bitcode: *[1-9]" || fail "an unoptimized library must carry bitcode too"
+# A block that is only lent, of any alignment or of either branch, comes from the stack (issue 398); one the callee keeps
+# or frees does not. It is here and not in the conformance suite, whose binaries have stack frames.
+cat > "$out/lent.djinn" <<'SOURCE'
+import std::types;
+import std::memory;
+import std::libc;
+extern "C" { void __djinn_alloc_stats(u64* out); }
+struct Point { i64 x; i64 y; }
+[Align(64)] struct Lane { i64 a; i64 b; }
+unsafe static mut i32 seed = 3;
+unsafe static mut ptr<Point> kept = null;
+
+[NoInline] i64 look(Point* p) { return p.x + p.y; }
+[NoInline] i64 lane(Lane* p) { return p.a + p.b; }
+[NoInline] unsafe i64 keep(Point* p) { kept = (ptr<Point>)p; return p.x; }
+[NoInline] unsafe i64 free_it(Point* p) { i64 x = p.x; __djinn_free((void*)p); return x; }
+
+[NoInline] i64 lent(i64 n) { owner<Point> p = owner<Point>({ .x = n, .y = 2 }); return look(p.get()); }
+[NoInline] i64 aligned(i64 n) { owner<Lane> p = owner<Lane>({ .a = n, .b = 2 }); return lane(p.get()); }
+[NoInline] i64 kept_address(i64 n) { owner<Point> p = owner<Point>({ .x = n, .y = 2 }); unsafe { return keep(p.get()); } }
+[NoInline] unsafe i64 freed(i64 n) {
+    Point* p = (Point*)__djinn_alloc(16u);
+    p.x = n;
+    p.y = 0;
+    return free_it(p);
+}
+[NoInline] unsafe i64 branches(i64 n) {
+    mut ptr<Point> p = null;
+    if (n > 5) {
+        p = (ptr<Point>)__djinn_alloc(16u);
+        p[0] = { .x = n, .y = 1 };
+    } else {
+        p = (ptr<Point>)__djinn_alloc(16u);
+        p[0] = { .x = 7, .y = n };
+    }
+    i64 got = look((Point*)p);
+    __djinn_free((void*)p);
+    return got;
+}
+
+unsafe u64 allocations() {
+    mut u64[5] counted = {};
+    __djinn_alloc_stats(&counted[0]);
+    return counted[0];
+}
+
+i32 main() {
+    unsafe {
+        i64 n = (i64)atomic_load(&seed);
+        u64 start = allocations();
+        if (lent(n) != 5 || allocations() != start) { return 1; }
+        if (aligned(n) != 5 || allocations() != start) { return 2; }
+        if (branches(n) != 10 || branches(n + 5) != 9 || allocations() != start) { return 3; }
+        if (kept_address(n) != 3 || allocations() != start + 1u) { return 4; }
+        if (freed(n) != 3 || allocations() != start + 2u) { return 5; }
+    }
+    return 42;
+}
+SOURCE
+"$compiler" "$out/lent.djinn" --std --release --overflow=checked -o "$out/lent$exe" "${flags[@]}" > "$out/lent.log" 2>&1 || { cat "$out/lent.log"; fail "the program with lent blocks must compile"; }
+code=0
+"$out/lent$exe" || code=$?
+[ "$code" = "42" ] || fail "blocks that are only lent must come from the stack (check $code)"
 echo "PASS llvm_opt"

@@ -149,6 +149,8 @@ typedef struct djinn_io_request
     int completed;
     void* waiting_coro; // coroutine to resume when done
     struct djinn_io_request* next;
+    struct djinn_io_request* previous; // socket requests only, with next
+    int cancelled; // its task group was cancelled: the poller ends it
 
     union
     {
@@ -206,6 +208,7 @@ typedef struct
 } djinn_runtime_t;
 
 typedef struct djinn_context djinn_context_t;
+typedef struct djinn_scope djinn_scope_t;
 
 typedef struct
 {
@@ -245,6 +248,7 @@ uint64_t __djinn_call_proc(void* address, const char* data, uint64_t length, cha
 void __djinn_proc_stub(void);
 void* __djinn_jit_security_cookie_address(void);
 void __djinn_jit_security_check(uint64_t value);
+const char* __djinn_jit_stdio(int32_t index, void** address);
 void* __djinn_jit_guard_dispatch(void);
 void* __djinn_jit_guard_check(void);
 void __djinn_call_method(void* address, void* target);
@@ -421,6 +425,15 @@ int __djinn_event_loop(void* main_handle);
 void __djinn_event_loop_run(void* main_handle);
 
 void __djinn_mark_waiting(void* handle);
+
+// ── Task groups (std::sys TaskGroup) ──
+void* __djinn_scope_create(void);
+void __djinn_scope_release(void* scope);
+void __djinn_scope_cancel(void* scope);
+int32_t __djinn_scope_cancelled(void* scope);
+void __djinn_scope_spawn(void* coro_handle, void* scope);
+void __djinn_scope_wait(void* scope, int64_t milliseconds, void* coro);
+void __djinn_scope_notify(void* scope);
 int64_t __djinn_async_sleep(int64_t milliseconds, void* coro);
 void __djinn_await(void* child_handle, void* parent_handle);
 

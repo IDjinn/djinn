@@ -41,6 +41,9 @@ struct Holder {
     unsafe void drop(Holder* other) {
         delete other;
         delete(other);
+        asm(\"nop\");
+        asm volatile(\"\" ::: \"memory\");
+        asm(other);
     }
 }
 """
@@ -93,6 +96,8 @@ check("attribute inside a struct is not a keyword", not (at(27, "attribute") and
 check("attribute inside a function body is not a keyword", not (at(28, "attribute") and at(28, "attribute")[0] == "keyword"), found)
 check("delete before a name is a keyword", at(30, "delete") and at(30, "delete")[0] == "keyword", found)
 check("a call of delete is not a keyword", not (at(31, "delete") and at(31, "delete")[0] == "keyword"), found)
+check("asm before its template is a keyword", at(32, "asm") and at(32, "asm")[0] == "keyword" and at(33, "asm") and at(33, "asm")[0] == "keyword", found)
+check("a call of asm is not a keyword", not (at(34, "asm") and at(34, "asm")[0] == "keyword"), found)
 client.close()
 print("%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)

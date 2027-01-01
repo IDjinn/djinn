@@ -625,6 +625,29 @@ unsafe i32 main() {
 - In `unsafe` code the same rules hold. A pointer that is known to live longer is taken out of them with a cast through
   `void*`: `(i8*)(void*)text.data`.
 
+### Exclusive pointers
+
+The feature `exclusive-pointers` (on from language 0.16, `language-features: ['exclusive-pointers']` before; needs
+`lifetimes` and `mutable-this`) applies to a local `T*` what `&mut T` and `&T` do in Rust:
+
+```djinn
+i32 main() {
+    mut owner<Point> point = owner<Point>({ .x = 1, .y = 2 });
+    mut Point* first = point.get();
+    Point* second = point.get();
+    first.x = 5;
+    return second.x;     // E5003: 'first' changed what 'second' points at
+}
+```
+
+- `E5014`: a write through a pointer that is not `mut T*`, a `mut` method called on it, or the pointer given to a `mut T*`
+  parameter.
+- A write ends the other pointers to the same value, and those made from the one that writes. The one it was made from can be
+  used again, and then ends it. Pointers that only read can share, and pointers to different fields are apart.
+- A call cannot get a `mut T*` and another pointer to the same value.
+- `unsafe` code is exempt. A pointer that was read from a field or an element, or that a function returned without lending
+  an argument, is not followed, and neither is a write to the variable itself (`value.x = 5`).
+
 ### Types
 
 ```ebnf
@@ -699,7 +722,7 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
 block                = "{" { statement } "}" ;
 statement            = [ attributes ] ( return_stmt | if_stmt | for_stmt | while_stmt | do_while_stmt | switch_stmt | break_stmt
                      | continue_stmt | throw_statement | yield_stmt | spawn_stmt | unsafe_block | atomic_stmt | cooperative_stmt | block | local_decl | destructure
-                     | delete_stmt | expression_stmt ) ;
+                     | delete_stmt | asm_stmt | expression_stmt ) ;
 
 return_stmt          = "return" [ expression ] ";" ;
 break_stmt           = "break" ";" ;
@@ -723,6 +746,9 @@ switch_stmt          = "switch" "(" expression ")" "{" { switch_case } "}" ;
 switch_case          = ( "case" expression | "default" ) ":" { statement } ;
 expression_stmt      = expression ";" ;
 delete_stmt          = "delete" expression ";" ;                      (* contextual: before a name, "this" or "*" *)
+asm_stmt             = "asm" [ "volatile" ] "(" STRING { STRING } [ ":" [ asm_operands ] [ ":" [ asm_operands ] [ ":" [ STRING { "," STRING } ] ] ] ] ")" ";" ;
+asm_operands         = asm_operand { "," asm_operand } ;              (* first list: outputs, second: inputs, third: clobbers *)
+asm_operand          = [ "[" IDENTIFIER "]" ] STRING "(" expression ")" ;
 ```
 
 `delete p;` is the pair of `new`: it disposes the value (`disposable()`, its fields) and frees the memory with the function
@@ -735,6 +761,24 @@ from language 0.16, `language-features: ['delete-statement']` before. Without it
 - It needs `unsafe` (`E3052`): other copies of the pointer are not followed.
 - A local pointer cannot be used on the paths after it (`E5001`) until it is assigned again.
 - `--target web` has neither `new` nor `delete` (`E4008`); `--target wasm` has both.
+
+With the feature `owned-new` (on from language 0.16, `language-features: ['owned-new']` before) `new T()` is an
+`owner<T>` of `std::memory`, which disposes and frees the value at the end of its scope; `.get()` lends the pointer. It
+needs the std. `owner<T>.into_raw(value)` gives the pointer up, and `delete` then frees it. Without the feature `new` is a
+`T*` that nothing frees.
+
+A local pointer given to an `extern` function with `[FreeFn]` or `[ConstFree]` (`__djinn_free`) cannot be used on the paths
+after the call either (`E5001`), in any language version. Copies of it are not followed.
+
+`asm("template" : outputs : inputs : clobbers);` is the extended `asm` of GCC and Clang, in `unsafe` code (`E3052`) and with
+the syntax of the assembler of the target (AT&T on x86). `asm` is a word only before `("` and `volatile (`.
+
+- `%0`, `%[name]` and `%b0` are operands, `%%` a percent sign; `{att|intel}` picks the first on x86.
+- An output is a place (a `mut` variable, a field, an element) with a constraint that starts with `=` or `+`. Operands are
+  integers of 8 to 64 bits, floats and pointers; `"m"` takes any type. `"0"` puts an input where output 0 goes, with its type.
+- Without outputs, or with `volatile`, the optimizer keeps it. Tell it about memory with the clobber `"memory"`.
+- A wrong instruction is reported by the assembler, without the line of the program. `asm goto`, `asm` outside functions and
+  the web target are not supported.
 
 Range bounds: the start is inclusive unless the bracket is `(`; the end is inclusive with `..=` or `]`, exclusive with `..`
 or `)`. `for (0..5) { }` repeats without a variable. The `switch` statement has no fallthrough, except that a `case`/`default` label with no statements shares the body of the arm after it (`case 1: case 2: body`); `break` leaves it. `[AllowFallthrough]` before the `switch` makes every arm run on into the next one until a `break`. Its value is an integer, a payload-less enum, a `str` or a `string`; text labels have the same type as the value and are tested in order with `operator ==`.

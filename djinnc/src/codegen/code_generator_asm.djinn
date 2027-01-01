@@ -1,0 +1,85 @@
+namespace djinnc;
+
+impl CodeGenerator {
+    unsafe Value* gen_asm(Node* node) {
+        InlineAsm* assembly = InlineAsm.read(node.text());
+        bool x86 = Target.is_x64() || Target.is_x86();
+        i32 outputs = assembly.output_count();
+        i32 most = node.count() * 2 + 1;
+        ptr<ptr> results = CodeGenerator.array_of(most);
+        ptr<ptr> args = CodeGenerator.array_of(most);
+        ptr<ptr> params = CodeGenerator.array_of(most);
+        ptr<ptr> pointed = CodeGenerator.array_of(most);
+        ptr<ptr> addresses = CodeGenerator.array_of(most);
+        mut i32 returned = 0;
+        mut i32 given = 0;
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            AsmOperand* operand = assembly.operand(i);
+            Node* value = operand.is_output ? node.child(i)!.first()! : node.child(i)!;
+            ptr type = this.llvm_type(value.value_type());
+            if (operand.is_output) {
+                addresses[i] = this.gen_address(value);
+            }
+            if (operand.in_memory()) {
+                args[given] = operand.is_output ? addresses[i] : this.asm_memory(value);
+                pointed[given] = type;
+                given = given + 1;
+            } else if (operand.is_output) {
+                results[returned] = type;
+                returned = returned + 1;
+            } else {
+                args[given] = this.coerce(this.gen_expression(value), value.value_type());
+                given = given + 1;
+            }
+        }
+        for (mut i32 i = 0; i < outputs; i = i + 1) {
+            AsmOperand* operand = assembly.operand(i);
+            if (operand.reads_and_writes()) {
+                ptr type = this.llvm_type(node.child(i)!.first()!.value_type());
+                if (operand.in_memory()) {
+                    args[given] = addresses[i];
+                    pointed[given] = type;
+                } else {
+                    args[given] = LLVMBuildLoad2(this.builder, type, addresses[i], "asm.in");
+                }
+                given = given + 1;
+            }
+        }
+        for (mut i32 i = 0; i < given; i = i + 1) {
+            params[i] = LLVMTypeOf(args[i]);
+        }
+        mut ptr result_type = LLVMVoidTypeInContext(this.context);
+        if (returned == 1) {
+            result_type = results[0];
+        } else if (returned > 1) {
+            result_type = LLVMStructTypeInContext(this.context, results, (u32)returned, 0);
+        }
+        ptr function_type = LLVMFunctionType(result_type, params, (u32)given, 0);
+        ptr<i8> template = assembly.lower_template(x86);
+        ptr<i8> constraints = assembly.lower_constraints(x86);
+        ptr code = LLVMGetInlineAsm(function_type, template, (u64)strlen(template), constraints, (u64)strlen(constraints), assembly.is_volatile || outputs == 0 ? 1 : 0, 0, 0, 0);
+        ptr call = LLVMBuildCall2(this.builder, function_type, code, args, (u32)given, returned > 0 ? "asm.out" : "");
+        for (mut i32 i = 0; i < given; i = i + 1) {
+            if (pointed[i] != null) {
+                this.add_c_attribute(call, (u32)i + 1, "elementtype", 0, pointed[i], true);
+            }
+        }
+        mut i32 next = 0;
+        for (mut i32 i = 0; i < outputs; i = i + 1) {
+            if (!assembly.operand(i).in_memory()) {
+                ptr value = returned == 1 ? call : LLVMBuildExtractValue(this.builder, call, (u32)next, "asm.value");
+                LLVMBuildStore(this.builder, value, addresses[i]);
+                next = next + 1;
+            }
+        }
+        return Value.create(null, Types.void_type());
+    }
+
+    // An input in memory that is not a place gets one.
+    ptr asm_memory(Node* value) {
+        u32 type = value.value_type();
+        ptr slot = this.create_slot(type, "asm.memory");
+        LLVMBuildStore(this.builder, this.coerce(this.gen_expression(value), type), slot);
+        return slot;
+    }
+}

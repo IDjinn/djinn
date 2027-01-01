@@ -1,6 +1,81 @@
 #include "runtime_internal.h"
 
+/* The socket requests in flight, under socket_mutex, for cancelling those of a task group. */
+static djinn_io_request_t* socket_requests = NULL;
 
+#ifdef _WIN32
+#define SOCKETS_LOCK() EnterCriticalSection(&djinn_rt.socket_mutex)
+#define SOCKETS_UNLOCK() LeaveCriticalSection(&djinn_rt.socket_mutex)
+#else
+#define SOCKETS_LOCK() pthread_mutex_lock(&djinn_rt.socket_mutex)
+#define SOCKETS_UNLOCK() pthread_mutex_unlock(&djinn_rt.socket_mutex)
+#endif
+
+/* A request that is in the list before it is submitted; NULL without memory or in a cancelled task. */
+static djinn_io_request_t* open_request(int type, int64_t socket, int64_t* out_result, void* coro)
+{
+    DJINN_ASSERT(coro, "coro handle is NULL");
+    if (djinn_task_cancelled()) return NULL;
+    djinn_io_request_t* req = __djinn_alloc_zeroed(sizeof(djinn_io_request_t));
+    if (!req) return NULL;
+    req->type = type;
+    req->socket = socket;
+    req->out_result = out_result;
+    req->waiting_coro = coro;
+    SOCKETS_LOCK();
+    req->next = socket_requests;
+    if (socket_requests) socket_requests->previous = req;
+    socket_requests = req;
+    SOCKETS_UNLOCK();
+    return req;
+}
+
+static void close_request(djinn_io_request_t* req)
+{
+    SOCKETS_LOCK();
+    if (req->previous) req->previous->next = req->next;
+    else socket_requests = req->next;
+    if (req->next) req->next->previous = req->previous;
+    SOCKETS_UNLOCK();
+    __djinn_free(req);
+}
+
+/* Gives the result to the coroutine that waits and resumes it. */
+static void complete_request(djinn_io_request_t* req)
+{
+    void* coro = req->waiting_coro;
+    if (req->out_result) *req->out_result = req->result;
+    close_request(req);
+    if (coro) djinn_post_ready(coro);
+}
+
+/* Ends, with -1, the requests of the tasks whose group was cancelled. Called by the event-loop thread. */
+void djinn_cancel_sockets(void)
+{
+    if (!djinn_rt.running) return;
+    int found = 0;
+    SOCKETS_LOCK();
+    for (djinn_io_request_t* req = socket_requests; req; req = req->next)
+    {
+        if (req->cancelled || !djinn_coro_cancelled(req->waiting_coro)) continue;
+        req->cancelled = 1;
+        found = 1;
+#ifdef _WIN32
+        CancelIoEx((HANDLE)(SOCKET)req->socket, &req->overlapped);
+#endif
+    }
+    SOCKETS_UNLOCK();
+#ifndef _WIN32
+    if (found)
+    {
+        const uint64_t one = 1;
+        const ssize_t written = write(djinn_rt.wake_fd, &one, sizeof(one));
+        DJINN_ASSERT(written == (ssize_t)sizeof(one), "waking the socket poller failed");
+    }
+#else
+    (void)found;
+#endif
+}
 
 #ifdef _WIN32
 
@@ -44,6 +119,7 @@ DWORD WINAPI djinn_socket_poller_thread_func(LPVOID arg)
         else if (err != 0)
         {
             req->result = -1;
+            if (req->type == DJINN_IO_ACCEPT) closesocket(req->accepted_socket);
         }
         else
         {
@@ -97,28 +173,29 @@ DWORD WINAPI djinn_socket_poller_thread_func(LPVOID arg)
             }
         }
 
-        if (req->out_result)
-        {
-            *req->out_result = req->result;
-            DJINN_TRACE("wrote out_result=%lld to %p", (long long)req->result, (void*)req->out_result);
-        }
-
-        if (req->waiting_coro)
-        {
-            DJINN_TRACE("resuming coro %p after IO type=%d", req->waiting_coro, req->type);
-            djinn_post_ready(req->waiting_coro);
-        }
-        else
-        {
-            DJINN_TRACE("WARNING: no waiting_coro for IO type=%d", req->type);
-        }
-        __djinn_free(req);
+        complete_request(req);
     }
 
     return 0;
 }
 
 #else // Linux — epoll
+
+/* By the poller, between two batches of events: no event that names a request is pending here. */
+static void end_cancelled_requests(void)
+{
+    for (;;)
+    {
+        SOCKETS_LOCK();
+        djinn_io_request_t* req = socket_requests;
+        while (req && !req->cancelled) req = req->next;
+        SOCKETS_UNLOCK();
+        if (!req) return;
+        epoll_ctl(djinn_rt.epoll_fd, EPOLL_CTL_DEL, (int)req->socket, NULL);
+        req->result = -1;
+        complete_request(req);
+    }
+}
 
 void* djinn_socket_poller_thread_func(void* arg)
 {
@@ -136,10 +213,16 @@ void* djinn_socket_poller_thread_func(void* arg)
             continue;
         }
 
+        int woken = 0;
         for (int i = 0; i < n; i++)
         {
             djinn_io_request_t* req = (djinn_io_request_t*)events[i].data.ptr;
-            if (!req) continue;
+            if (!req)
+            {
+                uint64_t count;
+                woken = read(djinn_rt.wake_fd, &count, sizeof(count)) > 0;
+                continue;
+            }
 
             req->completed = 1;
 
@@ -209,15 +292,10 @@ void* djinn_socket_poller_thread_func(void* arg)
 
             if (req->completed)
             {
-                if (req->out_result)
-                    *req->out_result = req->result;
-
-                if (req->waiting_coro)
-                    djinn_post_ready(req->waiting_coro);
-
-                __djinn_free(req);
+                complete_request(req);
             }
         }
+        if (woken) end_cancelled_requests();
     }
 
     return NULL;
@@ -350,15 +428,8 @@ int64_t __djinn_socket_shutdown(int64_t socket_fd)
 
 int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* coro)
 {
-    DJINN_ASSERT(coro, "coro handle is NULL");
-
-    djinn_io_request_t* req = __djinn_alloc_zeroed(sizeof(djinn_io_request_t));
+    djinn_io_request_t* req = open_request(DJINN_IO_ACCEPT, server_sock, out_result, coro);
     if (!req) return -1;
-
-    req->type = DJINN_IO_ACCEPT;
-    req->socket = server_sock;
-    req->out_result = out_result;
-    req->waiting_coro = coro;
 
 #ifdef _WIN32
     // Create the accepted socket
@@ -366,7 +437,7 @@ int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* cor
     if (req->accepted_socket == INVALID_SOCKET)
     {
         DJINN_TRACE("WSASocket for accept failed: %d", WSAGetLastError());
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 
@@ -387,7 +458,7 @@ int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* cor
     {
         DJINN_TRACE("AcceptEx failed: %d", WSAGetLastError());
         closesocket(req->accepted_socket);
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 #else
@@ -399,7 +470,7 @@ int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* cor
         if (epoll_ctl(djinn_rt.epoll_fd, EPOLL_CTL_MOD, (int)server_sock, &ev) < 0)
         {
             DJINN_TRACE("epoll_ctl for accept failed: %d", errno);
-            __djinn_free(req);
+            close_request(req);
             return -1;
         }
     }
@@ -413,18 +484,13 @@ int64_t __djinn_async_accept(int64_t server_sock, int64_t* out_result, void* cor
 
 int64_t __djinn_async_connect(int64_t socket_fd, const char* address, int port, int64_t* out_result, void* coro)
 {
-    DJINN_ASSERT(coro, "coro handle is NULL");
     DJINN_ASSERT(address, "addr is NULL");
 
-    djinn_io_request_t* req = __djinn_alloc_zeroed(sizeof(djinn_io_request_t));
+    djinn_io_request_t* req = open_request(DJINN_IO_CONNECT, socket_fd, out_result, coro);
     if (!req) return -1;
 
     const size_t addr_len = strlen(address);
 
-    req->type = DJINN_IO_CONNECT;
-    req->socket = socket_fd;
-    req->out_result = out_result;
-    req->waiting_coro = coro;
     req->port = port;
     memcpy(req->addr, address, addr_len < sizeof(req->addr) ? addr_len : sizeof(req->addr) - 1);
     req->addr[sizeof(req->addr) - 1] = '\0';
@@ -456,7 +522,7 @@ int64_t __djinn_async_connect(int64_t socket_fd, const char* address, int port, 
     if (!ok && WSAGetLastError() != ERROR_IO_PENDING)
     {
         DJINN_TRACE("ConnectEx failed: %d", WSAGetLastError());
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 #else
@@ -464,17 +530,16 @@ int64_t __djinn_async_connect(int64_t socket_fd, const char* address, int port, 
     if (ret < 0 && errno != EINPROGRESS)
     {
         DJINN_TRACE("connect failed: %d", errno);
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 
     if (ret == 0)
     {
-        req->result = 0;
-        req->completed = 1;
+        *out_result = 0;
         __djinn_mark_waiting(coro);
         djinn_enqueue_task(&djinn_rt.ready_queue, coro);
-        __djinn_free(req);
+        close_request(req);
         return 0;
     }
 
@@ -484,7 +549,7 @@ int64_t __djinn_async_connect(int64_t socket_fd, const char* address, int port, 
     if (epoll_ctl(djinn_rt.epoll_fd, EPOLL_CTL_ADD, (int)socket_fd, &ev) < 0)
     {
         DJINN_TRACE("epoll_ctl for connect failed: %d", errno);
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 #endif
@@ -496,19 +561,14 @@ int64_t __djinn_async_connect(int64_t socket_fd, const char* address, int port, 
 
 int64_t __djinn_async_send(int64_t socket_fd, void* buffer, int64_t count, int64_t* out_result, void* coro)
 {
-    DJINN_ASSERT(coro, "coro handle is NULL");
     DJINN_ASSERT(buffer, "buf is NULL");
     DJINN_ASSERT(count > 0, "count <= 0");
 
-    djinn_io_request_t* req = __djinn_alloc_zeroed(sizeof(djinn_io_request_t));
+    djinn_io_request_t* req = open_request(DJINN_IO_SEND, socket_fd, out_result, coro);
     if (!req) return -1;
 
-    req->type = DJINN_IO_SEND;
-    req->socket = socket_fd;
     req->buffer = buffer;
     req->count = count;
-    req->out_result = out_result;
-    req->waiting_coro = coro;
 
 #ifdef _WIN32
     memset(&req->overlapped, 0, sizeof(req->overlapped));
@@ -520,7 +580,7 @@ int64_t __djinn_async_send(int64_t socket_fd, void* buffer, int64_t count, int64
     if (ret == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING)
     {
         DJINN_TRACE("WSASend failed: %d", WSAGetLastError());
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 #else
@@ -532,7 +592,7 @@ int64_t __djinn_async_send(int64_t socket_fd, void* buffer, int64_t count, int64
         if (epoll_ctl(djinn_rt.epoll_fd, EPOLL_CTL_MOD, (int)socket_fd, &ev) < 0)
         {
             DJINN_TRACE("epoll_ctl for send failed: %d", errno);
-            __djinn_free(req);
+            close_request(req);
             return -1;
         }
     }
@@ -545,21 +605,16 @@ int64_t __djinn_async_send(int64_t socket_fd, void* buffer, int64_t count, int64
 
 int64_t __djinn_async_recv(int64_t socket_fd, void* buffer, int64_t count, int64_t* out_result, void* coro)
 {
-    DJINN_ASSERT(coro, "coro handle is NULL");
     DJINN_ASSERT(buffer, "buf is NULL");
     DJINN_ASSERT(count > 0, "count <= 0");
 
     DJINN_TRACE("reading buffer size %d", (int)count);
 
-    djinn_io_request_t* req = __djinn_alloc_zeroed(sizeof(djinn_io_request_t));
+    djinn_io_request_t* req = open_request(DJINN_IO_RECV, socket_fd, out_result, coro);
     if (!req) return -1;
 
-    req->type = DJINN_IO_RECV;
-    req->socket = socket_fd;
     req->buffer = buffer;
     req->count = count;
-    req->out_result = out_result;
-    req->waiting_coro = coro;
 
 #ifdef _WIN32
     memset(&req->overlapped, 0, sizeof(req->overlapped));
@@ -572,7 +627,7 @@ int64_t __djinn_async_recv(int64_t socket_fd, void* buffer, int64_t count, int64
     if (ret == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING)
     {
         DJINN_TRACE("WSARecv failed: %d", WSAGetLastError());
-        __djinn_free(req);
+        close_request(req);
         return -1;
     }
 #else
@@ -584,7 +639,7 @@ int64_t __djinn_async_recv(int64_t socket_fd, void* buffer, int64_t count, int64
         if (epoll_ctl(djinn_rt.epoll_fd, EPOLL_CTL_MOD, (int)socket_fd, &ev) < 0)
         {
             DJINN_TRACE("epoll_ctl for recv failed: %d", errno);
-            __djinn_free(req);
+            close_request(req);
             return -1;
         }
     }

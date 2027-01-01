@@ -780,6 +780,28 @@ void __djinn_spawn(void* coro_handle)
     djinn_enqueue_task(&djinn_rt.ready_queue, coro_handle);
 }
 
+/* Starts a coroutine as a task of a group. */
+void __djinn_scope_spawn(void* coro_handle, void* scope)
+{
+    DJINN_ASSERT(coro_handle, "coro handle is NULL");
+    __djinn_runtime_ensure();
+    djinn_context_t* current = djinn_context_current();
+    djinn_context_t* context = djinn_context_with_scope(current, (djinn_scope_t*)scope);
+    djinn_context_release(current);
+    djinn_coro_entry_t* entry = insert_coro(coro_handle);
+    djinn_context_release(entry->context);
+    entry->context = context;
+    djinn_enqueue_task(&djinn_rt.ready_queue, coro_handle);
+}
+
+/* Whether a suspended coroutine belongs to a group that was cancelled. */
+int djinn_coro_cancelled(void* handle)
+{
+    const djinn_coro_entry_t* entry = find_coro(handle);
+    djinn_scope_t* scope = entry ? djinn_context_scope(entry->context) : NULL;
+    return scope && __djinn_scope_cancelled(scope);
+}
+
 /* Timers. Coroutines run on the event-loop thread, which is also the only thread that registers and fires timers,
  * so the list needs no lock. A sleeping coroutine is marked waiting (the loop does not re-enqueue it) and is put back
  * on the ready queue when its deadline passes; an idle loop sleeps until the next deadline instead of spinning. */
@@ -787,6 +809,7 @@ typedef struct djinn_timer
 {
     void* coro;
     int64_t deadline_ms;
+    void* scope; // it waits for a change in this group, until the deadline; cancelling does not end it
     struct djinn_timer* next;
 } djinn_timer_t;
 
@@ -840,17 +863,48 @@ int64_t __djinn_monotonic_us(void)
 #endif
 }
 
-int64_t __djinn_async_sleep(int64_t milliseconds, void* coro)
+static int64_t add_timer(int64_t deadline_ms, void* scope, void* coro)
 {
     DJINN_ASSERT(coro, "coro handle is NULL");
     djinn_timer_t* timer = (djinn_timer_t*)malloc(sizeof(djinn_timer_t));
     if (!timer) return -1;
     timer->coro = coro;
-    timer->deadline_ms = __djinn_monotonic_precise_ms() + (milliseconds > 0 ? milliseconds : 0) + 1;
+    timer->deadline_ms = deadline_ms;
+    timer->scope = scope;
     timer->next = djinn_timers;
     djinn_timers = timer;
     __djinn_mark_waiting(coro);
     return 0;
+}
+
+int64_t __djinn_async_sleep(int64_t milliseconds, void* coro)
+{
+    if (djinn_task_cancelled()) return -1;
+    return add_timer(__djinn_monotonic_precise_ms() + (milliseconds > 0 ? milliseconds : 0) + 1, NULL, coro);
+}
+
+/* The coroutine, which suspends right after, resumes at the next __djinn_scope_notify or when the time passes (never
+ * when it is negative). */
+void __djinn_scope_wait(void* scope, int64_t milliseconds, void* coro)
+{
+    const int64_t added = add_timer(milliseconds < 0 ? INT64_MAX : __djinn_monotonic_precise_ms() + milliseconds + 1, scope, coro);
+    DJINN_ASSERT(added == 0, "Out of memory");
+}
+
+void __djinn_scope_notify(void* scope)
+{
+    for (djinn_timer_t* timer = djinn_timers; timer; timer = timer->next)
+    {
+        if (timer->scope == scope) timer->deadline_ms = 0;
+    }
+}
+
+void djinn_cancel_timers(void)
+{
+    for (djinn_timer_t* timer = djinn_timers; timer; timer = timer->next)
+    {
+        if (!timer->scope && djinn_coro_cancelled(timer->coro)) timer->deadline_ms = 0;
+    }
 }
 
 /* Re-enqueues every due timer and returns how long (ms) the loop may sleep until the next one, or -1 if none. */
@@ -870,8 +924,11 @@ static int64_t djinn_fire_timers(void)
             free(timer);
             continue;
         }
-        const int64_t remaining = timer->deadline_ms - now;
-        if (next < 0 || remaining < next) next = remaining;
+        if (timer->deadline_ms != INT64_MAX)
+        {
+            const int64_t remaining = timer->deadline_ms - now;
+            if (next < 0 || remaining < next) next = remaining;
+        }
         link = &timer->next;
     }
     return next;

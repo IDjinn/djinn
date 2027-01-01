@@ -123,9 +123,84 @@ impl CodeGenerator {
             LLVMConstInt(i32_type, LLVMABISizeOfType(this.layout_data, this.llvm_type(type)), 0),
             LLVMBuildGlobalStringPtr(this.builder, name, "typeinfo.name"),
             LLVMConstInt(LLVMIntTypeInContext(this.context, 8), (u64)this.type_kind(type), 0),
-            LLVMConstInt(LLVMIntTypeInContext(this.context, 8), flags, 0)
+            LLVMConstInt(LLVMIntTypeInContext(this.context, 8), flags, 0),
+            this.value_thunk(type, this.equality_of(type), "$equals"),
+            this.value_thunk(type, this.hash_of(type), "$hash")
         ];
-        return LLVMConstNamedStruct(info_llvm, values.data, 5);
+        return LLVMConstNamedStruct(info_llvm, values.data, 7);
+    }
+
+    // What 'object' calls to compare two boxed values of a struct or a union.
+    FunctionInfo*? equality_of(u32 type) {
+        mut FunctionInfo*? walk = this.value_method(type, "operator==");
+        while (walk != null) {
+            IdList* params = walk.param_types!;
+            if (this.can_call_boxed(walk) && !walk.is_instance && walk.return_type == Types.bool_type()
+                && params.length == 2 && params.get(0) == type && params.get(1) == type) {
+                return walk;
+            }
+            walk = walk.overload;
+        }
+        return null;
+    }
+
+    FunctionInfo*? hash_of(u32 type) {
+        mut FunctionInfo*? walk = this.value_method(type, "hash");
+        while (walk != null) {
+            if (this.can_call_boxed(walk) && walk.is_instance && walk.return_type == Types.integer(64, false) && walk.param_types!.length == 1) {
+                return walk;
+            }
+            walk = walk.overload;
+        }
+        return null;
+    }
+
+    FunctionInfo*? value_method(u32 type, str name) {
+        i32 kind = this.type_kind(type);
+        StructInfo*? owner = this.reflectable_info(type);
+        if (owner == null || (kind != ReflectionKind.STRUCT && kind != ReflectionKind.UNION)) {
+            return null;
+        }
+        SymbolTable* symbols = this.symbols;
+        return symbols.find_method(owner, Ast.intern_base_name(name.data, (i32)name.length));
+    }
+
+    bool can_call_boxed(FunctionInfo* function) {
+        return function.function != null && !function.is_disabled && !function.is_template && !function.is_async && !function.has_throws;
+    }
+
+    // A function '__djinn_invoke_call' can call: the value, the other operand or null, and where the result goes.
+    unsafe ptr value_thunk(u32 type, FunctionInfo*? function, str suffix) {
+        if (function == null) {
+            return this.null_pointer();
+        }
+        ptr pointer_llvm = LLVMPointerTypeInContext(this.context, 0);
+        ByteBuffer* name = ByteBuffer.create();
+        SymbolTable* symbols = this.symbols;
+        symbols.describe_type(type, name);
+        name.append(suffix);
+        arr<ptr> params = [pointer_llvm, pointer_llvm, pointer_llvm];
+        ptr thunk = LLVMAddFunction(this.module, name.cstr(), LLVMFunctionType(LLVMVoidTypeInContext(this.context), params.data, 3, 0));
+        this.make_linkonce(thunk, name.cstr());
+        ptr saved = LLVMGetInsertBlock(this.builder);
+        ptr location = LLVMGetCurrentDebugLocation2(this.builder);
+        LLVMSetCurrentDebugLocation2(this.builder, (ptr)0);
+        LLVMPositionBuilderAtEnd(this.builder, LLVMAppendBasicBlockInContext(this.context, thunk, "entry"));
+        IdList* types = function.param_types!;
+        arr<ptr> args = [LLVMGetParam(thunk, 0), LLVMGetParam(thunk, 1)];
+        for (mut i32 i = 0; i < types.length; i = i + 1) {
+            if (!Types.is_pointer(types.get(i))) {
+                args.data[i] = LLVMBuildLoad2(this.builder, this.llvm_type(types.get(i)), args.data[i], "operand");
+            }
+        }
+        ptr result = LLVMBuildCall2(this.builder, function.function_type, function.function, args.data, (u32)types.length, "result");
+        LLVMBuildStore(this.builder, result, LLVMGetParam(thunk, 2));
+        LLVMBuildRetVoid(this.builder);
+        if (saved != null) {
+            LLVMPositionBuilderAtEnd(this.builder, saved);
+        }
+        LLVMSetCurrentDebugLocation2(this.builder, location);
+        return thunk;
     }
 
     ptr type_info_of(u32 type) {
