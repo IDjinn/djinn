@@ -42,6 +42,8 @@ extern LPFN_CONNECTEX djinn_pfn_connect_ex;
 #define DJINN_THREAD_FN(name) void* name(void* arg)
 #endif
 
+void* djinn_try_alloc(size_t size);
+
 DJINN_THREAD_FN(djinn_file_io_thread_func);
 DJINN_THREAD_FN(djinn_socket_poller_thread_func);
 DJINN_THREAD_FN(djinn_worker_thread);

@@ -39,6 +39,8 @@ extern unsigned char __heap_base;
 #define HEADER 16u
 #define SMALL_CLASSES 13
 #define SMALL_LIMIT (16u << (SMALL_CLASSES - 1))
+// leaves room to round a size up and to add the header
+#define BLOCK_LIMIT ((size_t)-1 - 65536u)
 
 typedef struct free_block
 {
@@ -59,10 +61,11 @@ static uintptr_t grow_heap(size_t bytes)
         heap_top = ((uintptr_t)&__heap_base + 15u) & ~(uintptr_t)15u;
         heap_end = (uintptr_t)__builtin_wasm_memory_size(0) * 65536u;
     }
-    if (heap_top + bytes > heap_end)
+    // compared as a difference: 'heap_top + bytes' can wrap around
+    if (bytes > heap_end - heap_top)
     {
-        size_t missing = heap_top + bytes - heap_end;
-        size_t pages = (missing + 65535u) / 65536u;
+        size_t missing = bytes - (heap_end - heap_top);
+        size_t pages = missing / 65536u + (missing % 65536u != 0);
         if (pages < 16)
         {
             pages = 16;
@@ -96,12 +99,14 @@ static size_t capacity_of(void* pointer)
     return *(size_t*)((char*)pointer - HEADER);
 }
 
-static void* block_alloc(size_t size)
+// The size is 64 bits, as Djinn code gives it: cut to the 32 bits of an address, a huge one would become a small block.
+static void* block_alloc(uint64_t wanted)
 {
-    if (size == 0)
+    if (wanted > BLOCK_LIMIT)
     {
-        size = 1;
+        out_of_memory();
     }
+    size_t size = wanted == 0 ? 1 : (size_t)wanted;
     if (size <= SMALL_LIMIT)
     {
         int index = size_class(size);
@@ -152,7 +157,7 @@ static void block_free(void* pointer)
     large_free = block;
 }
 
-static void* block_realloc(void* pointer, size_t size)
+static void* block_realloc(void* pointer, uint64_t size)
 {
     if (!pointer)
     {
@@ -169,38 +174,48 @@ static void* block_realloc(void* pointer, size_t size)
     return grown;
 }
 
-void* malloc(uint64_t size) { return block_alloc((size_t)size); }
-void* realloc(void* pointer, uint64_t size) { return block_realloc(pointer, (size_t)size); }
+void* malloc(uint64_t size) { return block_alloc(size); }
+void* realloc(void* pointer, uint64_t size) { return block_realloc(pointer, size); }
 void free(void* pointer) { block_free(pointer); }
 
 void* calloc(uint64_t count, uint64_t size)
 {
-    size_t bytes = (size_t)(count * size);
+    uint64_t bytes;
+    if (__builtin_mul_overflow(count, size, &bytes))
+    {
+        out_of_memory();
+    }
     void* block = block_alloc(bytes);
-    __builtin_memset(block, 0, bytes);
+    __builtin_memset(block, 0, (size_t)bytes);
     return block;
 }
 
-void* __djinn_alloc(uint64_t size) { return block_alloc((size_t)size); }
-void* __djinn_malloc(uint64_t size) { return block_alloc((size_t)size); }
-void* __djinn_realloc(void* pointer, uint64_t size) { return block_realloc(pointer, (size_t)size); }
+void* __djinn_alloc(uint64_t size) { return block_alloc(size); }
+void* __djinn_realloc(void* pointer, uint64_t size) { return block_realloc(pointer, size); }
 void __djinn_free(void* pointer) { block_free(pointer); }
 
 void* __djinn_alloc_zeroed(uint64_t size)
 {
-    void* block = block_alloc((size_t)size);
+    void* block = block_alloc(size);
     __builtin_memset(block, 0, (size_t)size);
     return block;
 }
 
-// An aligned block keeps the pointer to free in the word before it.
+// The old name of the zeroing allocator, as in the native runtime.
+void* __djinn_malloc(uint64_t size) { return __djinn_alloc_zeroed(size); }
+
+// An aligned block keeps the pointer to free in the word before it. It starts zeroed, as in the native runtime.
 void* __djinn_malloc_aligned(uint64_t size, uint64_t alignment)
 {
-    if (alignment <= 16)
+    if (alignment < sizeof(void*))
     {
-        return block_alloc((size_t)size);
+        alignment = sizeof(void*);
     }
-    char* raw = (char*)block_alloc((size_t)(size + alignment + sizeof(void*)));
+    if (size > BLOCK_LIMIT || alignment > BLOCK_LIMIT)
+    {
+        out_of_memory();
+    }
+    char* raw = (char*)__djinn_alloc_zeroed(size + alignment + sizeof(void*));
     uintptr_t aligned = ((uintptr_t)raw + sizeof(void*) + (uintptr_t)alignment - 1) & ~((uintptr_t)alignment - 1);
     ((void**)aligned)[-1] = raw;
     return (void*)aligned;

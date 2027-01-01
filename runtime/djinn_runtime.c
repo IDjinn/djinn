@@ -133,6 +133,15 @@ void* __djinn_alloc(size_t size)
     return chunk;
 }
 
+// For a block that Djinn code releases with __djinn_free, where running out of memory is an answer and not the end of
+// the program: null then. A plain malloc would leave the block out of the statistics.
+void* djinn_try_alloc(size_t size)
+{
+    void* chunk = malloc(size);
+    if (chunk != NULL) djinn_stat_alloc(chunk);
+    return chunk;
+}
+
 DJINN_ATTR_MALLOC
 void* __djinn_alloc_zeroed(size_t size)
 {

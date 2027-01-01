@@ -640,12 +640,14 @@ void __djinn_runtime_init(int num_threads)
         djinn_rt.pool.thread_count = num_threads;
 #ifdef _WIN32
         djinn_rt.pool.threads = (HANDLE*)malloc(sizeof(HANDLE) * num_threads);
+        DJINN_ASSERT(djinn_rt.pool.threads, "Out of memory");
         for (int i = 0; i < num_threads; i++)
         {
             djinn_rt.pool.threads[i] = CreateThread(NULL, 0, djinn_worker_thread, &djinn_rt.pool, 0, NULL);
         }
 #else
         djinn_rt.pool.threads = (pthread_t*)malloc(sizeof(pthread_t) * num_threads);
+        DJINN_ASSERT(djinn_rt.pool.threads, "Out of memory");
         for (int i = 0; i < num_threads; i++)
         {
             pthread_create(&djinn_rt.pool.threads[i], NULL, djinn_worker_thread, &djinn_rt.pool);
@@ -746,7 +748,7 @@ void __djinn_runtime_shutdown(void)
     while (req)
     {
         djinn_io_request_t* next = req->next;
-        free(req);
+        __djinn_free(req);
         req = next;
     }
     djinn_rt.io_pending = NULL;

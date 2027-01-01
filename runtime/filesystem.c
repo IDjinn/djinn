@@ -21,10 +21,10 @@ static void djinn_path_list_push(djinn_path_list* list, const char* path)
     if (list->count == list->capacity)
     {
         list->capacity = list->capacity ? list->capacity * 2 : 64;
-        list->paths = realloc(list->paths, list->capacity * sizeof(char*));
+        list->paths = __djinn_realloc(list->paths, list->capacity * sizeof(char*));
     }
     size_t length = strlen(path);
-    char* copy = malloc(length + 1);
+    char* copy = __djinn_alloc(length + 1);
     memcpy(copy, path, length + 1);
     list->paths[list->count++] = copy;
 }
@@ -90,7 +90,7 @@ char* __djinn_list_files(const char* directory, const char* extension)
 
     size_t total = 1;
     for (size_t i = 0; i < list.count; i++) total += strlen(list.paths[i]) + 1;
-    char* result = malloc(total);
+    char* result = __djinn_alloc(total);
     size_t offset = 0;
     for (size_t i = 0; i < list.count; i++)
     {
@@ -98,10 +98,10 @@ char* __djinn_list_files(const char* directory, const char* extension)
         memcpy(result + offset, list.paths[i], length);
         offset += length;
         result[offset++] = '\n';
-        free(list.paths[i]);
+        __djinn_free(list.paths[i]);
     }
     result[offset] = '\0';
-    free(list.paths);
+    __djinn_free(list.paths);
     return result;
 }
 
@@ -158,7 +158,7 @@ static void djbatch_sequential(int write, const char** paths, char** buffers, in
         _fseeki64(file, 0, SEEK_END);
         int64_t size = _ftelli64(file);
         _fseeki64(file, 0, SEEK_SET);
-        char* buffer = size >= 0 ? (char*)malloc((size_t)size + 1) : NULL;
+        char* buffer = size >= 0 ? (char*)djinn_try_alloc((size_t)size + 1) : NULL;
         size_t got = buffer ? fread(buffer, 1, (size_t)size, file) : 0;
         fclose(file);
         if (!buffer)
@@ -368,7 +368,7 @@ int32_t __djinn_files_batch(int32_t write, int32_t use_uring, const char** paths
         else
         {
             item->size = (int64_t)info.st_size;
-            item->buffer = (char*)malloc((size_t)item->size + 1);
+            item->buffer = (char*)djinn_try_alloc((size_t)item->size + 1);
             if (!item->buffer) item->failed = 1;
         }
     }
@@ -389,7 +389,7 @@ int32_t __djinn_files_batch(int32_t write, int32_t use_uring, const char** paths
         }
         if (item->failed)
         {
-            free(item->buffer);
+            __djinn_free(item->buffer);
             lengths[i] = -1;
             continue;
         }
@@ -433,7 +433,7 @@ char* __djinn_executable_dir(void)
     while (length > 0 && buffer[length - 1] != '/') length--;
     if (length == 0) return NULL;
     buffer[length - 1] = 0;
-    char* copy = malloc(length);
+    char* copy = __djinn_alloc(length);
     memcpy(copy, buffer, length);
     return copy;
 }

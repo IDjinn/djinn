@@ -602,7 +602,7 @@ const char* __djinn_error_stack_text(void)
 {
     char buffer[DJINN_ERROR_REPORT_SIZE];
     const int used = djinn_render_frames(buffer, 0, djinn_error_stack.frames, djinn_error_stack.depth);
-    char* copy = (char*)malloc((size_t)used + 1);
+    char* copy = (char*)djinn_try_alloc((size_t)used + 1);
     if (copy == NULL) return NULL;
     memcpy(copy, buffer, (size_t)used);
     copy[used] = '\0';

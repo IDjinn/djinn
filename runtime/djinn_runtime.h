@@ -454,6 +454,7 @@ typedef struct djinn_thread
     void (*func)(void*);
     void* arg;
     volatile int alive;
+    int running; // started and not joined yet
 } djinn_thread_t;
 
 typedef struct djinn_mutex
@@ -468,6 +469,7 @@ typedef struct djinn_mutex
 djinn_thread_t* __djinn_thread_create(void (*func)(void*), void* arg);
 int __djinn_thread_start(djinn_thread_t* thread);
 void __djinn_thread_join(djinn_thread_t* thread);
+void __djinn_thread_destroy(djinn_thread_t* thread);
 int __djinn_thread_is_alive(djinn_thread_t* thread);
 void __djinn_thread_sleep(int64_t milliseconds);
 
