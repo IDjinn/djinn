@@ -7,7 +7,7 @@
 ### Added
 
 - Default arguments: `void log(str text, i32 level = 1)`. A default can use the parameters before it and call
-  `constexpr` or `consteval` functions (`i64 length = strlen(message)`). Not yet in generic functions, constructors,
+  functions (`i64 length = strlen(message)`), and is computed at each call that leaves the argument out. Not yet in generic functions, constructors,
   operators or interface methods.
 - `constexpr`, `const` and `consteval` on `extern "C"` functions, for functions the compiler can run at compile time.
 - `Arch.*` for the other architectures LLVM builds for (`Mips`, `Mips64`, `PowerPc`, `PowerPc64`, `SystemZ`, `Sparc`,
