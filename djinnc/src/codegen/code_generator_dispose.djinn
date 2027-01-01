@@ -147,16 +147,58 @@ impl CodeGenerator {
         ptr pointer_type = LLVMPointerTypeInContext(this.context, 0);
         ptr slot = LLVMBuildStructGEP2(this.builder, this.llvm_type(type), address, (u32)field.index, "owner.slot");
         ptr pointee = LLVMBuildLoad2(this.builder, pointer_type, slot, "owner.pointee");
+        // an 'owner' that is still zero, as in 'new Holder()', holds nothing
+        ptr run_block = this.new_block("owner.drop");
+        ptr next_block = this.new_block("owner.next");
+        LLVMBuildCondBr(this.builder, LLVMBuildICmp(this.builder, LlvmConst.INT_NE, pointee, LLVMConstNull(pointer_type), "owner.held"), run_block, next_block);
+        LLVMPositionBuilderAtEnd(this.builder, run_block);
         this.dispose_value(pointee, element);
+        LLVMBuildBr(this.builder, next_block);
+        LLVMPositionBuilderAtEnd(this.builder, next_block);
     }
 
-    void dispose_before_assign(Node* target, ptr address) {
+    void dispose_before_assign(Node* assign, ptr address) {
+        Node* target = assign.first()!;
         LocalVariable*? variable = this.tracked_local(target);
         if (variable != null) {
             this.emit_drop(variable);
             return;
         }
+        if (CodeGenerator.is_behind_pointer(target)) {
+            // the flag of an assignment: written in safe code, where the pointer leads to a value
+            bool first_value = this.in_constructor() && CodeGenerator.starts_at_this(target);
+            if (assign.flag() && !first_value && Ownership.needs_dispose(this.symbols, target.value_type())) {
+                this.dispose_value(address, target.value_type());
+            }
+            return;
+        }
         this.dispose_replaced_field(target, address);
+    }
+
+    // '*p', 'p.field' or 'call().field.field', but not 'this.field' nor what a local or 'this' reaches through its fields.
+    static bool is_behind_pointer(Node* target) {
+        if (target.kind() == NodeKind::UNARY) {
+            return target.op_kind() == TokenKind::STAR;
+        }
+        if (target.kind() != NodeKind::FIELD_ACCESS || target.symbol_kind() != SymbolKind.FIELD) {
+            return false;
+        }
+        Node* base = CodeGenerator.place_root(target);
+        return Types.is_pointer(base.value_type()) && !(base.kind() == NodeKind::IDENTIFIER && base.name() == Atoms.THIS_ATOM);
+    }
+
+    static Node*'a place_root<'a>(Node*'a target) {
+        mut Node* base = target.first()!;
+        while (base.kind() == NodeKind::FIELD_ACCESS) {
+            base = base.first()!;
+        }
+        return base;
+    }
+
+    // '*this.pointer' or '*pointer', memory that a constructor is filling in
+    static bool starts_at_this(Node* target) {
+        Node* base = CodeGenerator.place_root(target);
+        return base.kind() == NodeKind::IDENTIFIER && (base.name() == Atoms.THIS_ATOM || base.symbol_kind() == SymbolKind.IMPLICIT_FIELD);
     }
 
     bool in_constructor() {
@@ -178,16 +220,12 @@ impl CodeGenerator {
         }
         mut LocalVariable*? root = null;
         if (explicit) {
-            mut Node* base = target.first()!;
-            while (base.kind() == NodeKind::FIELD_ACCESS) {
-                base = base.first()!;
-            }
-            if (base.kind() != NodeKind::IDENTIFIER || base.symbol_kind() != SymbolKind.LOCAL) {
+            Node* base = CodeGenerator.place_root(target);
+            if (base.kind() != NodeKind::IDENTIFIER || (base.symbol_kind() != SymbolKind.LOCAL && base.symbol_kind() != SymbolKind.IMPLICIT_FIELD)) {
                 return;
             }
-            root = (LocalVariable*)base.symbol();
-            if (Types.is_pointer(root.type) && root.name_atom != Ast.intern_base_name("this", 4)) {
-                return;
+            if (base.symbol_kind() == SymbolKind.LOCAL) {
+                root = (LocalVariable*)base.symbol();
             }
         }
         if (root == null || root.drop_flag == null) {

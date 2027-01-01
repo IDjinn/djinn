@@ -64,7 +64,8 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
 - Unions never dispose their payload. A local moves when used as a variant payload. Moving a name bound by `is` or a
   `switch` arm also moves the matched local (`E5001` on reuse); from a field, element or pointer it is `E5008`.
 - `Disposable` (`void disposable()`) runs at end of scope in reverse order, before `return`/`throw`/propagation, on
-  `break`/`continue` and on reassignment; drop flags exist only for variables that are moved or uninitialized. Temporaries,
+  `break`/`continue` and on reassignment, also through a pointer (`cell.held = x`, `*p = x`) unless the code is `unsafe`,
+  which may be filling in raw memory (the flag of the `ASSIGN` node); drop flags exist only for variables that are moved or uninitialized. Temporaries,
   values moved into containers and coroutines cancelled while suspended are not disposed. `Cloneable<T>` is the explicit copy.
 - **Borrow checker**: `T* p = &x;` (safe pointer to a local) borrows `x` until `p` leaves scope. While live, assigning,
   `x++` or moving `x` is an error, and a second `&x` is an error when `x` is `mut` (exclusive); borrows of immutable `x`
@@ -101,8 +102,10 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
   assignment to a local nothing borrows (`LocalVariable.is_lent`, set by `BorrowFlow`) call it directly, and a local
   every `return` gives back lives in the destination from its declaration.
 - **Pointers across a suspend** (`POINTER_ACROSS_SUSPEND`, E5010): a local or parameter of type `T*`/`ptr<T>` declared before an `await` cannot be used after it (a resume may happen on another thread; atomic pointer access is not implemented, issue #54). Assigning it again re-arms it. Exempt: `void*` handles, `this`, and uses inside `unsafe`. Not tracked: `.sync`, loops that carry the pointer into the next iteration, `str`/`arr`/`slice` views.
-- Heap ownership types live in `std/memory`: `owner<T>` (single owner, frees on dispose), `shared<T>` (atomic refcount),
-  plus `arena`, `pool` and `allocator`.
+- Ownership types live in `std/memory`: `owner<T>` (single owner; `home` says which arena or pool the memory goes back to,
+  null for the heap), `shared<T>` (atomic refcount), plus `arena`, `pool` and `allocator`, whose `create<T>(value)` gives an
+  `owner<T>`. `BorrowFlow` reads the bodies of a library's generics for what they lend, so `std.djlib` and the std from
+  source get the same errors.
 
 ### Compile-time evaluation
 

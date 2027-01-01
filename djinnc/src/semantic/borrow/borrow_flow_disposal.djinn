@@ -22,7 +22,15 @@ impl BorrowFlow {
         i32 known = this.origins!.length;
         for (mut i32 i = 0; i < known; i = i + 1) {
             BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
-            if (!BorrowSet.has(set, i) || !entry.is_local() || entry.variable == holder) {
+            if (!BorrowSet.has(set, i) || entry.variable == holder) {
+                continue;
+            }
+            // 'region.reset()' took back the memory of a value that is still to be disposed
+            if (entry.kind == BorrowOrigin.CHANGED && this.disposes_pointee(holder.type)) {
+                this.report_disposal(holder, entry);
+                return;
+            }
+            if (!entry.is_local()) {
                 continue;
             }
             if (entry.kind == BorrowOrigin.LOCAL && !BorrowFlow.opened_after(this.open, gone, entry.variable!)) {
@@ -41,20 +49,41 @@ impl BorrowFlow {
         message.append("'");
         message.append(holder.name);
         message.append("' borrows '");
-        message.append(entry.variable!.name);
-        if (entry.kind == BorrowOrigin.INVALIDATED) {
+        message.append(this.source_name(entry));
+        if (entry.kind == BorrowOrigin.CHANGED) {
+            message.append("', which was changed before '");
+        } else if (entry.kind == BorrowOrigin.INVALIDATED) {
             message.append("', which was moved or assigned before '");
         } else {
             message.append("', which ends before '");
         }
         message.append(holder.name);
         message.append("' is disposed");
-        if (entry.kind != BorrowOrigin.INVALIDATED) {
+        if (entry.kind != BorrowOrigin.INVALIDATED && entry.kind != BorrowOrigin.CHANGED) {
             message.append(": declare '");
             message.append(entry.variable!.name);
             message.append("' first");
         }
-        this.error(at, DiagnosticErrors.BORROW_OUTLIVES_VALUE, message.cstr());
+        this.error(at, entry.kind == BorrowOrigin.CHANGED ? DiagnosticErrors.BORROW_CONFLICT : DiagnosticErrors.BORROW_OUTLIVES_VALUE, message.cstr());
+    }
+
+    // Whether disposing a value of the type disposes one behind a pointer too: an 'owner<T>' of a 'T' that needs it.
+    unsafe bool disposes_pointee(u32 type) {
+        SymbolTable* symbols = this.symbols;
+        if (!Ownership.needs_dispose(symbols, type)) {
+            return false;
+        }
+        StructInfo* info = this.types.struct_of(type) ?: return false;
+        PointerList* fields = info.fields ?: return false;
+        bool owner = info.origin != null && info.origin!.name_atom == Ast.intern_base_name("owner", 5);
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            bool behind = owner && Types.is_pointer(field.type) && Ownership.needs_dispose(symbols, Types.element(field.type));
+            if (behind || this.disposes_pointee(field.type)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether disposing a value of the type may read something it borrows from the local of 'entry'.
