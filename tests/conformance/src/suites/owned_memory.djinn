@@ -1,0 +1,308 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// Who frees what: the owners that allocators give out, forged owners, and values replaced through a pointer (issue 397).
+struct OwnedMemoryTests {
+    // 'log' takes two digits for each value that is disposed, so an exit code tells which ones and in what order.
+    const str PRELUDE = """
+import std::memory;
+import std::types;
+import std::types::constraints;
+
+unsafe static mut i32 log = 0;
+
+struct Handle : Disposable {
+    i32 id;
+    public void disposable() { unsafe { log = log * 10 + this.id; } }
+}
+struct Cell { Handle held; }
+struct Point { i32 x; i32 y; }
+
+Handle handle(i32 id) { return { .id = id }; }
+""";
+
+    void exits(str body, i32 code) {
+        Verify.source($"{OwnedMemoryTests.PRELUDE}{body}").with_std().with_flag("--lang=0.15").runs(Expected.exit(code));
+    }
+
+    void is_rejected(str body, i32 code) {
+        Verify.source($"{OwnedMemoryTests.PRELUDE}{body}").with_std().with_flag("--lang=0.15")
+            .with_flag("--lang-feature=mutable-this").diagnostics(Expected.error(code));
+    }
+
+    // --- a value replaced through a pointer
+
+    [Test]
+    void a_field_behind_a_pointer_disposes_what_it_held() {
+        this.exits("""
+void replace(Cell* cell) { cell.held = handle(2); }
+i32 main() {
+    { mut Cell cell = { .held = handle(1) }; replace(&cell); }
+    unsafe { return log; }
+}
+""", 12);
+    }
+
+    [Test]
+    void a_dereferenced_pointer_disposes_what_it_held() {
+        this.exits("""
+void replace(Handle* held) { *held = handle(2); }
+i32 main() {
+    { mut Handle held = handle(1); replace(&held); }
+    unsafe { return log; }
+}
+""", 12);
+    }
+
+    [Test]
+    void a_field_of_an_owned_value_disposes_what_it_held() {
+        this.exits("""
+i32 main() {
+    { owner<Cell> cell = owner<Cell>({ .held = handle(1) }); cell.get().held = handle(2); }
+    unsafe { return log; }
+}
+""", 12);
+    }
+
+    [Test]
+    void fields_without_this_dispose_what_they_held() {
+        this.exits("""
+struct Pair {
+    Cell near;
+    Cell* far;
+    public void replace() { near.held = handle(3); far.held = handle(4); }
+}
+i32 main() {
+    {
+        mut Cell far = { .held = handle(2) };
+        mut Pair pair = { .near = { .held = handle(1) }, .far = &far };
+        pair.replace();
+        unsafe { if (log != 12) { return 1; } }
+    }
+    unsafe { return log - 1200; }
+}
+""", 34);
+    }
+
+    [Test]
+    void unsafe_code_fills_in_raw_memory() {
+        this.exits("""
+import std::libc;
+i32 main() {
+    unsafe {
+        Cell* cell = (Cell*)__djinn_alloc(sizeof(Cell));
+        cell.held = handle(1);
+        __djinn_free((void*)cell);
+        return log + 7;
+    }
+}
+""", 7);
+    }
+
+    [Test]
+    void a_constructor_fills_in_the_memory_it_allocates() {
+        this.exits("""
+import std::libc;
+struct Box : Disposable {
+    Handle* held;
+    Box(i32 id) {
+        unsafe { this.held = (Handle*)__djinn_alloc(sizeof(Handle)); }
+        *this.held = handle(id);
+    }
+    public void disposable() { unsafe { __djinn_free((void*)this.held); } }
+}
+i32 main() {
+    { Box box = Box(1); }
+    unsafe { return log + 7; }
+}
+""", 7);
+    }
+
+    [Test]
+    void owners_that_start_at_zero_hold_nothing() {
+        this.exits("""
+struct Holder { owner<Handle> one; shared<Handle> many; }
+unsafe Holder* empty() { return new Holder(); }
+i32 main() {
+    Holder* holder = empty();
+    holder.one = owner<Handle>(handle(1));
+    holder.many = shared<Handle>(handle(2));
+    unsafe { if (log != 0) { return 90; } }
+    holder.one = owner<Handle>(handle(3));
+    holder.many = shared<Handle>(handle(4));
+    unsafe { return log; }
+}
+""", 12);
+    }
+
+    // --- an owner is built only by its constructor or an allocator
+
+    [Test]
+    void a_second_owner_of_the_same_memory() {
+        this.is_rejected("""
+i32 main() {
+    owner<Point> a = owner<Point>({ .x = 1, .y = 2 });
+    owner<Point> b = { .pointer = a.pointer };
+    return 0;
+}
+""", DiagnosticErrors.UNSAFE_REQUIRED);
+    }
+
+    [Test]
+    void an_owner_of_a_local() {
+        this.is_rejected("""
+i32 main() {
+    Point a = { .x = 1, .y = 2 };
+    owner<Point> b = { .pointer = &a };
+    return 0;
+}
+""", DiagnosticErrors.UNSAFE_REQUIRED);
+    }
+
+    [Test]
+    void a_second_shared_without_a_clone() {
+        this.is_rejected("""
+i32 main() {
+    shared<Point> a = shared<Point>({ .x = 1, .y = 2 });
+    shared<Point> b = { .block = a.block };
+    return 0;
+}
+""", DiagnosticErrors.UNSAFE_REQUIRED);
+    }
+
+    [Test]
+    void a_generic_struct_may_mark_its_fields_as_trusted() {
+        this.is_rejected("""
+[UnsafeFields]
+struct Window<T> { ptr<T> items; u32 length; }
+void widen(Window<i32>* window) { window.length = 4; }
+i32 main() { return 0; }
+""", DiagnosticErrors.UNSAFE_REQUIRED);
+    }
+
+    // --- the owners that an arena, a pool and an allocator give out
+
+    [Test]
+    void an_arena_and_a_pool_give_owners() {
+        this.exits("""
+i32 main() {
+    {
+        arena region = arena(256u);
+        pool blocks = pool(32u, 4u);
+        owner<Handle> first = region.create(handle(1));
+        {
+            owner<Handle> second = blocks.create(handle(2));
+            if (blocks.in_use() != 1u) { return 90; }
+        }
+        if (blocks.in_use() != 0u) { return 91; }
+        if (first.get().id != 1) { return 92; }
+    }
+    unsafe { return log; }
+}
+""", 21);
+    }
+
+    [Test]
+    void an_allocator_gives_owners_of_the_memory_it_stands_for() {
+        this.exits("""
+i32 main() {
+    arena region = arena(256u);
+    pool blocks = pool(32u, 4u);
+    {
+        allocator any = allocator.heap();
+        owner<Handle> first = any.create(handle(1));
+        allocator pooled = allocator.from_pool(&blocks);
+        owner<Handle> second = pooled.create(handle(2));
+        allocator regional = allocator.from_arena(&region);
+        owner<Handle> third = regional.create(handle(3));
+        if (blocks.in_use() != 1u || region.allocated() == 0u) { return 90; }
+        if (first.get().id + second.get().id + third.get().id != 6) { return 91; }
+    }
+    if (blocks.in_use() != 0u) { return 92; }
+    unsafe { return log - 300; }
+}
+""", 21);
+    }
+
+    [Test]
+    void an_owner_that_outlives_its_arena() {
+        this.is_rejected("""
+owner<Point> make() {
+    arena region = arena(64u);
+    return region.create<Point>({ .x = 1, .y = 2 });
+}
+i32 main() { return 0; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void an_owner_that_outlives_its_pool() {
+        this.is_rejected("""
+owner<Point> make() {
+    pool blocks = pool(64u, 2u);
+    allocator source = allocator.from_pool(&blocks);
+    return source.create<Point>({ .x = 1, .y = 2 });
+}
+i32 main() { return 0; }
+""", DiagnosticErrors.BORROW_OUTLIVES_VALUE);
+    }
+
+    [Test]
+    void an_owner_used_after_its_pool_moved() {
+        this.is_rejected("""
+void eat(pool blocks) { }
+i32 main() {
+    pool blocks = pool(64u, 2u);
+    owner<Point> point = blocks.create<Point>({ .x = 1, .y = 2 });
+    eat(blocks);
+    return point.get().x;
+}
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void an_owner_disposed_after_its_arena_was_reset() {
+        this.is_rejected("""
+i32 main() {
+    mut arena region = arena(64u);
+    owner<Handle> held = region.create(handle(1));
+    region.reset();
+    return 0;
+}
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+
+    [Test]
+    void an_arena_is_reset_after_its_owners_are_gone() {
+        this.exits("""
+void eat(owner<Handle> held) { }
+i32 main() {
+    mut arena region = arena(64u);
+    { owner<Handle> held = region.create(handle(1)); }
+    eat(region.create(handle(2)));
+    region.reset();
+    unsafe { return log; }
+}
+""", 12);
+    }
+
+    // --- what a generic of a library lends is read from its body
+
+    [Test]
+    void a_pointer_into_a_shared_value_changed_through_a_clone() {
+        this.is_rejected("""
+struct Holder { owner<Handle> held; }
+void replace(mut Holder* holder) { holder.held = owner<Handle>(handle(2)); }
+i32 main() {
+    mut shared<Holder> a = shared<Holder>({ .held = owner<Handle>(handle(1)) });
+    mut shared<Holder> b = a.clone();
+    Handle* inner = a.get().held.get();
+    replace(b.get());
+    return inner.id;
+}
+""", DiagnosticErrors.BORROW_CONFLICT);
+    }
+}
