@@ -2,8 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Arch.*` for the other architectures LLVM builds for (`Mips`, `Mips64`, `PowerPc`, `PowerPc64`, `SystemZ`, `Sparc`,
+  `Sparc64`, `LoongArch64`, `Avr`, `Msp430`, `Wasm64`, `AnyArm`), `Platform.FreeBsd`, `OpenBsd`, `NetBsd`, `TvOs`,
+  `WatchOs`, `VisionOs`, `Wasi`, `Apple` and `Unix`, `Runtime.PointerBits` and `Runtime.CacheLineSize`.
+  With the std, `PointerSize` and `CacheLineSize` are `Bytes` and `PointerBits` is `Bits` (`.count()` gives the number). The std
+  declares `Endian`, `ABI`, `Threads`, `CPU` and the other members the compiler already had, so editors know them.
+- `Build.ArtifactCache` and `artifact-cache:` in `djinn.proj`. `Build.StaticCache` and `static-cache:` still work.
+- `[Location]` fills `str expression` with the call as it was written.
+- `[Issue("id", "description", "url")]` in `std::util`. The VS Code extension shows it on hover and, with
+  `djinn.issues.showState`, the state of a GitHub issue or pull request.
+- The language server explains the words of `[Platform(...)]` on hover and completes them.
+
+### Changed
+
+- The text fields of the std attributes (`Location.fileName`, `Deprecated.message`, `Llvm.attr`, `Target.features`,
+  `Simd.operation`) are `str`.
+- The `naming` hint asks for UPPER_CASE constants.
+
 ### Fixed
 
+- `Location.fileName` was always empty.
 - The `djinnc_parser` fuzz target reset the compiler state after each input but not the list of `[Suppress]` warning scopes,
   so the next input read freed memory and the fuzzer reported false SEGVs.
 - A `uow` whose `writes(...)` place has no variable at its root (`writes(9)`) crashed the compiler with a null pointer panic;
