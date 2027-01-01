@@ -8,6 +8,10 @@
   `exit` and `abort` of `std::libc`, the runtime functions behind them and `Expect.fail`. A null check that ends in one
   of them narrows the pointer after it.
 
+### Fixed
+
+- The language server crashed when a file was opened before `initialized` and its check came due.
+
 ## [0.15.10] - 2026-12-31
 
 ### Added
