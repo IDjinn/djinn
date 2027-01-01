@@ -202,7 +202,7 @@ build of the program does not invalidate it. The program takes from it only the 
   under its name (`$islands`), so a program built from a `[Application(render: server)]` app is its `[Client]` islands
   and nothing the page itself does. The runtime keeps only the declarations the program reaches. A native server with
   `--program app.js` (or an `app.js` in `--public`) writes the `<script>` for them and a `modulepreload` of the runtime,
-  sends the runtime with `Cache-Control: immutable` (`static-cache: <seconds>` in the `compiler:` section of `djinn.proj`, available to code as `Build.StaticCache`, a year by default; `--cache <seconds>` on the server wins; never in a debug build) and writes a program of
+  sends the runtime with `Cache-Control: immutable` (`artifact-cache: <seconds>` in the `compiler:` section of `djinn.proj`, available to code as `Build.ArtifactCache`, a year by default; `--cache <seconds>` on the server wins; never in a debug build) and writes a program of
   at most 2048 bytes into the page. See `libs/ui/README.md`.
 - `async` functions are JavaScript `async` functions, a `task` is a promise and `spawn` starts it; `Task.delay` and
   `Task.pause` work. `.sync` cannot block a page and is an error unless the function never suspends.

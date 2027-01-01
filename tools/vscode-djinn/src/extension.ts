@@ -4,6 +4,7 @@ import { DebugAdapterFactory, DebugProvider } from "./debug";
 import { InlineDiagnostics } from "./diagnostics";
 import { DocComments } from "./docComments";
 import { InlineFixes } from "./inlinefix";
+import { Issues } from "./issues";
 import { Libraries } from "./library";
 import { buildAs, setOutput } from "./outputcommands";
 import { IrView } from "./ir";
@@ -45,6 +46,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ...android.register(),
     ...new IrView(getInfo).register(),
     ...new Libraries(getInfo).register(),
+    ...new Issues().register(),
     vscode.commands.registerCommand("djinn.buildAs", () => buildAs(getInfo)),
     vscode.commands.registerCommand("djinn.setOutput", () => setOutput()),
     vscode.debug.registerDebugConfigurationProvider("djinn", new DebugProvider(getInfo, android)),

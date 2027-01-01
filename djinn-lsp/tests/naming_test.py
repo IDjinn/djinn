@@ -1,4 +1,4 @@
-"""The `naming` hint: PascalCase, and camelCase for private fields, parameters and locals."""
+"""The `naming` hint: PascalCase, UPPER_CASE constants, and camelCase for private fields, parameters and locals."""
 import os
 import subprocess
 import sys
@@ -15,6 +15,9 @@ SOURCE = """struct my_box {
         i32 total = this.ItemCount;
         return total + MAX_SIZE;
     }
+
+    const i32 MinValue = 1;
+    const i32 MAX_VALUE = 2;
 }
 """
 
@@ -30,6 +33,7 @@ expected = [
     "Field 'Secret' should be camelCase: 'secret'",
     "Method 'get_count' should be PascalCase: 'GetCount'",
     "Parameter 'MAX_SIZE' should be camelCase: 'maxSize'",
+    "Constant 'MinValue' should be UPPER_CASE: 'MIN_VALUE'",
 ]
 if sorted(found) != sorted(expected):
     print("FAIL", listed)
