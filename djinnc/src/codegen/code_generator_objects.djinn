@@ -24,6 +24,43 @@ impl CodeGenerator {
         return LLVMBuildCall2(this.builder, allocator_type, allocator, args.data, 2, "alloc.aligned");
     }
 
+    // The pair of 'allocate_aligned': the alignment of the type says which allocator gave the block.
+    unsafe void free_aligned(ptr memory, u32 alignment) {
+        bool aligned = alignment > 16;
+        ptr<i8> name = aligned ? "__djinn_free_aligned" : "__djinn_free";
+        arr<ptr> params = [LLVMPointerTypeInContext(this.context, 0)];
+        ptr function_type = LLVMFunctionType(LLVMVoidTypeInContext(this.context), params.data, 1, 0);
+        mut ptr function = LLVMGetNamedFunction(this.module, name);
+        if (function == null) {
+            function = LLVMAddFunction(this.module, name, function_type);
+        }
+        this.mark_allocation(function, AllocKind.FREE, aligned ? "djinn_aligned" : "djinn", false, -1, 0, -1);
+        arr<ptr> args = [memory];
+        LLVMBuildCall2(this.builder, function_type, function, args.data, 1, "");
+    }
+
+    unsafe Value* gen_delete(Node* node) {
+        Node* operand = node.first()!;
+        u32 given = operand.value_type();
+        u32 inside = this.pointer_type_inside_nullable_type(given);
+        u32 type = inside != 0 ? inside : given;
+        u32 element = Types.element(type);
+        ptr memory = this.coerce(this.gen_expression(operand), type);
+        if (Ownership.needs_dispose(this.symbols, element)) {
+            // null is ignored, as when freeing it
+            ptr run_block = this.new_block("delete.drop");
+            ptr next_block = this.new_block("delete.free");
+            ptr nothing = LLVMConstNull(LLVMPointerTypeInContext(this.context, 0));
+            LLVMBuildCondBr(this.builder, LLVMBuildICmp(this.builder, LlvmConst.INT_NE, memory, nothing, "delete.held"), run_block, next_block);
+            LLVMPositionBuilderAtEnd(this.builder, run_block);
+            this.dispose_value(memory, element);
+            LLVMBuildBr(this.builder, next_block);
+            LLVMPositionBuilderAtEnd(this.builder, next_block);
+        }
+        this.free_aligned(memory, this.struct_of(element).align);
+        return Value.create(null, Types.void_type());
+    }
+
     unsafe u64 name_hash(ptr<i8> text) {
         mut u64 hash = 2166136261;
         for (mut i32 i = 0; text[i] != 0; i = i + 1) {

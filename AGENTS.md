@@ -104,7 +104,10 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
 - **Pointers across a suspend** (`POINTER_ACROSS_SUSPEND`, E5010): a local or parameter of type `T*`/`ptr<T>` declared before an `await` cannot be used after it (a resume may happen on another thread; atomic pointer access is not implemented, issue #54). Assigning it again re-arms it. Exempt: `void*` handles, `this`, and uses inside `unsafe`. Not tracked: `.sync`, loops that carry the pointer into the next iteration, `str`/`arr`/`slice` views.
 - Ownership types live in `std/memory`: `owner<T>` (single owner; `home` says which arena or pool the memory goes back to,
   null for the heap), `shared<T>` (atomic refcount), plus `arena`, `pool` and `allocator`, whose `create<T>(value)` gives an
-  `owner<T>`. `BorrowFlow` reads the bodies of a library's generics for what they lend, so `std.djlib` and the std from
+  `owner<T>`. `Alignment` is a `u64` that holds only powers of two. `owner` and `allocator.create` allocate above 16 bytes of
+  alignment with `__djinn_malloc_aligned`, which only `__djinn_free_aligned` frees: change both sides together.
+  `delete p` (feature `delete-statement`, `Intrinsic.DELETE`) makes the same choice as `new` (`allocate_aligned`,
+  `free_aligned`). `BorrowFlow` reads the bodies of a library's generics for what they lend, so `std.djlib` and the std from
   source get the same errors.
 
 ### Compile-time evaluation

@@ -57,6 +57,7 @@ int __djinn_thread_start(djinn_thread_t* thread)
         return -1;
     }
 #endif
+    thread->running = 1;
     return 0;
 }
 
@@ -71,6 +72,16 @@ void __djinn_thread_join(djinn_thread_t* thread)
 #else
     pthread_join(thread->handle, NULL);
 #endif
+    thread->running = 0;
+}
+
+// Frees the thread from __djinn_thread_create, after waiting for it when it was started and not joined. Not for a thread
+// to call on itself.
+void __djinn_thread_destroy(djinn_thread_t* thread)
+{
+    if (!thread) return;
+    if (thread->running) __djinn_thread_join(thread);
+    __djinn_free(thread);
 }
 
 int __djinn_thread_is_alive(djinn_thread_t* thread)
@@ -147,5 +158,5 @@ void __djinn_mutex_destroy(djinn_mutex_t* mutex)
 #else
     pthread_mutex_destroy(&mutex->mtx);
 #endif
-    free(mutex);
+    __djinn_free(mutex);
 }

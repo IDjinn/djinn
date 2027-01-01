@@ -38,6 +38,10 @@ attribute Traced(AttributeTarget.Function);
 struct Holder {
     i32 attribute;
     void run() { i32 attribute = 1; }
+    unsafe void drop(Holder* other) {
+        delete other;
+        delete(other);
+    }
 }
 """
 
@@ -87,6 +91,8 @@ check("top-level attribute is a keyword", at(24, "attribute") and at(24, "attrib
 check("attribute name is a decorator", at(24, "Traced") and at(24, "Traced")[0] == "decorator", found)
 check("attribute inside a struct is not a keyword", not (at(27, "attribute") and at(27, "attribute")[0] == "keyword"), found)
 check("attribute inside a function body is not a keyword", not (at(28, "attribute") and at(28, "attribute")[0] == "keyword"), found)
+check("delete before a name is a keyword", at(30, "delete") and at(30, "delete")[0] == "keyword", found)
+check("a call of delete is not a keyword", not (at(31, "delete") and at(31, "delete")[0] == "keyword"), found)
 client.close()
 print("%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)

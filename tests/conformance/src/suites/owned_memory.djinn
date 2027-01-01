@@ -305,4 +305,252 @@ i32 main() {
 }
 """, DiagnosticErrors.BORROW_CONFLICT);
     }
+
+    // --- the memory itself (issue 400)
+
+    [Test]
+    void a_value_with_a_large_alignment_is_aligned() {
+        str body = """
+[Align(64)]
+struct Lane { i64 a; i64 b; }
+unsafe i32 off(void* place) { return ((u64)place & 63u) == 0u ? 0 : 1; }
+unsafe u64 live() { mut u64[5] counted = {}; __djinn_alloc_stats(&counted[0]); return counted[3]; }
+
+i32 fill() {
+    owner<Lane> a = owner<Lane>({ .a = 1, .b = 2 });
+    owner<Lane> b = owner<Lane>({ .a = 1, .b = 2 });
+    owner<Lane> c = owner<Lane>({ .a = 1, .b = 2 });
+    shared<Lane> d = shared<Lane>({ .a = 1, .b = 2 });
+    shared<Lane> e = shared<Lane>({ .a = 1, .b = 2 });
+    unsafe {
+        return off((void*)a.get()) + off((void*)b.get()) + off((void*)c.get()) + off((void*)d.get()) + off((void*)e.get());
+    }
+}
+
+i32 main() {
+    unsafe {
+        u64 before = live();
+        if (fill() != 0) { return 1; }
+        if (live() != before) { return 2; }
+    }
+    return 42;
+}
+""";
+        str source = $"extern \"C\" {{ void __djinn_alloc_stats(u64* out); }}\n{OwnedMemoryTests.PRELUDE}{body}";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+        Verify.source(source).with_std().optimized(2).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_block_of_the_runtime_is_counted_before_it_is_freed() {
+        Verify.source("""
+extern "C" {
+    void __djinn_alloc_stats(u64* out);
+    i8* __djinn_list_files(i8* directory, i8* extension);
+    i8* __djinn_executable_dir();
+    void __djinn_free(void* pointer);
+}
+unsafe u64 live() { mut u64[5] counted = {}; __djinn_alloc_stats(&counted[0]); return counted[3]; }
+
+i32 main() {
+    unsafe {
+        u64 before = live();
+        __djinn_free((void*)__djinn_list_files((i8*)".", (i8*)".djinn"));
+        if (live() != before) { return 1; }
+        __djinn_free((void*)__djinn_executable_dir());
+        if (live() != before) { return 2; }
+    }
+    return 42;
+}
+""").runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_thread_is_freed_with_its_memory() {
+        Verify.source("""
+extern "C" {
+    void __djinn_alloc_stats(u64* out);
+    void* __djinn_thread_create(void* run, void* argument);
+    i32 __djinn_thread_start(void* thread);
+    void __djinn_thread_join(void* thread);
+    void __djinn_thread_destroy(void* thread);
+}
+unsafe u64 live() { mut u64[5] counted = {}; __djinn_alloc_stats(&counted[0]); return counted[3]; }
+unsafe void work(void* argument) { i32* seen = (i32*)argument; *seen = *seen + 1; }
+
+i32 main() {
+    unsafe {
+        mut i32 seen = 0;
+        u64 before = live();
+        void* joined = __djinn_thread_create((void*)&work, (void*)&seen);
+        __djinn_thread_start(joined);
+        __djinn_thread_join(joined);
+        __djinn_thread_destroy(joined);
+        void* running = __djinn_thread_create((void*)&work, (void*)&seen);
+        __djinn_thread_start(running);
+        __djinn_thread_destroy(running);   // waits for it
+        void* idle = __djinn_thread_create((void*)&work, (void*)&seen);
+        __djinn_thread_destroy(idle);
+        if (live() != before) { return 1; }
+        return seen + 40;
+    }
+}
+""").runs(Expected.exit(42));
+    }
+
+    // --- 'delete', the pair of 'new'
+
+    void delete_exits(str body, i32 code) {
+        Verify.source($"{OwnedMemoryTests.PRELUDE}{body}").with_std().with_flag("--lang-feature=delete-statement").runs(Expected.exit(code));
+    }
+
+    void delete_is_rejected(str body, i32 code) {
+        Verify.source($"{OwnedMemoryTests.PRELUDE}{body}").with_std().with_flag("--lang-feature=delete-statement")
+            .diagnostics(Expected.error(code));
+    }
+
+    [Test]
+    void delete_disposes_the_value_and_frees_it() {
+        this.delete_exits("""
+extern "C" { void __djinn_alloc_stats(u64* out); }
+unsafe u64 live() { mut u64[5] counted = {}; __djinn_alloc_stats(&counted[0]); return counted[3]; }
+[Align(64)] struct Lane { Handle held; }
+struct Link { Link* next; i32 value; }
+struct Box { Point* point; }
+unsafe void release<T>(T* value) { delete value; }
+
+i32 main() {
+    unsafe {
+        u64 before = live();
+        Cell* cell = new Cell();
+        cell.held.id = 4;
+        delete cell;
+        Lane* lane = new Lane();
+        lane.held.id = 2;
+        release(lane);
+        Box box = { .point = new Point() };
+        delete box.point;
+        mut Link* first = (Link*)0;
+        for (mut i32 i = 0; i < 3; i = i + 1) {
+            Link* link = new Link();
+            link.next = first;
+            first = link;
+        }
+        while ((void*)first != null) {
+            Link* gone = first;
+            first = gone.next;
+            delete gone;
+        }
+        if (live() != before) { return 1; }
+        return log;
+    }
+}
+""", 42);
+    }
+
+    [Test]
+    void delete_ignores_null() {
+        this.delete_exits("""
+i32 main() {
+    Handle*? nothing = null;
+    Handle*? some = handle_of(7);
+    unsafe { delete nothing; delete some; return log; }
+}
+Handle*? handle_of(i32 id) { Handle* made = new Handle(); made.id = id; return made; }
+""", 7);
+    }
+
+    [Test]
+    void a_deleted_pointer_cannot_be_used() {
+        i32 moved = DiagnosticErrors.USE_AFTER_MOVE;
+        this.delete_is_rejected("i32 main() { Point* p = new Point(); unsafe { delete p; } return p.x; }", moved);
+        this.delete_is_rejected("i32 main() { Point* p = new Point(); unsafe { delete p; delete p; } return 0; }", moved);
+        this.delete_is_rejected("i32 main() { Point* p = new Point(); for (mut i32 i = 0; i < 2; i = i + 1) { unsafe { delete p; } } return 0; }", moved);
+        this.delete_is_rejected("i32 main() { mut Point* p = new Point(); unsafe { delete p; } for (mut i32 i = 0; i < 0; i = i + 1) { p = new Point(); } return p.x; }", moved);
+    }
+
+    [Test]
+    void a_deleted_pointer_can_be_used_on_other_paths() {
+        this.delete_exits("""
+i32 main() {
+    mut Point* p = new Point();
+    p.x = 40;
+    if (p.x == 1) { unsafe { delete p; } return 1; }
+    i32 sum = p.x;
+    unsafe { delete p; }
+    while (true) { p = new Point(); p.x = 1; break; }
+    i32 more = p.x;
+    unsafe { delete p; }
+    do { p = new Point(); p.x = 1; } while (more == 9);
+    i32 last = p.x;
+    unsafe { delete p; }
+    return sum + more + last;
+}
+""", 42);
+    }
+
+    [Test]
+    void delete_needs_unsafe_and_a_pointer_to_a_struct() {
+        this.delete_is_rejected("i32 main() { Point* p = new Point(); delete p; return 0; }", DiagnosticErrors.UNSAFE_REQUIRED);
+        this.delete_is_rejected("i32 main() { i32 n = 3; unsafe { delete n; } return 0; }", DiagnosticErrors.INVALID_OPERATOR_OPERAND);
+    }
+
+    [Test]
+    void delete_is_a_name_elsewhere() {
+        this.delete_exits("""
+struct Store { i32 left; public i32 delete(i32 n) { return this.left - n; } }
+i32 delete(i32 n) { return n; }
+i32 main() { Store store = { .left = 45 }; delete(1); return store.delete(3); }
+""", 42);
+        // without the feature it can be a type
+        Verify.source("struct delete { i32 v; } i32 main() { delete d = { .v = 42 }; return d.v; }").with_flag("--lang=0.15").runs(Expected.exit(42));
+        Verify.source("struct Point { i32 x; } i32 main() { Point* p = new Point(); unsafe { delete p; } return 0; }").with_flag("--lang=0.15")
+            .diagnostics(Expected.error(DiagnosticErrors.UNEXPECTED_TOKEN));
+    }
+
+    // --- alignments
+
+    [Test]
+    void allocators_align_to_what_the_type_needs() {
+        this.exits("""
+extern "C" { void __djinn_alloc_stats(u64* out); }
+unsafe u64 live() { mut u64[5] counted = {}; __djinn_alloc_stats(&counted[0]); return counted[3]; }
+[Align(64)] struct Lane { i64 value; }
+unsafe i32 wrong(void* address, u64 alignment) { return (u64)address % alignment == 0u ? 0 : 1; }
+
+i32 main() {
+    mut i32 bad = 0;
+    unsafe {
+        u64 before = live();
+        {
+            mut arena region = arena(100u);
+            pool lanes = pool(40u, 3u, 64);
+            allocator heap = allocator.heap();
+            allocator from_region = allocator.from_arena(&region);
+            allocator from_lanes = allocator.from_pool(&lanes);
+            for (mut i32 i = 0; i < 10; i = i + 1) {
+                region.alloc(3u);
+                bad = bad + wrong((void*)region.alloc(5u, 4096), 4096u) + wrong((void*)region.alloc(5u, 8), 8u);
+                bad = bad + wrong((void*)lanes.acquire(), 64u);
+                owner<Lane> a = region.create<Lane>({ .value = 1 });
+                owner<Lane> b = lanes.create<Lane>({ .value = 1 });
+                owner<Lane> c = heap.create<Lane>({ .value = 1 });
+                owner<Lane> d = from_region.create<Lane>({ .value = 1 });
+                owner<Lane> e = from_lanes.create<Lane>({ .value = 1 });
+                bad = bad + wrong((void*)a.get(), 64u) + wrong((void*)b.get(), 64u) + wrong((void*)c.get(), 64u);
+                bad = bad + wrong((void*)d.get(), 64u) + wrong((void*)e.get(), 64u);
+            }
+        }
+        if (live() != before) { return 1; }
+    }
+    return bad + 42;
+}
+""", 42);
+    }
+
+    [Test]
+    void an_alignment_is_a_power_of_two() {
+        this.is_rejected("i32 main() { mut arena region = arena(64u); unsafe { region.alloc(4u, 3); } return 0; }", DiagnosticErrors.REFINEMENT_VIOLATED);
+        this.is_rejected("i32 main() { pool blocks = pool(64u, 2u, 0); return 0; }", DiagnosticErrors.REFINEMENT_VIOLATED);
+    }
 }

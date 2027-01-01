@@ -12,7 +12,7 @@ keyword              = "void" | "return" | "auto" | "extern" | "struct" | "names
                      | "public" | "private" | "static" | "this" | "enum" | "new" | "impl" | "where" | "async"
                      | "await" | "yield" | "spawn" | "in" | "true" | "false" | "operator" | "const" | "constexpr"
                      | "consteval" | "macro" | "is" | "null" | "throw" | "throws" | "try" | "require" | "ensure" | "unsafe" ;
-(* contextual, not reserved: "var" (same as "auto"), "union", "attribute", "opaque", "transparent", "get", "set", "typeof", "sizeof", ... *)
+(* contextual, not reserved: "var" (same as "auto"), "union", "attribute", "opaque", "transparent", "get", "set", "typeof", "sizeof", "delete", ... *)
 
 punctuation          = "(" ")" "{" "}" "[" "]" ";" "," ":" "::" "." ".." "..=" "..." "#" "$" "@" "?" "?." "??" "??=" "!." "=>" "->" ;
 operators            = "+" "-" "*" "/" "%" "++" "--" "==" "!=" "<" "<=" ">" ">=" "!" "&&" "||" "&" "|" "^" "~" "<<" ">>"
@@ -687,7 +687,7 @@ overflow_suffix      = "w" | "t" | "c" | "s" ;
 block                = "{" { statement } "}" ;
 statement            = [ attributes ] ( return_stmt | if_stmt | for_stmt | while_stmt | do_while_stmt | switch_stmt | break_stmt
                      | continue_stmt | throw_statement | yield_stmt | spawn_stmt | unsafe_block | atomic_stmt | cooperative_stmt | block | local_decl | destructure
-                     | expression_stmt ) ;
+                     | delete_stmt | expression_stmt ) ;
 
 return_stmt          = "return" [ expression ] ";" ;
 break_stmt           = "break" ";" ;
@@ -710,7 +710,19 @@ do_while_stmt        = "do" block "while" "(" expression ")" ";" ;
 switch_stmt          = "switch" "(" expression ")" "{" { switch_case } "}" ;
 switch_case          = ( "case" expression | "default" ) ":" { statement } ;
 expression_stmt      = expression ";" ;
+delete_stmt          = "delete" expression ";" ;                      (* contextual: before a name, "this" or "*" *)
 ```
+
+`delete p;` is the pair of `new`: it disposes the value (`disposable()`, its fields) and frees the memory with the function
+that matches the alignment of the type (`[Align(64)]` structs have another one). It is a feature, `delete-statement`: on
+from language 0.16, `language-features: ['delete-statement']` before. Without it `delete x;` declares `x` of a type called
+`delete`. `delete(x)` is always a call, and a function or method may be called `delete`.
+
+- The operand is a pointer to a struct (`E3041`); null is ignored. It must come from `new`: memory of `__djinn_alloc`, an
+  arena or a pool goes back where it came from.
+- It needs `unsafe` (`E3052`): other copies of the pointer are not followed.
+- A local pointer cannot be used on the paths after it (`E5001`) until it is assigned again.
+- `--target web` has neither `new` nor `delete` (`E4008`); `--target wasm` has both.
 
 Range bounds: the start is inclusive unless the bracket is `(`; the end is inclusive with `..=` or `]`, exclusive with `..`
 or `)`. `for (0..5) { }` repeats without a variable. The `switch` statement has no fallthrough, except that a `case`/`default` label with no statements shares the body of the arm after it (`case 1: case 2: body`); `break` leaves it. `[AllowFallthrough]` before the `switch` makes every arm run on into the next one until a `break`. Its value is an integer, a payload-less enum, a `str` or a `string`; text labels have the same type as the value and are tested in order with `operator ==`.

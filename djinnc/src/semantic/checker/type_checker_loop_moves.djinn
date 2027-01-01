@@ -1,10 +1,10 @@
 namespace djinnc;
 
-// A move inside a loop is a use after move when the path it is on can reach the next iteration: the value would be
-// moved, and disposed, again. 'moved' on a variable follows the order of the source, so it cannot tell. The moves made
-// on the paths that reach each point of a loop body are followed here: 'return' and 'throw' end a path, 'break' takes
-// it out of the loop, 'continue' takes it to the next iteration and an assignment gives the variable a new value.
-struct LoopMove {
+// The moves made on the paths that reach each point of a function: a use is a use after move when one of them moved the
+// variable. 'return' and 'throw' end a path, 'break' takes it out of the loop or switch, 'continue' takes it to the next
+// iteration and an assignment gives the variable a new value. A move in a loop is also an error when its path reaches the
+// next iteration: the value would be moved, and disposed, again.
+struct ValueMove {
     LocalVariable* variable;
     Node* at;
 }
@@ -41,11 +41,10 @@ struct MoveFlow {
 }
 
 impl TypeChecker {
-    unsafe void note_loop_move(Node* at, LocalVariable* variable) {
-        if (this.loop_depth == 0) {
-            return;
-        }
-        LoopMove* move = (LoopMove*)Memory.zalloc(sizeof(LoopMove));
+    // 'variable.moved' says that some path moved it, 'is_moved' that one which reaches this point did.
+    unsafe void note_move(Node* at, LocalVariable* variable) {
+        variable.moved = true;
+        ValueMove* move = (ValueMove*)Memory.zalloc(sizeof(ValueMove));
         move.variable = variable;
         move.at = at;
         MoveFlow* flow = this.moves;
@@ -53,12 +52,27 @@ impl TypeChecker {
         live.push((ptr)move);
     }
 
-    unsafe void forget_loop_moves(LocalVariable* variable) {
+    unsafe bool is_moved(LocalVariable* variable) {
+        if (!variable.moved) {
+            return false;
+        }
+        MoveFlow* flow = this.moves;
+        PointerList* live = flow.live;
+        for (mut i32 i = 0; i < live.length; i = i + 1) {
+            ValueMove* move = (ValueMove*)live.get(i);
+            if (move.variable == variable) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void forget_moves(LocalVariable* variable) {
         MoveFlow* flow = this.moves;
         PointerList* live = flow.live;
         PointerList* kept = PointerList.create();
         for (mut i32 i = 0; i < live.length; i = i + 1) {
-            LoopMove* move = (LoopMove*)live.get(i);
+            ValueMove* move = (ValueMove*)live.get(i);
             if (move.variable != variable) {
                 kept.push((ptr)move);
             }
@@ -109,6 +123,8 @@ impl TypeChecker {
     unsafe void check_loop(Node*? condition, Node*? step, Node* body, Node*? trailing) {
         MoveFlow* outer = this.moves;
         MoveFlow* flow = MoveFlow.create();
+        PointerList* entry = outer.live;
+        flow.live = MoveFlow.copy(entry);
         this.moves = flow;
         this.loop_depth = this.loop_depth + 1;
         LocalScopes* scopes = this.scopes;
@@ -123,6 +139,7 @@ impl TypeChecker {
         PointerList* before = flow.live;
         flow.live = PointerList.create();
         if (step != null) {
+            flow.live = MoveFlow.copy(entry);
             this.check_expression(step, 0);
         }
         PointerList* stepped = flow.live;
@@ -139,20 +156,27 @@ impl TypeChecker {
         this.nonnull = known_outside;
 
         // A variable declared inside the loop is new in each iteration.
-        PointerList* repeated = PointerList.create();
         PointerList* back = flow.live;
         for (mut i32 i = 0; i < back.length; i = i + 1) {
-            LoopMove* move = (LoopMove*)back.get(i);
+            ValueMove* move = (ValueMove*)back.get(i);
+            if (entry.contains((ptr)move)) {
+                continue;
+            }
             if (scopes.contains(move.variable)) {
                 Diagnostics.add_argument(move.variable.name);
-                this.error_code(move.at, DiagnosticErrors.USE_AFTER_MOVE, "use of moved value: the next iteration of the loop would move it again");
-            } else {
-                repeated.push((ptr)move);
+                this.error_code(move.at, DiagnosticErrors.USE_AFTER_MOVE, Types.is_pointer(move.variable.type)
+                    ? "use of a pointer after 'delete': the next iteration of the loop would delete it again"
+                    : "use of moved value: the next iteration of the loop would move it again");
             }
         }
-        if (this.loop_depth > 0) {
-            MoveFlow.join(outer.live, repeated);
-            MoveFlow.join(outer.live, flow.breaks);
+        // 'while (true)' and 'for (;;)' end only with a 'break', and the body of a 'do' always runs
+        bool endless = trailing == null && (condition == null || (condition.kind() == NodeKind::BOOL_LITERAL && condition.int_value() != 0));
+        if (endless || trailing != null) {
+            outer.live = PointerList.create();
         }
+        if (!endless) {
+            MoveFlow.join(outer.live, flow.live);
+        }
+        MoveFlow.join(outer.live, flow.breaks);
     }
 }
