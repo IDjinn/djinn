@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `djinnc_parser` fuzz target reset the compiler state after each input but not the list of `[Suppress]` warning scopes,
+  so the next input read freed memory and the fuzzer reported false SEGVs.
+
 ## [0.15.11] - 2026-12-31
 
 ### Changed
