@@ -1,0 +1,280 @@
+namespace djinnc;
+
+// Default arguments ('void log(str text, i32 level = 1)') become overloads: one function per number of arguments a
+// call may leave out, which declares the missing parameters as locals, in order, and calls the declared function with
+// all of them. A default is therefore read in the scope of the declaration and may use the parameters before it.
+impl Parser {
+    // The tokens where the defaults of the parameter list parsed last start, one per parameter and -1 for none; null
+    // when no parameter has one.
+    IdList*? take_defaults() {
+        IdList*? found = this.parameter_defaults;
+        this.parameter_defaults = null;
+        return found;
+    }
+
+    void reject_defaults(ptr<i8> what) {
+        IdList*? defaults = this.take_defaults();
+        if (defaults == null) {
+            return;
+        }
+        for (mut i32 i = 0; i < defaults.length; i = i + 1) {
+            i32 token = (i32)defaults.get(i);
+            if (token >= 0) {
+                this.default_error(token, what);
+                return;
+            }
+        }
+    }
+
+    void default_error(i32 token, ptr<i8> what) {
+        this.diagnostics.error(DiagnosticErrors.DEFAULT_ARGUMENT, this.line_of(token), this.column_of(token), what);
+    }
+
+    void skip_default(Node* owner) {
+        i32 token = this.current();
+        i32 queued = this.queued_count();
+        this.parse_expression();
+        if (this.queued_count() != queued) {
+            this.default_error(token, "a default argument cannot use '?:' with a guard");
+        }
+        if (this.parameter_defaults == null) {
+            IdList* none = IdList.create();
+            for (mut i32 i = 0; i < owner.count(); i = i + 1) {
+                none.push(4294967295u);
+            }
+            this.parameter_defaults = none;
+        }
+        IdList*? defaults = this.parameter_defaults;
+        defaults!.push((u32)token);
+    }
+
+    i32 queued_count() {
+        PointerList*? queued = this.queued_statements;
+        if (queued == null) {
+            return 0;
+        }
+        return queued.length;
+    }
+
+    // The index of the first parameter with a default, or -1 after reporting why the list cannot have them.
+    i32 first_default(Node* function, IdList* defaults) {
+        mut i32 first = -1;
+        for (mut i32 i = 0; i < function.count(); i = i + 1) {
+            i32 token = i < defaults.length ? (i32)defaults.get(i) : -1;
+            if (token >= 0 && first < 0) {
+                first = i;
+            } else if (token < 0 && first >= 0) {
+                this.default_error((i32)defaults.get(first), "only the last parameters can have a default value");
+                return -1;
+            }
+        }
+        if (function.is_variadic()) {
+            this.default_error((i32)defaults.get(first), "a variadic function cannot have default arguments");
+            return -1;
+        }
+        return first;
+    }
+
+    // The overloads of 'function' for the calls that leave out arguments: from 'least' arguments up to 'most'.
+    unsafe void default_overloads(Node* function, IdList* defaults, i32 first, i32 most, ptr<i8> target, PointerList* found) {
+        for (mut i32 given = first; given <= most; given = given + 1) {
+            found.push((ptr)this.default_overload(function, defaults, given, target));
+        }
+    }
+
+    unsafe Node* default_overload(Node* function, IdList* defaults, i32 given, ptr<i8> target) {
+        i32 at = function.token;
+        Node* overload = Node.create_list(NodeKind::FUNCTION, at);
+        overload.set_text(function.text());
+        overload.set_type(function.type());
+        overload.set_flag(function.flag() && function.kind() == NodeKind::FUNCTION);
+        mut i32 modifiers = function.op() & ~(FunctionModifier.ASYNC | FunctionModifier.AWAITS | FunctionModifier.BODYLESS);
+        overload.set_op(modifiers);
+        if ((modifiers & FunctionModifier.THROWS) != 0) {
+            overload.set_second(function.second());
+        }
+        for (mut i32 i = 0; i < given; i = i + 1) {
+            Node* parameter = function.child(i)!;
+            Node* copy = Node.create(NodeKind::PARAMETER, parameter.token);
+            copy.set_type(parameter.type());
+            copy.set_text(parameter.text());
+            copy.set_flag(parameter.flag());
+            overload.add(copy);
+        }
+        bool compile_time = (modifiers & FunctionModifier.COMPILE_TIME) != 0;
+        // a library compiled it: like the functions of its interface, it is left with an empty body, which gives it the
+        // same symbol on both sides
+        if (this.library_interface && !compile_time && this.generic_depth == 0) {
+            overload.set_first(Node.create_list(NodeKind::BLOCK, at));
+            return overload;
+        }
+        overload.set_first(this.default_body(function, defaults, given, target));
+        return overload;
+    }
+
+    unsafe Node* default_body(Node* function, IdList* defaults, i32 given, ptr<i8> target) {
+        i32 at = function.token;
+        Node* body = Node.create_list(NodeKind::BLOCK, at);
+        i32 saved = this.pos;
+        for (mut i32 i = given; i < function.count(); i = i + 1) {
+            Node* parameter = function.child(i)!;
+            i32 token = (i32)defaults.get(i);
+            Node* local = Node.create(NodeKind::VAR_DECL, token);
+            local.set_type(parameter.type());
+            local.set_text(parameter.text());
+            local.set_flag(parameter.flag());
+            this.pos = token;
+            local.set_first(this.parse_expression());
+            body.add(local);
+        }
+        this.pos = saved;
+
+        Node* call = Node.create_list(NodeKind::CALL, at);
+        call.set_first(this.default_callee(function, target));
+        for (mut i32 i = 0; i < function.count(); i = i + 1) {
+            Node* argument = Node.create(NodeKind::IDENTIFIER, at);
+            argument.set_text(function.child(i)!.text());
+            call.add(argument);
+        }
+
+        TypeRef*? returned = function.type();
+        bool hands_on_task = returned != null && returned.name_atom == Ast.intern_base_name("task", 4);
+        mut Node* value = call;
+        if ((function.op() & FunctionModifier.THROWS) != 0 && !hands_on_task) {
+            Node* attempt = Node.create(NodeKind::TRY_EXPR, at);
+            attempt.set_first(call);
+            value = attempt;
+        }
+        bool returns_nothing = returned != null && returned.is_void();
+        Node* statement = Node.create(returns_nothing ? NodeKind::EXPR_STMT : NodeKind::RETURN, at);
+        statement.set_first(value);
+        body.add(statement);
+        return body;
+    }
+
+    Node* default_callee(Node* function, ptr<i8> target) {
+        i32 at = function.token;
+        ptr<i8> owner = this.member_owner;
+        if (!this.in_member || owner == null) {
+            Node* name = Node.create(NodeKind::IDENTIFIER, at);
+            name.set_text(target);
+            return name;
+        }
+        Node* base = Node.create(NodeKind::IDENTIFIER, at);
+        if (function.flag()) {
+            base.set_text(owner);
+        } else {
+            base.set_text("this");
+        }
+        Node* access = Node.create(NodeKind::FIELD_ACCESS, at);
+        access.set_first(base);
+        access.set_text(target);
+        return access;
+    }
+
+    // Called once the declaration of a function is complete: queues the overloads its defaults ask for.
+    unsafe void declare_default_overloads(Node* function, IdList*? defaults) {
+        if (defaults == null || this.failed) {
+            return;
+        }
+        i32 first = this.first_default(function, defaults);
+        if (first < 0) {
+            return;
+        }
+        if (!this.in_member && (str)function.text() == "main") {
+            this.default_error((i32)defaults.get(first), "'main' cannot have default arguments");
+            return;
+        }
+        if (function.declared_params() != null) {
+            this.default_error((i32)defaults.get(first), "a generic function cannot have default arguments");
+            return;
+        }
+        PointerList* overloads = PointerList.create();
+        this.default_overloads(function, defaults, first, function.count() - 1, function.text(), overloads);
+        this.remember_overloads(function, overloads);
+    }
+
+    unsafe void remember_overloads(Node* function, PointerList* overloads) {
+        if (this.default_overloads_of == null) {
+            this.default_overloads_of = PointerList.create();
+        }
+        PointerList*? pairs = this.default_overloads_of;
+        for (mut i32 i = 0; i < overloads.length; i = i + 1) {
+            pairs!.push((ptr)function);
+            pairs!.push(overloads.get(i));
+            if (this.in_member) {
+                if (this.member_overloads == null) {
+                    this.member_overloads = PointerList.create();
+                }
+                PointerList*? members = this.member_overloads;
+                members!.push(overloads.get(i));
+            } else {
+                this.queue_declaration((Node*)overloads.get(i));
+            }
+        }
+    }
+
+    unsafe void add_member_overloads(Node* owner) {
+        PointerList*? members = this.member_overloads;
+        if (members == null) {
+            return;
+        }
+        for (mut i32 i = 0; i < members.length; i = i + 1) {
+            owner.add((Node*)members.get(i));
+        }
+        members.length = 0;
+    }
+
+    // What says how a function may be used also says it of the calls that leave arguments out.
+    unsafe void repeat_on_overloads(AttributeUse* use, Node* function) {
+        PointerList*? pairs = this.default_overloads_of;
+        str name = (str)use.name;
+        if (pairs == null || (name != "Obsolete" && name != "Deprecated" && name != "Experimental" && name != "MustUse")) {
+            return;
+        }
+        for (mut i32 i = 0; i < pairs.length; i = i + 2) {
+            if ((Node*)pairs.get(i) != function) {
+                continue;
+            }
+            AttributeUse* copy = (AttributeUse*)Memory.zalloc(sizeof(AttributeUse));
+            *copy = *use;
+            copy.target = (Node*)pairs.get(i + 1);
+            Attributes.record(copy);
+        }
+    }
+
+    // An extern function with defaults keeps its C name under a hidden one, and every form of the call, the full one
+    // included, is a function in front of it.
+    unsafe Node* extern_with_defaults(Node* raw, IdList* defaults, PointerList* overloads) {
+        i32 first = this.first_default(raw, defaults);
+        if (first < 0) {
+            return raw;
+        }
+        ptr<i8> visible = raw.text();
+        ByteBuffer* hidden = ByteBuffer.create();
+        hidden.append("__default_");
+        hidden.append(visible);
+        raw.set_text(hidden.cstr());
+        AttributeUse* symbol = (AttributeUse*)Memory.zalloc(sizeof(AttributeUse));
+        symbol.name = "Symbol";
+        symbol.text_arg = visible;
+        symbol.line = this.line_of(raw.token);
+        symbol.column = this.column_of(raw.token);
+        PointerList* uses = PointerList.create();
+        uses.push((ptr)symbol);
+        this.attach_attributes(uses, raw, AttributeTarget.FUNCTION);
+
+        bool exported = (raw.op() & (FunctionModifier.PUBLIC | FunctionModifier.INTERNAL)) != 0;
+        this.default_overloads(raw, defaults, first, raw.count(), hidden.cstr(), overloads);
+        for (mut i32 i = 0; i < overloads.length; i = i + 1) {
+            Node* overload = (Node*)overloads.get(i);
+            overload.set_text(visible);
+            mut i32 modifiers = overload.op() & ~FunctionModifier.INTERNAL;
+            if (!exported) {
+                modifiers = modifiers | FunctionModifier.PRIVATE;
+            }
+            overload.set_op(modifiers);
+        }
+        return raw;
+    }
+}

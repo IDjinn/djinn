@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+## [0.15.12] - 2027-01-01
+
 ### Added
 
+- Default arguments: `void log(str text, i32 level = 1)`. A default can use the parameters before it and call
+  functions (`i64 length = strlen(message)`), and is computed at each call that leaves the argument out. Not yet in generic functions, constructors,
+  operators or interface methods.
+- `constexpr`, `const` and `consteval` on `extern "C"` functions, for functions the compiler can run at compile time.
 - `Arch.*` for the other architectures LLVM builds for (`Mips`, `Mips64`, `PowerPc`, `PowerPc64`, `SystemZ`, `Sparc`,
   `Sparc64`, `LoongArch64`, `Avr`, `Msp430`, `Wasm64`, `AnyArm`), `Platform.FreeBsd`, `OpenBsd`, `NetBsd`, `TvOs`,
   `WatchOs`, `VisionOs`, `Wasi`, `Apple` and `Unix`, `Runtime.PointerBits` and `Runtime.CacheLineSize`.
@@ -29,6 +35,7 @@
 
 ### Changed
 
+- `[Foldable]` is obsolete (`W6033`): write `constexpr` before the extern function.
 - **Breaking:** the alignment of `arena.alloc` and `arena.alloc_zeroed` is an `Alignment`: one that is not a constant needs
   `(Alignment!)n`. `arena.MAX_ALIGNMENT` is gone.
 - A value moved on a path that left (`if (done) { consume(x); return; }`) can be used on the others, and a value moved

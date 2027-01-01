@@ -35,6 +35,13 @@ abstract struct Shape {
 void use(Element e) {
     e.focus();
 }
+
+extern "C" {
+    constexpr f64 sqrt(f64 x);
+}
+
+void log_line(str text, i32 level = 1) {
+}
 """
 
 failures = []
@@ -63,7 +70,7 @@ client.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId"
 doc = {"uri": uri}
 
 names = {s["name"]: s for s in flatten(client.request("textDocument/documentSymbol", {"textDocument": doc}))}
-for name in ("Element", "Stream", "Shape", "focus", "create", "close", "area"):
+for name in ("Element", "Stream", "Shape", "focus", "create", "close", "area", "sqrt", "log_line"):
     check("symbol " + name + " is listed", name in names, list(names))
 
 data = client.request("textDocument/semanticTokens/full", {"textDocument": doc})["data"]
