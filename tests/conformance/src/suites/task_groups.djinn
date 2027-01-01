@@ -1,0 +1,219 @@
+namespace conformance;
+
+import djinnc::testing;
+
+// TaskGroup of std::sys: waiting, limits, cancelling and failures.
+struct TaskGroupTests {
+    [Test]
+    void tasks_run_together_and_give_their_values() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+async task<i32> load(i32 x) { await Task.delay(30); return x * 2; }
+async task<string> name(i32 x) { await Task.delay(5); return $"task {x}"; }
+async task<i32> main() {
+    unsafe {
+        mut TaskGroup group = TaskGroup();
+        mut TaskHandle<i32> a = group.start_value(load(1));
+        mut TaskHandle<i32> b = group.start_value(load(2));
+        mut TaskHandle<string> c = group.start_value(name(7));
+        if (group.running() != 3) { return 1; }
+        string text = await c.value() ?? "none";
+        if (text != "task 7") { return 2; }
+        if (!(await group.wait_all())) { return 3; }
+        i32 sum = (await a.value() ?? 0) + (await b.value() ?? 0);
+        if (sum != 6 || (await a.value() ?? 9) != 9) { return 4; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+
+    [Test]
+    void cancelling_ends_delays_and_nested_groups() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+async task<void> forever(i32* ended) {
+    while (!Task.cancelled()) { await Task.delay(100000); }
+    unsafe { *ended = *ended + 1; }
+}
+async task<void> inner(i32* ended) {
+    await forever(ended);
+}
+async task<void> nested(i32* ended) {
+    mut TaskGroup own = TaskGroup();
+    own.start(forever(ended));
+    own.start(inner(ended));
+    await own.wait_all();
+}
+async task<i32> main() {
+    unsafe {
+        mut TaskGroup group = TaskGroup();
+        mut i32 ended = 0;
+        group.start(forever(&ended));
+        group.start(inner(&ended));
+        group.start(nested(&ended));
+        if (await group.wait_all(Duration.from_millis(20))) { return 5; }
+        if (ended != 0 || group.running() != 3) { return 6; }
+        group.cancel();
+        await group.wait_all();
+        if (ended != 4) { return 7; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+
+    [Test]
+    void the_limit_holds_back_the_next_task() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+struct Peak { i32 now; i32 most; }
+async task<void> counted(Peak* peak) {
+    unsafe {
+        peak.now = peak.now + 1;
+        if (peak.now > peak.most) { peak.most = peak.now; }
+        await Task.delay(3);
+        peak.now = peak.now - 1;
+    }
+}
+async task<i32> main() {
+    unsafe {
+        mut TaskGroup few = TaskGroup();
+        few.limit(3);
+        mut Peak peak = { .now = 0, .most = 0 };
+        for (i32 i in 0..20) { await few.slot(); few.start(counted(&peak)); }
+        await few.wait_all();
+        if (peak.most != 3 || few.started() != 20) { return 8; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_failed_result_cancels_the_others() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+async task<void> forever(i32* ended) {
+    while (!Task.cancelled()) { await Task.delay(100000); }
+    unsafe { *ended = *ended + 1; }
+}
+async task<result<i32, string>> bad() { await Task.delay(5); return result::Error("no"); }
+async task<i32> main() {
+    unsafe {
+        mut TaskGroup failing = TaskGroup();
+        mut i32 ended = 0;
+        failing.start(forever(&ended));
+        mut TaskHandle<result<i32, string> > wrong = failing.start_result(bad());
+        if (await failing.wait_all()) { return 9; }
+        if (ended != 1 || failing.failed() != 1) { return 10; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_task_that_throws_is_a_failure() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+struct Oops { i32 code; Oops(i32 code) { this.code = code; } }
+async task<i32> throwing(i32 x) throws(Oops) { await Task.delay(5); if (x > 1) { throw Oops(4); } return x; }
+async task<i32> main() {
+    unsafe {
+        mut TaskGroup throws_in = TaskGroup();
+        mut TaskHandle<i32> fine = throws_in.start_throwing(throwing(1));
+        mut TaskHandle<i32> thrown = throws_in.start_throwing(throwing(2));
+        if (await throws_in.wait_all() || throws_in.failed() != 1) { return 11; }
+        if ((await fine.value() ?? 0) != 1 || (await thrown.value() ?? 50) != 50) { return 12; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+
+    [Test]
+    void cancelling_ends_socket_waits() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+async task<void> accepts(Socket* listener, i32* ended) {
+    unsafe {
+        Socket? got = await listener.try_accept();
+        if (got is Empty) { *ended = *ended + 1; }
+    }
+}
+async task<void> receives(i32 port, i32* ended) {
+    unsafe {
+        mut Socket client = Socket();
+        await client.connect((i8*)"127.0.0.1", port);
+        mut i64 bytes = 0;
+        i64 n = await client.recv((void*)&bytes, 8);
+        if (n < (i64)0) { *ended = *ended + 1; }
+        client.close();
+    }
+}
+async task<i32> main() {
+    unsafe {
+        mut TaskGroup sockets = TaskGroup();
+        mut i32 ended = 0;
+        mut Socket listener = Socket();
+        listener.bind((i8*)"127.0.0.1", 0);
+        listener.listen(4);
+        sockets.start(receives(listener.local_port(), &ended));
+        mut Socket quiet = Socket();
+        quiet.bind((i8*)"127.0.0.1", 0);
+        quiet.listen(4);
+        sockets.start(accepts(&quiet, &ended));
+        await Task.delay(50);
+        sockets.cancel();
+        if (await sockets.wait_all(Duration.from_seconds(3)) == false) { return 13; }
+        if (ended != 2) { return 14; }
+        listener.close();
+        quiet.close();
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+
+    [Test]
+    void leaving_the_scope_cancels() {
+        str source = """
+import std::sys;
+import std::types;
+import std::net;
+async task<void> forever(i32* ended) {
+    while (!Task.cancelled()) { await Task.delay(100000); }
+    unsafe { *ended = *ended + 1; }
+}
+async task<i32> main() {
+    unsafe {
+        mut i32 ended = 0;
+        if (true) { mut TaskGroup left = TaskGroup(); left.start(forever(&ended)); await Task.delay(5); }
+        await Task.delay(20);
+        if (ended != 1) { return 15; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(42));
+    }
+}

@@ -112,15 +112,18 @@ impl BorrowFlow {
     // --- changes
 
     // 'at' changes the value at 'place', which 'path' leads to.
-    unsafe void change(Node* at, BorrowSet*? place, BorrowPath*? path, ptr<i8> what) {
+    unsafe void change(Node* at, BorrowSet*? place, BorrowPath*? path, str what) {
         if (!this.follows_changes || this.state.ended) {
             return;
         }
         this.require_mutable(at, place, what);
-        this.end_borrows(place, path);
+        this.end_borrows(place, path, at);
     }
 
-    unsafe void end_borrows(BorrowSet*? place, BorrowPath*? path) {
+    // The pointers written in 'at' are how the value was reached, and still point at it.
+    unsafe void end_borrows(BorrowSet*? place, BorrowPath*? path, Node* at) {
+        PointerList* through = PointerList.create();
+        this.collect_pointers(at, through);
         i32 known = place == null ? 0 : this.origins!.length;
         for (mut i32 p = 0; p < known; p = p + 1) {
             if (!BorrowSet.has(place, p)) {
@@ -132,25 +135,35 @@ impl BorrowFlow {
             for (mut i32 i = 0; i < known; i = i + 1) {
                 BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
                 if (entry.owned && entry.same_root(root) && BorrowPath.overlap(entry.path, reached)) {
-                    this.end_borrow(i, entry);
+                    this.end_borrow(i, entry, through);
                 }
             }
         }
     }
 
-    unsafe void end_borrow(i32 id, BorrowOrigin* entry) {
+    unsafe void end_borrow(i32 id, BorrowOrigin* entry, PointerList* through) {
         i32 own = entry.variable == null ? -1 : entry.variable!.flow_slot;
         mut BorrowOrigin changed = *entry;
         changed.kind = BorrowRoot::CHANGED;
         PointerList* held = this.state.held;
         for (mut i32 h = 0; h < held.length; h = h + 1) {
-            if (h != own && BorrowSet.has((BorrowSet*?)held.get(h), id)) {
+            if (h != own && BorrowSet.has((BorrowSet*?)held.get(h), id) && !this.holds_slot(through, h)) {
                 this.state.put(h, this.with_origin((BorrowSet*?)held.get(h), &changed));
             }
         }
     }
 
-    unsafe void require_mutable(Node* at, BorrowSet*? place, ptr<i8> what) {
+    unsafe bool holds_slot(PointerList* variables, i32 slot) {
+        for (mut i32 i = 0; i < variables.length; i = i + 1) {
+            LocalVariable* variable = (LocalVariable*)variables.get(i);
+            if (this.owns(variable) && variable.flow_slot == slot) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    unsafe void require_mutable(Node* at, BorrowSet*? place, str what) {
         for (mut i32 i = 0; place != null && i < this.origins!.length; i = i + 1) {
             BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
             if (!BorrowSet.has(place, i) || entry.owned || entry.slot != BorrowOrigin.OUTER) {
@@ -216,7 +229,7 @@ impl BorrowFlow {
         return found;
     }
 
-    void report_immutable(Node* at, ptr<i8> name, ptr<i8> what, ptr<i8> advice) {
+    void report_immutable(Node* at, ptr<i8> name, str what, str advice) {
         ByteBuffer* message = ByteBuffer.create();
         message.append("'");
         message.append(name);
@@ -226,18 +239,18 @@ impl BorrowFlow {
         message.append(advice);
         Diagnostics* diagnostics = this.diagnostics;
         if (this.is_first_report(at, DiagnosticErrors.NEEDS_MUT)) {
-            diagnostics.error_node(DiagnosticErrors.NEEDS_MUT, at, message.cstr());
+            diagnostics.error_node(DiagnosticErrors.NEEDS_MUT, at, message.view());
         }
     }
 
-    static ptr<i8> call_name(FunctionInfo* info) {
+    static str call_name(FunctionInfo* info) {
         ptr<i8> name = info.node!.text();
         ByteBuffer* text = ByteBuffer.create();
         bool setter = Strings.starts_with(name, 0, strlen(name), "set:");
         text.append(setter ? "setting '" : "'");
         unsafe { text.append(setter ? name + 4 : name); }
         text.append("'");
-        return text.cstr();
+        return text.view();
     }
 
     // The arguments given for 'mut T*' parameters.
@@ -269,8 +282,12 @@ impl BorrowFlow {
         } else {
             this.require_mutable(target, this.locals_of(place), "this");
         }
+        Node*? pointer = BorrowFlow.written_pointer(target);
+        if (pointer != null) {
+            this.write_through(target, pointer, place);
+        }
         if (replaces && !Ownership.is_copy(this.symbols, target.value_type())) {
-            this.end_borrows(place, this.path_of(target));
+            this.end_borrows(place, this.path_of(target), target);
         }
     }
 

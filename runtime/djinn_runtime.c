@@ -293,6 +293,31 @@ void __djinn_jit_security_check(uint64_t value)
     }
 }
 
+// The printf and scanf families are inline functions of the Windows headers, so ucrtbase.dll does not export them. The JIT
+// would find them in the old msvcrt.dll that system libraries load, which has its own 'stdout' buffer: text written with
+// 'printf' and with 'puts' came out in the wrong order. Returns the name at 'index', or NULL after the last one.
+const char* __djinn_jit_stdio(int32_t index, void** address)
+{
+#ifdef _WIN32
+    static const struct { const char* name; void* address; } functions[] = {
+        {"printf", (void*)&printf}, {"fprintf", (void*)&fprintf}, {"sprintf", (void*)&sprintf}, {"snprintf", (void*)&snprintf},
+        {"vprintf", (void*)&vprintf}, {"vfprintf", (void*)&vfprintf}, {"vsprintf", (void*)&vsprintf}, {"vsnprintf", (void*)&vsnprintf},
+        {"scanf", (void*)&scanf}, {"fscanf", (void*)&fscanf}, {"sscanf", (void*)&sscanf},
+        {"vscanf", (void*)&vscanf}, {"vfscanf", (void*)&vfscanf}, {"vsscanf", (void*)&vsscanf},
+        {"wprintf", (void*)&wprintf}, {"fwprintf", (void*)&fwprintf},
+    };
+    if (index >= 0 && index < (int32_t)(sizeof(functions) / sizeof(functions[0])))
+    {
+        *address = functions[index].address;
+        return functions[index].name;
+    }
+#else
+    (void)index;
+    (void)address;
+#endif
+    return NULL;
+}
+
 // Control Flow Guard of Windows: what the JIT gives code built with /guard:cf (a --harden=strict library) in place of
 // the functions the loader would choose. Code the JIT loads is not registered as a call target, so they check nothing.
 // On x64 the dispatch function receives the target in rax; the check function receives it in a register and returns.

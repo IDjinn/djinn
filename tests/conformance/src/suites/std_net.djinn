@@ -369,6 +369,100 @@ i32 main() {
     }
 
     [Test]
+    void http_server_limits_connections_and_stops_gracefully() {
+        str source = """
+import std::sys;
+import std::types;
+import std::text;
+import std::net;
+namespace app;
+
+struct Slow : HttpHandler {
+    bool cancelled;
+
+    async task<HttpServerResponse> handle(HttpServerRequest request) {
+        if (request.path() == "/slow") {
+            await Task.delay(150);
+        } else if (request.path() == "/stuck") {
+            await Task.delay(60000);
+            this.cancelled = Task.cancelled();
+        }
+        return HttpServerResponse.text(200, "done");
+    }
+}
+
+unsafe async task<string> exchange(i32 port, str raw) {
+    mut Socket client = Socket();
+    if (await client.connect((i8*)"127.0.0.1", port) < (i64)0) { return "connect failed"; }
+    await client.send_all((void*)raw.data, (i64)raw.length);
+    mut string_builder got = string_builder();
+    i8* buffer = (i8*)__djinn_alloc((size_long)4096);
+    while (true) {
+        i64 n = await client.recv((void*)buffer, 4096);
+        if (n <= (i64)0) { break; }
+        got.append({ .data = buffer, .length = (size)n });
+    }
+    __djinn_free((void*)buffer);
+    client.close();
+    return got.into_string();
+}
+
+unsafe async task<i32> run() {
+    HttpServerOptions options = { .port = 0, .max_connections = 2 };
+    mut HttpServer<Slow> server = HttpServer<Slow>(Slow { .cancelled = false }, options);
+    if (!server.start()) { return 1; }
+    i32 port = server.port();
+    mut TaskGroup running = TaskGroup();
+    running.start(server.run());
+
+    // the third waits for one of the first two to end
+    Instant before = Instant.now();
+    mut TaskGroup clients = TaskGroup();
+    str slow = "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    mut TaskHandle<string> one = clients.start_value(exchange(port, slow));
+    mut TaskHandle<string> two = clients.start_value(exchange(port, slow));
+    mut TaskHandle<string> three = clients.start_value(exchange(port, slow));
+    for (i32 turn in 0..500) {
+        if (server.open_connections() == 2) { break; }
+        await Task.delay(5);
+    }
+    await Task.delay(20);
+    if (server.open_connections() != 2) { return 2; }
+    await clients.wait_all();
+    if (before.elapsed() < Duration.from_millis(290)) { return 3; }
+    if (!(await three.value() ?? "").contains("done")) { return 4; }
+
+    // an idle connection is closed and a request in progress is answered
+    mut TaskHandle<string> idle = clients.start_value(exchange(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    mut TaskHandle<string> busy = clients.start_value(exchange(port, slow));
+    await Task.delay(60);
+    await server.stop();
+    if (!(await running.wait_all(Duration.from_seconds(5)))) { return 5; }
+    if (server.open_connections() != 0) { return 6; }
+    if (!(await clients.wait_all(Duration.from_seconds(5)))) { return 7; }
+    if (!(await busy.value() ?? "").contains("done") || !(await idle.value() ?? "").contains("done")) { return 8; }
+
+    // what does not end in time is cut
+    mut HttpServer<Slow> second = HttpServer<Slow>(Slow { .cancelled = false }, options);
+    if (!second.start()) { return 9; }
+    running.start(second.run());
+    mut TaskHandle<string> stuck = clients.start_value(exchange(second.port(), "GET /stuck HTTP/1.1\r\nHost: x\r\n\r\n"));
+    await Task.delay(60);
+    await second.stop(Duration.from_millis(100));
+    if (!(await running.wait_all(Duration.from_seconds(5)))) { return 10; }
+    if (!second.handler.cancelled) { return 11; }
+    if ((await stuck.value() ?? "x").length != 0u) { return 12; }
+    return 0;
+}
+
+i32 main() {
+    unsafe { return run().sync; }
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0));
+    }
+
+    [Test]
     void http_parsers_hold_their_invariants_on_mutated_input() {
         str source = """
 import std::sys;

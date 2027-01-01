@@ -79,6 +79,9 @@ impl Parser {
         if (this.at_delete()) {
             return this.parse_delete();
         }
+        if (this.at_asm()) {
+            return this.parse_asm();
+        }
         switch (this.kind_of(token)) {
             case TokenKind::IDENTIFIER:
                 MacroCall*? called = this.find_macro_call();
@@ -221,6 +224,91 @@ impl Parser {
         return statement;
     }
 
+    // 'asm' is a word only before '("' and 'volatile ('.
+    bool at_asm() {
+        if (!this.at_word("asm")) {
+            return false;
+        }
+        TokenKind next = this.kind_of(this.peek_token(1));
+        TokenKind after = this.kind_of(this.peek_token(2));
+        return (next == TokenKind::LPAREN && after == TokenKind::STRING_LITERAL) || (next == TokenKind::IDENTIFIER && after == TokenKind::LPAREN);
+    }
+
+    Node* parse_asm() {
+        i32 token = this.advance();
+        Node* assembly = Node.create_list(NodeKind::INTRINSIC, token);
+        assembly.set_intrinsic(Intrinsic::ASM);
+        ByteBuffer* described = ByteBuffer.create();
+        if (!this.check(TokenKind::LPAREN)) {
+            if (!this.at_word("volatile")) {
+                this.fail("expected '(' or 'volatile' after 'asm'");
+            }
+            this.advance();
+            described.append("v \n");
+        }
+        this.expect(TokenKind::LPAREN, "expected '(' after 'asm'");
+        ByteBuffer* template = ByteBuffer.create();
+        while (this.check(TokenKind::STRING_LITERAL)) {
+            template.append(this.copy_of(this.advance()));
+        }
+        mut i32 section = 0;
+        while (!this.failed && !this.check(TokenKind::RPAREN) && !this.at_end()) {
+            if (this.match(TokenKind::COLON)) {
+                section = section + 1;
+            } else if (this.match(TokenKind::COLON_COLON)) {
+                section = section + 2;
+            } else {
+                this.fail("expected ':' or ')' in 'asm'");
+            }
+            if (section > 3) {
+                this.fail("'asm' has three lists: outputs, inputs and clobbers");
+            }
+            while (this.check(TokenKind::STRING_LITERAL) || this.check(TokenKind::LBRACKET)) {
+                this.parse_asm_operand(assembly, described, section);
+                if (!this.match(TokenKind::COMMA)) {
+                    break;
+                }
+            }
+        }
+        described.append("t");
+        described.append(template.cstr());
+        assembly.set_text(described.cstr());
+        this.expect(TokenKind::RPAREN, "expected ')' to close 'asm'");
+        Node* statement = Node.create(NodeKind::EXPR_STMT, token);
+        statement.set_first(assembly);
+        this.expect(TokenKind::SEMICOLON, "expected ';' after 'asm'");
+        return statement;
+    }
+
+    // '[name] "constraint" (expression)', or '"register"' in the list of clobbers.
+    void parse_asm_operand(Node* assembly, ByteBuffer* described, i32 section) {
+        described.append(section == 1 ? "o" : section == 2 ? "i" : "c");
+        if (section < 3 && this.match(TokenKind::LBRACKET)) {
+            described.append(this.copy_of(this.current()));
+            this.expect(TokenKind::IDENTIFIER, "expected the name of the operand");
+            this.expect(TokenKind::RBRACKET, "expected ']' after the name of the operand");
+        }
+        described.append(" ");
+        described.append(this.copy_of(this.current()));
+        described.append("\n");
+        this.expect(TokenKind::STRING_LITERAL, "expected a constraint, like \"=r\"");
+        if (section == 3) {
+            return;
+        }
+        i32 open = this.current();
+        this.expect(TokenKind::LPAREN, "expected '(' before the expression of the operand");
+        mut Node* value = this.parse_expression();
+        if (section == 1) {
+            // an address, so that every analysis sees that the variable may change
+            Node* address = Node.create(NodeKind::UNARY, open);
+            address.set_op_kind(TokenKind::AMPERSAND);
+            address.set_first(value);
+            value = address;
+        }
+        assembly.add(value);
+        this.expect(TokenKind::RPAREN, "expected ')' after the expression of the operand");
+    }
+
     Node* parse_switch() {
         i32 start = this.advance();
         Node* node = Node.create_list(NodeKind::SWITCH, start);
@@ -286,9 +374,9 @@ impl Parser {
         return node;
     }
 
-    unsafe bool at_word(ptr<i8> word) {
+    unsafe bool at_word(str word) {
         i32 token = this.current();
-        return this.kind_of(token) == TokenKind::IDENTIFIER && str.view(this.text_of(token), (u32)this.length_of(token)) == (str)word;
+        return this.kind_of(token) == TokenKind::IDENTIFIER && str.view(this.text_of(token), (u32)this.length_of(token)) == word;
     }
 
     Node* subject_reference(ptr<i8> name, i32 at) {
