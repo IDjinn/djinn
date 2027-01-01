@@ -10,11 +10,41 @@
 - An undeclared type or function that another namespace declares (`string_builder` without `import std::text;`) says
   which one, with a quick fix that adds the `import`.
 - The `naming` hint of the language server has a quick fix: it renames to the suggested name in every file that uses it.
+- `std::sys` `TaskGroup`: starts tasks that run at the same time, waits for all (`wait_all`, with a time limit too), limits how
+  many run (`limit`, `slot`), cancels them (`cancel`, `Task.cancelled()`) and reports failures (#292).
+- `HttpServer.stop(Duration grace)`, `open_connections()` and the option `max_connections` (1024). `run()` now returns only
+  when the open connections ended.
+- Inline assembly, as in GCC and Clang: `asm volatile("cpuid" : "=a"(leaf) : "0"(0) : "ebx", "ecx", "edx");` in `unsafe` code,
+  with named operands, `"m"` operands and clobbers.
+- Language feature `exclusive-pointers`, on from language 0.16 (#397): writing through a local pointer needs `mut T*`
+  (`E5014`), and the write ends the other pointers to the same value (`E5003`). Pointers to different fields are apart, and
+  `unsafe` code answers for its own.
+- Language feature `owned-new`, on from language 0.16 (#397): `new T()` gives an `owner<T>`, which disposes and frees the
+  value, instead of a `T*` that nothing frees. `owner<T>.into_raw(value)` gives the pointer up, for `delete` or C code.
 
 ### Fixed
 
 - The quick fix of `E6026` (turn the `if`s into a `switch`) is offered when there are comments between the `if`s: they
   go above their `case`.
+- **Breaking:** indexing an `arr<T>` past its end, or with a negative index, panics with `R10010` instead of reading or
+  writing other memory; `array<T>` and `slice<T>` report `R10010` too, where they stopped in the debugger (#382). Indexing
+  a pointer is still unchecked and needs `unsafe`.
+- A local pointer given to a function that frees it (`__djinn_free`, `free`) cannot be used afterwards (`E5001`) (#397).
+- **Breaking:** an `object` compares and hashes a struct or a union with the type's own `operator ==` and `hash()`, and a
+  text literal in it is a `str` and not a pointer. `"text".hash()` hashes the whole text. `TypeInfo` has two fields more,
+  so a `.djlib` of an older compiler has to be built again (#370).
+- A call to a `constexpr` function of an opaque type, such as `Duration.from_millis(20)`, is accepted as the argument of an
+  overloaded function.
+- On Windows `--run` prints in the order of the calls: `printf` and `puts` wrote to different buffers (#376).
+
+### Changed
+
+- `SecureMemory` is written in Djinn with `compiler_barrier` and `value_barrier`; the runtime has no `secure.c` any more (#291).
+
+### Performance
+
+- More blocks move from the heap to the stack in optimized programs: those passed to functions that neither keep nor free
+  them, those of either branch of an `if`, and those aligned up to 64 bytes (#398).
 
 ## [0.15.12] - 2027-01-01
 

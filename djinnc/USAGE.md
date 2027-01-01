@@ -113,6 +113,8 @@ compiler:
 | `lifetimes` | 0.15 | A borrow that outlives what it points at is error `E5006` (a warning, `E6024`, without the feature), and a safe function whose result may borrow from several parameters says which with a lifetime (`E5011`). See "Lifetimes" in `GRAMMAR.md`. |
 | `mutable-this` | 0.16 | What changes a value needs `mut` on the variable, the `T*` parameter or the method (`E5014`), and a `mut` method ends the borrows of the memory the value owns (`E5003`). Needs `lifetimes`. See "Mut methods" in `GRAMMAR.md`. |
 | `delete-statement` | 0.16 | `delete p;` disposes and frees what `new` gave. Without it `delete` is a plain name, also of a type. See `delete_stmt` in `GRAMMAR.md`. |
+| `exclusive-pointers` | 0.16 | Writing through a local pointer needs `mut T*` (`E5014`) and ends the other pointers to the same value (`E5003`). Needs `mutable-this`. See "Exclusive pointers" in `GRAMMAR.md`. |
+| `owned-new` | 0.16 | `new T()` gives an `owner<T>` of the std instead of a `T*`. See `new_expression` in `GRAMMAR.md`. |
 
 ## Options
 

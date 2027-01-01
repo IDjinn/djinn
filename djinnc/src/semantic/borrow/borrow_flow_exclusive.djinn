@@ -1,0 +1,353 @@
+namespace djinnc;
+
+// The 'exclusive-pointers' feature: only a 'mut T*' writes to what it points at, and a write ends the other pointers to
+// the same value, so none of them sees it change. Pointers that were read from a field or an element, or that came from a
+// function, may point at anything and are not followed; 'unsafe' code answers for itself.
+impl BorrowFlow {
+    bool checks_exclusive() {
+        return this.exclusive && this.unsafe_depth == 0 && !this.function.is_unsafe && !this.state.ended;
+    }
+
+    static Node* without_casts(Node* node) {
+        mut Node* at = node;
+        while (at.kind() == NodeKind::CAST || (at.kind() == NodeKind::UNARY && at.op_kind() == TokenKind::BANG_DOT)) {
+            at = at.first()!;
+        }
+        return at;
+    }
+
+    // The expression of the pointer a place is written through, or null when the place is in a local itself.
+    static Node*? written_pointer(Node* place) {
+        mut Node* at = place;
+        while (true) {
+            NodeKind kind = at.kind();
+            bool behind = kind == NodeKind::UNARY && (at.op_kind() == TokenKind::STAR || at.op_kind() == TokenKind::BANG_DOT);
+            if (kind != NodeKind::FIELD_ACCESS && kind != NodeKind::INDEX && kind != NodeKind::CAST && !behind) {
+                return null;
+            }
+            Node* base = at.first()!;
+            if (Types.is_pointer(base.value_type())) {
+                return BorrowFlow.without_casts(base);
+            }
+            at = base;
+        }
+        return null;
+    }
+
+    // --- pointers whose target is known
+
+    // A place that is in a local, or behind a pointer whose target is known, with no other pointer on the way.
+    bool is_known_place(Node* node) {
+        Node* at = BorrowFlow.without_casts(node);
+        NodeKind kind = at.kind();
+        if (kind == NodeKind::IDENTIFIER) {
+            if (at.symbol_kind() == SymbolKind.LOCAL) {
+                unsafe { return !((LocalVariable*)at.symbol()).flow_loaded; }
+            }
+            return at.symbol_kind() == SymbolKind.IMPLICIT_FIELD;
+        }
+        bool member = kind == NodeKind::FIELD_ACCESS && at.symbol_kind() == SymbolKind.FIELD;
+        if (!member && !(kind == NodeKind::UNARY && at.op_kind() == TokenKind::STAR)) {
+            return false;
+        }
+        Node* base = BorrowFlow.without_casts(at.first()!);
+        return (base.kind() == NodeKind::IDENTIFIER || !Types.is_pointer(base.value_type())) && this.is_known_place(base);
+    }
+
+    unsafe bool is_known_pointer(Node* node) {
+        Node* at = BorrowFlow.without_casts(node);
+        switch (at.kind()) {
+            case UNARY: return at.op_kind() == TokenKind::AMPERSAND && this.is_known_place(at.first()!);
+            case IDENTIFIER: return at.symbol_kind() == SymbolKind.LOCAL && !((LocalVariable*)at.symbol()).flow_loaded;
+            case COND_EXPR: return this.is_known_pointer(at.second()!) && this.is_known_pointer(at.third()!);
+            case CALL:
+                Node* callee = at.first()!;
+                return callee.symbol_kind() == SymbolKind.INSTANCE_METHOD && callee.symbol() != null
+                    && BorrowFlow.gives_own_pointer((FunctionInfo*)callee.symbol()) && this.is_known_place(callee.first()!);
+            case FIELD_ACCESS:
+                return at.symbol_kind() == SymbolKind.PROPERTY_GET && at.symbol() != null
+                    && BorrowFlow.gives_own_pointer((FunctionInfo*)at.symbol()) && this.is_known_place(at.first()!);
+            default: return false;
+        }
+        return false;
+    }
+
+    // A method that only gives a field of 'this' ('owner.get', 'array.as_slice') gives the same memory each time. One that
+    // does more may be an allocator, whose results are apart.
+    static unsafe bool gives_own_pointer(FunctionInfo* info) {
+        mut Node*? at = info.node == null ? null : info.node!.first();
+        while (at != null && at.kind() == NodeKind::BLOCK) {
+            i32 count = at.count();
+            at = count == 1 || (count == 2 && at.child(0)!.kind() == NodeKind::VAR_DECL) ? at.child(count - 1) : null;
+        }
+        if (at == null || at.kind() != NodeKind::RETURN || at.first() == null) {
+            return false;
+        }
+        Node* given = BorrowFlow.without_casts(at.first()!);
+        if (given.kind() == NodeKind::IDENTIFIER && given.symbol_kind() == SymbolKind.LOCAL) {
+            Node*? declared = ((LocalVariable*)given.symbol()).node;
+            return declared != null && declared.kind() == NodeKind::VAR_DECL && declared.first() != null && BorrowFlow.reads_own_field(declared.first()!);
+        }
+        return BorrowFlow.reads_own_field(given);
+    }
+
+    static unsafe bool reads_own_field(Node* node) {
+        Node* at = BorrowFlow.without_casts(node);
+        NodeKind kind = at.kind();
+        if (kind == NodeKind::STRUCT_INIT) {
+            for (mut i32 i = 0; i < at.count(); i = i + 1) {
+                Node* item = at.child(i)!;
+                Node* value = item.kind() == NodeKind::FIELD_INIT ? item.first()! : item;
+                if (Types.is_pointer(value.value_type()) && BorrowFlow.reads_own_field(value)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (kind == NodeKind::IDENTIFIER) {
+            return at.symbol_kind() == SymbolKind.IMPLICIT_FIELD || (str)at.text() == "this";
+        }
+        bool member = kind == NodeKind::FIELD_ACCESS && at.symbol_kind() == SymbolKind.FIELD;
+        return (member || (kind == NodeKind::UNARY && at.op_kind() == TokenKind::AMPERSAND)) && BorrowFlow.reads_own_field(at.first()!);
+    }
+
+    // --- what each pointer was made from
+
+    // 'variable' was given the value of 'source'.
+    unsafe void note_source(LocalVariable* variable, Node*? source) {
+        if (!this.exclusive || source == null || !this.is_followed(variable)) {
+            return;
+        }
+        if (!this.is_known_pointer(source)) {
+            variable.flow_loaded = true;
+        }
+        bool given_before = variable.flow_source != null || variable.node == null || variable.node!.kind() != NodeKind::VAR_DECL;
+        variable.flow_remade = variable.flow_remade || (given_before && variable.flow_source != source);
+        variable.flow_source = source;
+        if (variable.flow_parents == null) {
+            variable.flow_parents = PointerList.create();
+        }
+        this.collect_pointers(source, variable.flow_parents!);
+    }
+
+    bool is_followed(LocalVariable* variable) {
+        return (Types.is_pointer(variable.type) && !Types.is_raw_pointer(variable.type)) || this.types.is_view(variable.type);
+    }
+
+    // The pointers an expression goes through, and the ones those were made from.
+    unsafe void collect_pointers(Node* node, PointerList* found) {
+        if (node.kind() == NodeKind::IDENTIFIER && node.symbol_kind() == SymbolKind.LOCAL) {
+            LocalVariable* variable = (LocalVariable*)node.symbol();
+            if (this.is_followed(variable)) {
+                BorrowFlow.add_lineage(variable, found);
+            }
+            return;
+        }
+        for (mut i32 field = NodeField.FIRST; field <= NodeField.FOURTH; field = field + 1) {
+            u32 stored = node.get_field(field);
+            if (stored != 0u) {
+                this.collect_pointers(Ast.at((i32)stored)!, found);
+            }
+        }
+        if (node.has_items()) {
+            for (mut i32 i = 0; i < node.count(); i = i + 1) {
+                this.collect_pointers(node.child(i)!, found);
+            }
+        }
+    }
+
+    static unsafe void add_lineage(LocalVariable* variable, PointerList* found) {
+        if (found.contains((ptr)variable)) {
+            return;
+        }
+        found.push((ptr)variable);
+        PointerList*? parents = variable.flow_parents;
+        for (mut i32 i = 0; parents != null && i < parents.length; i = i + 1) {
+            BorrowFlow.add_lineage((LocalVariable*)parents.get(i), found);
+        }
+    }
+
+    // --- writes
+
+    // 'p.x = 1', '*p = v' and a 'mut' method called on 'p'. 'at' is the place, or the value the method changes.
+    unsafe void write_through(Node* at, Node* pointer, BorrowSet*? place) {
+        if (!this.checks_exclusive() || Types.is_raw_pointer(pointer.value_type())) {
+            return;
+        }
+        if (pointer.kind() == NodeKind::IDENTIFIER && pointer.symbol_kind() == SymbolKind.LOCAL) {
+            LocalVariable* variable = (LocalVariable*)pointer.symbol();
+            if (variable.node != null && variable.node!.kind() == NodeKind::VAR_DECL && !variable.is_mutable) {
+                this.report_immutable_pointer(at, variable.name);
+                return;
+            }
+        }
+        if (this.is_known_pointer(pointer)) {
+            PointerList* own = PointerList.create();
+            this.collect_pointers(pointer, own);
+            this.end_aliases(at, place, own);
+        }
+    }
+
+    void report_immutable_pointer(Node* at, ptr<i8> name) {
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("'");
+        message.append(name);
+        message.append("' is not 'mut', and this changes what it points at: declare it with 'mut'");
+        if (this.is_first_report(at, DiagnosticErrors.NEEDS_MUT)) {
+            this.diagnostics.error_node(DiagnosticErrors.NEEDS_MUT, at, message.cstr());
+        }
+    }
+
+    // The other pointers to the value written at 'at' cannot be used anymore. 'own' are the ones it was written through.
+    unsafe void end_aliases(Node* at, BorrowSet*? place, PointerList* own) {
+        PointerList* open = this.open;
+        for (mut i32 v = 0; v < open.length; v = v + 1) {
+            LocalVariable* other = (LocalVariable*)open.get(v);
+            if (other == this.function.this_variable || other.flow_loaded || own.contains((ptr)other) || !this.is_followed(other)) {
+                continue;
+            }
+            if (other.flow_source != null && BorrowFlow.are_apart(at, other.flow_source!)) {
+                continue;
+            }
+            BorrowSet*? held = this.held_by(other);
+            i32 shared = this.shared_origin(place, held);
+            if (shared < 0) {
+                continue;
+            }
+            mut BorrowOrigin ended = *(BorrowOrigin*)this.origins!.get(shared);
+            ended.kind = BorrowOrigin.ALIASED;
+            this.hold(other, this.with_origin(held, &ended));
+        }
+    }
+
+    // An entry of 'held' for the same memory as one of 'place', or -1.
+    unsafe i32 shared_origin(BorrowSet*? place, BorrowSet*? held) {
+        i32 known = place == null || held == null ? 0 : this.origins!.length;
+        for (mut i32 p = 0; p < known; p = p + 1) {
+            BorrowOrigin* root = (BorrowOrigin*)this.origins!.get(p);
+            if (!BorrowSet.has(place, p) || root.slot >= BorrowOrigin.SLOT || root.kind > BorrowOrigin.PARAMETER || root.kind == BorrowOrigin.DEAD) {
+                continue;
+            }
+            for (mut i32 i = 0; i < known; i = i + 1) {
+                BorrowOrigin* entry = (BorrowOrigin*)this.origins!.get(i);
+                if (BorrowSet.has(held, i) && entry.slot < BorrowOrigin.SLOT && entry.same_root(root) && BorrowPath.overlap(entry.path, root.path)) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // --- different fields of one value
+
+    // Whether two places, or pointers to places, are different fields of the same variable: 's.x' and '&s.y'.
+    static unsafe bool are_apart(Node* left, Node* right) {
+        PointerList* a = PointerList.create();
+        PointerList* b = PointerList.create();
+        ptr first = BorrowFlow.fields_of(left, a);
+        ptr second = BorrowFlow.fields_of(right, b);
+        if (first == null || first != second) {
+            return false;
+        }
+        for (mut i32 i = 0; i < a.length && i < b.length; i = i + 1) {
+            if (a.get(i) != b.get(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Collects the fields from a variable to a place, the first one first, and gives the variable. The fields of 'this' start
+    // at the function, as they can be written without 'this'.
+    static unsafe ptr fields_of(Node* node, PointerList* fields) {
+        Node* at = BorrowFlow.without_casts(node);
+        NodeKind kind = at.kind();
+        if (kind == NodeKind::IDENTIFIER) {
+            if (at.symbol_kind() == SymbolKind.IMPLICIT_FIELD) {
+                fields.push((ptr)(u64)at.name());
+                return (ptr)"this";
+            }
+            if ((str)at.text() == "this") {
+                return (ptr)"this";
+            }
+            if (at.symbol_kind() != SymbolKind.LOCAL) {
+                return (ptr)0;
+            }
+            LocalVariable* variable = (LocalVariable*)at.symbol();
+            if (variable.flow_remade) {
+                return (ptr)0;
+            }
+            return variable.flow_source == null ? at.symbol() : BorrowFlow.fields_of(variable.flow_source!, fields);
+        }
+        if (kind == NodeKind::UNARY && (at.op_kind() == TokenKind::AMPERSAND || at.op_kind() == TokenKind::STAR)) {
+            return BorrowFlow.fields_of(at.first()!, fields);
+        }
+        if (kind == NodeKind::CALL && at.first()!.symbol_kind() == SymbolKind.INSTANCE_METHOD) {
+            return BorrowFlow.fields_of(at.first()!.first()!, fields);
+        }
+        if (kind != NodeKind::FIELD_ACCESS || (at.symbol_kind() != SymbolKind.FIELD && at.symbol_kind() != SymbolKind.PROPERTY_GET)) {
+            return (ptr)0;
+        }
+        ptr root = BorrowFlow.fields_of(at.first()!, fields);
+        if (at.symbol_kind() == SymbolKind.FIELD) {
+            fields.push((ptr)(u64)at.name());
+        }
+        return root;
+    }
+
+    // --- calls
+
+    // 'f(&a, &a)': a value that the call changes cannot have another way in. Then the change ends the other pointers to it.
+    unsafe void write_arguments(Node* node, FunctionInfo* info, PointerList* sets, BorrowSet*? receiver_place) {
+        Node*? declaration = info.node;
+        if (!this.checks_exclusive() || declaration == null || declaration.kind() != NodeKind::FUNCTION) {
+            return;
+        }
+        i32 offset = info.is_instance ? 1 : 0;
+        for (mut i32 i = 0; i < sets.length && i - offset < node.count(); i = i + 1) {
+            bool receiver = i == 0 && info.is_instance;
+            if (receiver ? !BorrowFlow.is_mutating(info) : !BorrowFlow.takes_mutable(declaration, i - offset)) {
+                continue;
+            }
+            Node* written = receiver ? node.first()!.first()! : node.child(i - offset)!;
+            bool known = receiver ? this.is_known_place(written) : this.is_known_pointer(written);
+            BorrowSet*? place = receiver ? receiver_place : (BorrowSet*?)sets.get(i);
+            for (mut i32 other = 0; known && other < sets.length && other - offset < node.count(); other = other + 1) {
+                if (other == i) {
+                    continue;
+                }
+                bool other_receiver = other == 0 && info.is_instance;
+                Node* given = other_receiver ? node.first()!.first()! : node.child(other - offset)!;
+                bool points = other_receiver || Types.is_pointer(given.value_type()) || this.types.is_view(given.value_type());
+                bool followed = other_receiver ? this.is_known_place(given) : this.is_known_pointer(given);
+                BorrowSet*? held = other_receiver ? receiver_place : (BorrowSet*?)sets.get(other);
+                if (points && followed && this.shared_origin(place, held) >= 0 && !BorrowFlow.are_apart(written, given)) {
+                    this.report_shared_argument(given, info);
+                    return;
+                }
+            }
+            Node* pointer = BorrowFlow.without_casts(written);
+            if (Types.is_pointer(pointer.value_type())) {
+                this.write_through(written, pointer, place);
+            } else if (receiver && BorrowFlow.written_pointer(written) != null) {
+                this.write_through(written, BorrowFlow.written_pointer(written)!, place);
+            }
+        }
+    }
+
+    static bool takes_mutable(Node* declaration, i32 index) {
+        if (index < 0 || index >= declaration.count()) {
+            return false;
+        }
+        Node* parameter = declaration.child(index)!;
+        TypeRef*? written = parameter.type();
+        return parameter.kind() == NodeKind::PARAMETER && parameter.flag() && written != null && written.kind == TypeKind.POINTER;
+    }
+
+    void report_shared_argument(Node* at, FunctionInfo* info) {
+        ByteBuffer* message = ByteBuffer.create();
+        message.append(BorrowFlow.call_name(info));
+        message.append(" changes this value through another argument, which must be the only pointer to it");
+        this.error(at, DiagnosticErrors.BORROW_CONFLICT, message.cstr());
+    }
+}

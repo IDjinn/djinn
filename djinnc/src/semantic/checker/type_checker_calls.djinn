@@ -868,7 +868,44 @@ impl TypeChecker {
         this.check_abstract_instantiation(node, owner);
         FunctionInfo*? constructor = this.check_constructor_arguments(node, owner);
         node.set_symbol(SymbolKind.CONSTRUCTOR, (ptr)constructor);
-        return Types.pointer_to(type);
+        return node.has_feature(LanguageFeature.OWNED_NEW) ? this.owner_of(node, type) : Types.pointer_to(type);
+    }
+
+    // 'owner<T>', what 'new T()' gives with the feature 'owned-new'.
+    unsafe u32 owner_of(Node* at, u32 type) {
+        SymbolTable* symbols = this.symbols;
+        TypeRef* named = TypeRef.named("std::memory::owner");
+        StructInfo*? template = symbols.find_struct(named.full_atom, named.name_atom, 0u);
+        if (template == null || !template.is_template) {
+            this.error_code(at, DiagnosticErrors.UNKNOWN_TYPE, "'new' gives an 'owner<T>' of std::memory, which needs the std: compile with '--std', or turn the language feature 'owned-new' off");
+            return Types.pointer_to(type);
+        }
+        IdList* args = IdList.create();
+        args.push(type);
+        IdList* modes = IdList.create();
+        modes.push(0u);
+        SemanticAnalyzer* generator = symbols.analyzer;
+        return generator.instantiate(template, args, modes);
+    }
+
+    // A local pointer given to a function that frees it cannot be used afterwards, as with 'delete'.
+    unsafe void note_freed(Node* node, FunctionInfo* info) {
+        Node*? declaration = info.node;
+        if (!info.is_extern || declaration == null || node.count() == 0 || !(Attributes.has(declaration, "FreeFn") || Attributes.has(declaration, "ConstFree"))) {
+            return;
+        }
+        mut Node* freed = node.child(0)!;
+        for (mut i32 i = 1; i < node.count() && i < declaration.count(); i = i + 1) {
+            if (Attributes.has(declaration.child(i), "AllocPtr")) {
+                freed = node.child(i)!;
+            }
+        }
+        while (freed.kind() == NodeKind::CAST) {
+            freed = freed.first()!;
+        }
+        if (freed.kind() == NodeKind::IDENTIFIER && freed.symbol_kind() == SymbolKind.LOCAL && Types.is_pointer(freed.value_type())) {
+            this.note_move(freed, (LocalVariable*)freed.symbol());
+        }
     }
 
     unsafe StructInfo*? enum_named_by_parse_value_call(Node* callee) {
@@ -1218,6 +1255,7 @@ impl TypeChecker {
                 this.error_code(argument, DiagnosticErrors.VALUE_TYPE_MISMATCH, "an 'object' cannot be passed to the '...' of a C function: print it with 'Console.writeLineSync(\"{}\", value)' from std::sys, or cast it to the type it holds, as in '(str)value'");
             }
         }
+        this.note_freed(node, info);
         this.check_throwing_call(node, info);
         if (info.is_async) {
             if (this.function != null) {

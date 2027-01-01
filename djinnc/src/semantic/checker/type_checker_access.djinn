@@ -120,7 +120,7 @@ impl TypeChecker {
                 LocalScopes* scopes = this.scopes;
                 if (this.assign_target != node && this.is_moved(variable)) {
                     this.error_code(node, DiagnosticErrors.USE_AFTER_MOVE,
-                        Types.is_pointer(variable.type) ? "use of a pointer after 'delete'" : "use of moved value");
+                        Types.is_pointer(variable.type) ? "use of a pointer after it was freed" : "use of moved value");
                 }
                 if (scopes.find(node.name()) != null) {
                     this.check_pointer_across_suspend(node, variable);
@@ -256,7 +256,7 @@ impl TypeChecker {
         if (!constant && this.is_addressable(base)) {
             type = this.check_lvalue(base);
         } else {
-            type = this.check_expression(base, 0);
+            type = this.check_expression(base, base.kind() == NodeKind::STRING_LITERAL ? this.core_type("str") : 0);
             if (Types.is_void(type)) {
                 this.error_code(base, DiagnosticErrors.INVALID_MEMBER_ACCESS, "member access needs a struct or a pointer to one");
                 return null;
@@ -638,6 +638,7 @@ impl TypeChecker {
                 this.require_unsafe(node, "compiler_barrier");
                 return Types.void_type();
             case Intrinsic.DELETE: return this.check_delete(node);
+            case Intrinsic.ASM: return this.check_asm(node);
             case Intrinsic.VALUE_BARRIER:
                 u32 barrier_type = this.check_expression(node.first()!, 0);
                 bool sized = Types.is_integer(barrier_type) && Types.bits(barrier_type) >= 8 && Types.bits(barrier_type) <= 64;
@@ -721,6 +722,59 @@ impl TypeChecker {
 
     // 'delete p;' disposes the value and frees it with the function that matches the allocation of 'new', which its type
     // decides. A local pointer cannot be used afterwards; copies of it are not followed.
+    unsafe u32 check_asm(Node* node) {
+        InlineAsm* assembly = InlineAsm.read(node.text());
+        this.require_unsafe(node, "'asm'");
+        if (assembly.operands.length != node.count()) {
+            return Types.void_type();
+        }
+        for (mut i32 i = 0; i < node.count(); i = i + 1) {
+            AsmOperand* operand = assembly.operand(i);
+            Node* value = node.child(i)!;
+            char first = Strings.char_at(operand.constraint, 0);
+            bool writes = first == '=' || first == '+';
+            if (first == '\0' || writes != operand.is_output) {
+                this.error_code(value, DiagnosticErrors.INVALID_OPERATOR_OPERAND, operand.is_output ? "the constraint of an output of 'asm' starts with '=' or '+'" : "the constraint of an input of 'asm' cannot be empty or start with '=' or '+'");
+                continue;
+            }
+            mut u32 type = 0;
+            if (operand.is_output) {
+                this.check_expression(value, 0);
+                type = value.first()!.value_type();
+                this.require_mutable_output(value.first()!);
+            } else {
+                i32 shared = operand.shared_output();
+                if (shared >= assembly.output_count()) {
+                    this.error_code(value, DiagnosticErrors.INVALID_OPERATOR_OPERAND, "the constraint of this input of 'asm' names an output it does not have");
+                    continue;
+                }
+                u32 wanted = shared >= 0 ? node.child(shared)!.first()!.value_type() : 0;
+                type = this.check_expression(value, wanted);
+                if (wanted != 0 && type != wanted) {
+                    this.error_code(value, DiagnosticErrors.VALUE_TYPE_MISMATCH, "an input of 'asm' that shares the place of an output has its type");
+                }
+            }
+            bool number = (Types.is_integer(type) && Types.bits(type) >= 8 && Types.bits(type) <= 64) || Types.is_float(type);
+            if (!number && !Types.is_pointer(type) && !operand.in_memory()) {
+                this.error_code(value, DiagnosticErrors.INVALID_OPERATOR_OPERAND, "an operand of 'asm' is an integer of 8 to 64 bits, a float or a pointer; \"m\" takes any type");
+            }
+        }
+        if (assembly.lower_template(false) == (ptr<i8>)0) {
+            this.error_code(node, DiagnosticErrors.INVALID_OPERATOR_OPERAND, assembly.problem);
+        }
+        return Types.void_type();
+    }
+
+    unsafe void require_mutable_output(Node* target) {
+        if (target.kind() != NodeKind::IDENTIFIER || (target.symbol_kind() != SymbolKind.LOCAL && target.symbol_kind() != SymbolKind.GLOBAL)) {
+            return;
+        }
+        LocalVariable* variable = (LocalVariable*)target.symbol();
+        if (!variable.is_mutable) {
+            this.error_code(target, DiagnosticErrors.ASSIGN_TO_IMMUTABLE, "cannot assign to an immutable variable");
+        }
+    }
+
     unsafe u32 check_delete(Node* node) {
         Node* operand = node.first()!;
         u32 given = this.check_expression(operand, 0);

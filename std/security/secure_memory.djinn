@@ -2,13 +2,6 @@ import std::types;
 
 namespace std::security;
 
-// runtime/secure.c: SecureZeroMemory/explicit_bzero and a constant-time compare, each behind a compiler barrier and
-// never inlined (runtime/web/web_runtime.c on WebAssembly).
-extern "C" {
-    void __djinn_secure_zero(void* data, u64 length);
-    i32 __djinn_secure_equal(void* expected, u64 expected_length, void* received, u64 received_length);
-}
-
 /// <summary>Operations on secrets (keys, MAC tags, tokens, password hashes) that the optimizer must not change.</summary>
 /// <remarks>
 /// <para>Ordinary code gets them wrong in ways no test notices:</para>
@@ -16,9 +9,7 @@ extern "C" {
 /// <item>zeroing a buffer right before it is freed is a dead store, which the optimizer removes, so the secret stays in freed memory;</item>
 /// <item>comparing with <c>==</c> stops at the first different byte, so the time taken tells an attacker how much of a forged tag was right.</item>
 /// </list>
-/// <para>Both are done in the C runtime, behind a compiler barrier and in functions that are never inlined.</para>
-/// <para>It uses <c>SecureZeroMemory</c> or <c>explicit_bzero</c>.</para>
-/// <para>https://github.com/IDjinn/djinn/issues/291 tracks a barrier intrinsic that would let this be written in Djinn.</para>
+/// <para>Both are kept as written with <see cref="compiler_barrier"/> and <see cref="value_barrier"/>.</para>
 /// </remarks>
 struct SecureMemory {
     /// <summary>Overwrites bytes with zeros, even when the memory is freed right after.</summary>
@@ -26,7 +17,8 @@ struct SecureMemory {
     /// <param name="length">The number of bytes.</param>
     /// <remarks>Use it on every buffer that held a secret before releasing it.</remarks>
     [ForceInline] public static unsafe void wipe(i8* data, size length) {
-        __djinn_secure_zero((void*)data, (u64)length);
+        memset((void*)data, 0, (size_long)length);
+        compiler_barrier(data);
     }
 
     /// <summary>Compares a secret with a received value in a time that does not depend on the secret.</summary>
@@ -42,10 +34,20 @@ struct SecureMemory {
     /// bool valid = SecureMemory.constant_time_equals(token, received);
     /// </code>
     /// </example>
-    [ForceInline] public static bool constant_time_equals(str expected, str received) {
+    [NoInline] public static bool constant_time_equals(str expected, str received) {
         unsafe {
-            i32 same = __djinn_secure_equal((void*)expected.data, (u64)expected.length, (void*)received.data, (u64)received.length);
-            return same == 1;
+            // past the end of 'expected' the loop keeps reading byte 0 of it: the index is masked, not branched on
+            u8 empty = 0;
+            ptr<u8> known = expected.length != 0u ? (ptr<u8>)expected.data : (ptr<u8>)&empty;
+            ptr<u8> given = (ptr<u8>)received.data;
+            u64w known_length = (u64w)expected.length;
+            u64w given_length = (u64w)received.length;
+            mut u8 difference = 0;
+            for (mut u64w i = 0; i < given_length; i = i + 1) {
+                u64w inside = (i - known_length) >> 63;
+                difference = value_barrier((u8)(difference | (known[i * inside] ^ given[i])));
+            }
+            return value_barrier((u64)difference | (u64)(known_length ^ given_length)) == 0;
         }
     }
 }
