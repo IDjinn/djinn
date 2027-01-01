@@ -1,0 +1,277 @@
+namespace djinnc;
+
+// H6037: a struct that numbers its integer constants 0, 1, 2... (a last 'COUNT' may say how many there are), which an
+// 'enum' declares without the numbers. The quick fix writes the enum, moves what else the struct has into an 'impl',
+// and gives the enum type to the parameters its own methods compare with the constants. Other uses of the constants as
+// integers are left to the type checker to point at.
+struct LintEnum {
+    static const i32 MINIMUM = 3;
+
+    Node* declaration;
+    TypedList<Node*> constants;
+    // the constant after the variants that only says how many there are
+    Node*? total;
+
+    public static unsafe void run(LintWarnings* lint) {
+        i32 count = Ast.node_count();
+        for (mut i32 i = 1; i <= count; i = i + 1) {
+            Node* node = Ast.at(i)!;
+            // an enum or union has the flag, a generic struct has parameters that an enum would not take
+            if (node.kind() != NodeKind::STRUCT_DECL || node.flag() || node.declared_params() != null
+                || !LintWarnings.reported(node)) {
+                continue;
+            }
+            LintEnum*? found = LintEnum.read(node);
+            if (found != null) {
+                lint.report_fix(node, DiagnosticWarnings.ENUM_SUGGESTED, LintWarnings.named_message("'", node.text(),
+                    "' is a list of numbered constants: declare it as an 'enum'"), found.fix());
+            }
+        }
+    }
+
+    // Null when the struct has fields, or constants that are not a numbered list.
+    static unsafe LintEnum*? read(Node* declaration) {
+        LintEnum* found = (LintEnum*)Memory.zalloc(sizeof(LintEnum));
+        found.declaration = declaration;
+        found.constants = { .items = PointerList.create() };
+        found.total = null;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i)!;
+            if (member.kind() != NodeKind::FIELD_DECL) {
+                continue;
+            }
+            Node*? value = member.first();
+            TypeRef*? type = member.type();
+            if (value == null || value.kind() != NodeKind::INT_LITERAL || type == null || type.kind != TypeKind.INTEGER
+                || found.total != null || value.int_value() != (i64)found.constants.count()) {
+                return null;
+            }
+            if ((str)member.text() == "COUNT") {
+                found.total = member;
+            } else {
+                found.constants.add(member);
+            }
+        }
+        if (found.constants.count() < LintEnum.MINIMUM) {
+            return null;
+        }
+        return found;
+    }
+
+    unsafe bool names_constant(Node* node) {
+        Node* declaration = this.declaration;
+        mut u32 name = 0u;
+        if (node.kind() == NodeKind::IDENTIFIER) {
+            name = node.name();
+        } else if (node.kind() == NodeKind::FIELD_ACCESS && node.first()!.kind() == NodeKind::IDENTIFIER
+            && node.first()!.name() == declaration.name()) {
+            name = node.name();
+        } else {
+            return false;
+        }
+        for (mut i32 i = 0; i < this.constants.count(); i = i + 1) {
+            if (this.constants.at(i).name() == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether 'body' switches on 'name' over the constants, or compares it with one of them.
+    unsafe bool chooses_by(Node* body, u32 name) {
+        PointerList* pending = PointerList.create();
+        pending.push((ptr)body);
+        while (pending.length > 0) {
+            pending.length = pending.length - 1;
+            Node*? next = (Node*?)pending.get(pending.length);
+            if (next == null) {
+                continue;
+            }
+            if (next.kind() == NodeKind::SWITCH && this.is_name(next.first()!, name)) {
+                for (mut i32 i = 1; i < next.count(); i = i + 1) {
+                    Node*? label = next.child(i)!.first();
+                    if (label != null && this.names_constant(label)) {
+                        return true;
+                    }
+                }
+            }
+            if (next.kind() == NodeKind::BINARY && (next.op_kind() == TokenKind::EQUAL_EQUAL || next.op_kind() == TokenKind::BANG_EQUAL)) {
+                Node* left = next.first()!;
+                Node* right = next.second()!;
+                if ((this.is_name(left, name) && this.names_constant(right)) || (this.is_name(right, name) && this.names_constant(left))) {
+                    return true;
+                }
+            }
+            PointerList* found = next.children();
+            for (mut i32 i = 0; i < found.length; i = i + 1) {
+                pending.push(found.get(i));
+            }
+        }
+        return false;
+    }
+
+    bool is_name(Node* node, u32 name) {
+        return node.kind() == NodeKind::IDENTIFIER && node.name() == name;
+    }
+
+    static bool blank(u8 byte) {
+        return byte == 32 || byte == 9 || byte == 10 || byte == 13;
+    }
+
+    // The start of the line of 'offset' when only blanks come before it there, else 'offset'.
+    static unsafe u32 line_start(SourceFile* file, u32 offset) {
+        mut u32 at = offset;
+        while (at > 0u && (file.text[at - 1u] == 32 || file.text[at - 1u] == 9)) {
+            at = at - 1u;
+        }
+        return at == 0u || file.text[at - 1u] == 10 ? at : offset;
+    }
+
+    static unsafe void append_source(ByteBuffer* out, SourceFile* file, u32 start, u32 end) {
+        out.append_slice(file.text + start, (i32)(end - start));
+    }
+
+    // The bytes that the constant takes, its ';' included.
+    static unsafe u32 constant_end(SourceFile* file, Node* constant) {
+        NodeSpan value = NodeSpan.extent(constant.first()!);
+        mut u32 end = NodeSpan.end_of(file, value.high);
+        while (end < file.length && file.text[end - 1u] != 59) {
+            end = end + 1u;
+        }
+        return end;
+    }
+
+    // The parameters that become the enum, as the offsets of their types, in source order.
+    unsafe IdList* retyped() {
+        TokenList* tokens = TokenList.get();
+        Node* declaration = this.declaration;
+        IdList* found = IdList.create();
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* method = declaration.child(i)!;
+            if (method.kind() != NodeKind::FUNCTION || method.first() == null) {
+                continue;
+            }
+            for (mut i32 p = 0; p < method.count(); p = p + 1) {
+                Node*? parameter = method.child(p);
+                if (parameter == null || parameter.kind() != NodeKind::PARAMETER) {
+                    continue;
+                }
+                TypeRef*? type = parameter.type();
+                if (type != null && type.kind == TypeKind.INTEGER && this.chooses_by(method.first()!, parameter.name())) {
+                    found.push(tokens.start(parameter.token));
+                }
+            }
+        }
+        return found;
+    }
+
+    // The members after the constants, with the parameter types and the 'case' labels the enum needs.
+    unsafe void append_members(ByteBuffer* out, SourceFile* file, u32 start, u32 end) {
+        IdList* types = this.retyped();
+        ptr<i8> name = this.declaration.text();
+        u32 name_length = (u32)strlen(name);
+        mut i32 next = 0;
+        mut u32 copied = start;
+        for (mut u32 at = start; at < end; at = at + 1u) {
+            if (next < types.length && types.get(next) == at) {
+                LintEnum.append_source(out, file, copied, at);
+                out.append(name);
+                while (at < end && !LintEnum.blank((u8)file.text[at])) {
+                    at = at + 1u;
+                }
+                copied = at;
+                next = next + 1;
+                continue;
+            }
+            // 'case X.A' names a variant as 'case X::A'
+            if (at + 5u + name_length < end && Strings.equals(file.text + at, 5, "case ")
+                && Strings.equals(file.text + at + 5u, (i32)name_length, name) && file.text[at + 5u + name_length] == 46) {
+                LintEnum.append_source(out, file, copied, at + 5u + name_length);
+                out.append("::");
+                copied = at + 6u + name_length;
+            }
+        }
+        LintEnum.append_source(out, file, copied, end);
+    }
+
+    // One edit over the whole declaration, or none when it is not written in the plain way the edit expects.
+    unsafe DiagnosticFixes*? fix() {
+        TokenList* tokens = TokenList.get();
+        Node* declaration = this.declaration;
+        SourceFile* file = Sources.of_token(declaration.token);
+        u32 start = tokens.start(declaration.token);
+        if (!Strings.equals(file.text + start, 6, "struct")) {
+            return null;
+        }
+        mut i32 open = declaration.token;
+        while (open < tokens.length && tokens.kind(open) != TokenKind::LBRACE) {
+            open = open + 1;
+        }
+        mut i32 close = open;
+        mut i32 depth = 0;
+        while (close < tokens.length) {
+            if (tokens.kind(close) == TokenKind::LBRACE) {
+                depth = depth + 1;
+            } else if (tokens.kind(close) == TokenKind::RBRACE) {
+                depth = depth - 1;
+                if (depth == 0) {
+                    break;
+                }
+            }
+            close = close + 1;
+        }
+        if (close >= tokens.length) {
+            return null;
+        }
+        u32 brace = tokens.start(close);
+        u32 indent = LintEnum.line_start(file, start);
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("enum");
+        mut u32 copied = start + 6u;
+        i32 all = this.constants.count() + (this.total != null ? 1 : 0);
+        for (mut i32 i = 0; i < all; i = i + 1) {
+            Node* constant = declaration.child(i)!;
+            // the constants come first, each on its own line and without attributes
+            if (constant.kind() != NodeKind::FIELD_DECL || Attributes.of(constant).length > 0) {
+                return null;
+            }
+            u32 from = tokens.start(constant.token);
+            u32 line = LintEnum.line_start(file, from);
+            if (line == from) {
+                return null;
+            }
+            if (constant == this.total) {
+                mut u32 kept = line;
+                while (kept > copied && LintEnum.blank((u8)file.text[kept - 1u])) {
+                    kept = kept - 1u;
+                }
+                LintEnum.append_source(out, file, copied, kept);
+            } else {
+                LintEnum.append_source(out, file, copied, from);
+                out.append(constant.text());
+                out.append(",");
+            }
+            copied = LintEnum.constant_end(file, constant);
+        }
+        mut u32 rest = copied;
+        while (rest < brace && LintEnum.blank((u8)file.text[rest])) {
+            rest = rest + 1u;
+        }
+        out.append("\n");
+        LintEnum.append_source(out, file, indent, start);
+        out.append("}");
+        if (rest < brace) {
+            out.append("\n\n");
+            LintEnum.append_source(out, file, indent, start);
+            out.append("impl ");
+            out.append(declaration.text());
+            out.append(" {");
+            this.append_members(out, file, copied, brace);
+            out.append("}");
+        }
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        fixes.add(LintWarnings.named_message("Turn '", declaration.text(), "' into an enum"), false, file, start,
+            brace + 1u, out.cstr());
+        return fixes;
+    }
+}
