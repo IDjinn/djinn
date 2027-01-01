@@ -1,0 +1,324 @@
+import std::types;
+import std::memory;
+
+namespace std::sys;
+
+public extern "C" {
+    void* __djinn_scope_create();
+    void __djinn_scope_release(void* scope);
+    void __djinn_scope_cancel(void* scope);
+    i32 __djinn_scope_cancelled(void*? scope);
+    void __djinn_scope_spawn(void* coro_handle, void* scope);
+    void __djinn_scope_wait(void* scope, i64 milliseconds, void* coro);
+    void __djinn_scope_notify(void* scope);
+}
+
+/// <summary>What a group shares with its tasks.</summary>
+struct TaskGroupState : Disposable {
+    void* scope;
+    i32 running;
+    i32 started;
+    i32 failed;
+    i32 limit;
+    // counts the changes, so that one between a check and the wait for it is seen
+    i64 changes;
+
+    /// <summary>Counts a task that ended and wakes who waits for the group. A failure cancels the other tasks.</summary>
+    /// <param name="worked">Whether it did not fail.</param>
+    public mut void ended(bool worked) {
+        this.running = this.running - 1;
+        if (!worked) {
+            this.failed = this.failed + 1;
+        }
+        if (!worked) {
+            unsafe { __djinn_scope_cancel(this.scope); }
+        }
+        this.notify();
+    }
+
+    /// <summary>Wakes who waits for the group.</summary>
+    public mut void notify() {
+        this.changes = this.changes + 1;
+        unsafe { __djinn_scope_notify(this.scope); }
+    }
+
+    public void disposable() {
+        unsafe { __djinn_scope_release(this.scope); }
+    }
+}
+
+/// <summary>Where a task of a group leaves its value.</summary>
+struct TaskCell<T> : Disposable {
+    // a block of its own: the payload of an optional is not disposed with it
+    T*? value;
+    bool done;
+
+    public mut void put(T value) {
+        unsafe { this.value = owner<T>.into_raw(owner<T>(value)); }
+    }
+
+    public mut T? take() {
+        T*? kept = this.value;
+        if (kept == null) {
+            return optional::Empty;
+        }
+        this.value = null;
+        unsafe {
+            T taken = *kept!;
+            if (alignof(T) > 16u) {
+                __djinn_free_aligned((void*)kept!);
+            } else {
+                __djinn_free((void*)kept!);
+            }
+            return optional::Value(taken);
+        }
+    }
+
+    public void disposable() {
+        T*? kept = this.value;
+        if (kept != null) {
+            unsafe { owner<T> last = { .pointer = kept!, .home = null }; }
+        }
+    }
+}
+
+/// <summary>A task that runs in a <see cref="TaskGroup"/>, to wait for its value.</summary>
+/// <typeparam name="T">The type of the value.</typeparam>
+/// <remarks>Ignoring it is fine: the group still waits for the task.</remarks>
+[Platform(native)]
+struct TaskHandle<T> {
+    shared<TaskGroupState> group;
+    shared<TaskCell<T>> cell;
+
+    /// <summary>Determines whether the task ended.</summary>
+    public bool done() {
+        unsafe { return this.cell.get().done; }
+    }
+
+    /// <summary>Waits for the task and takes its value.</summary>
+    /// <returns>The value the first time, <c>Empty</c> after that.</returns>
+    public unsafe async task<T?> value() {
+        while (!this.cell.get().done) {
+            await TaskGroup.changed(this.group.clone(), this.group.get().changes, -1);
+        }
+        return this.cell.get().take();
+    }
+}
+
+/// <summary>Starts tasks that run at the same time and keeps track of them: waits for all, limits how many run, cancels them.</summary>
+/// <remarks>
+/// <para><b>Waiting.</b> Call <see cref="wait_all"/> before the group goes out of scope. A group that is disposed while tasks
+/// run cancels them and does not wait, so a task must not use local variables of the function that made the group unless that
+/// function waits.</para>
+/// <para><b>Cancelling.</b> It is cooperative. In a cancelled task <see cref="Task.cancelled"/> is true, <see cref="Task.delay"/>
+/// returns at once and the <c>connect</c>, <c>try_accept</c>, <c>send</c> and <c>recv</c> of a <c>Socket</c> end with their
+/// failure value, also the ones it already waits for. The task then goes on and returns by itself. Work on another thread and
+/// file operations run to their end.</para>
+/// <para><b>Inside.</b> What a task awaits or spawns belongs to the same group for cancelling, and a group made by a task is
+/// cancelled with it. Only what was started with <see cref="start"/> is counted and waited for.</para>
+/// <para><b>Failures.</b> A task fails when it returns the <c>Error</c> of a <c>result</c> (<see cref="start_result"/>) or throws
+/// (<see cref="start_throwing"/>). The first failure cancels the other tasks.</para>
+/// </remarks>
+/// <example>
+/// <code>
+/// async task&lt;i32&gt; load(i32 id) {
+///     await Task.delay(50);
+///     return id * 2;
+/// }
+///
+/// task&lt;void&gt; main() {
+///     mut TaskGroup group = TaskGroup();
+///     mut TaskHandle&lt;i32&gt; first = group.start_value(load(1));
+///     mut TaskHandle&lt;i32&gt; second = group.start_value(load(2));
+///     await group.wait_all();                       // 50 ms, not 100
+///     i32 sum = (await first.value() ?? 0) + (await second.value() ?? 0);
+/// }
+/// </code>
+/// At most 8 at a time:
+/// <code>
+/// group.limit(8);
+/// for (i32 id in 0..1000) {
+///     await group.slot();
+///     group.start_value(load(id));
+/// }
+/// await group.wait_all();
+/// </code>
+/// </example>
+[Platform(native)]
+struct TaskGroup : Disposable {
+    shared<TaskGroupState> state;
+
+    /// <summary>Creates a group without tasks and without a limit.</summary>
+    TaskGroup() {
+        unsafe {
+            TaskGroupState made = { .scope = __djinn_scope_create(), .running = 0, .started = 0, .failed = 0, .limit = 0, .changes = 0 };
+            this.state = shared<TaskGroupState>(made);
+        }
+    }
+
+    /// <summary>Starts a task without a value.</summary>
+    /// <param name="work">The task, from a call to an async function.</param>
+    sync public void start(task<void> work) {
+        unsafe { this.launch(TaskGroup.follow(this.state.clone(), work)); }
+    }
+
+    /// <summary>Starts a task.</summary>
+    /// <param name="work">The task, from a call to an async function.</param>
+    /// <returns>What gives its value.</returns>
+    sync public TaskHandle<T> start_value<T>(task<T> work) {
+        unsafe {
+            TaskHandle<T> handle = this.handle_of<T>();
+            this.launch(TaskGroup.follow_value<T>(this.state.clone(), handle.cell.clone(), work));
+            return handle;
+        }
+    }
+
+    /// <summary>Starts a task that fails when its result is an <c>Error</c>.</summary>
+    /// <param name="work">The task, from a call to an async function.</param>
+    /// <returns>What gives the result, with the error.</returns>
+    sync public TaskHandle<result<T, E>> start_result<T, E>(task<result<T, E>> work) {
+        unsafe {
+            TaskHandle<result<T, E>> handle = this.handle_of<result<T, E>>();
+            this.launch(TaskGroup.follow_result<T, E>(this.state.clone(), handle.cell.clone(), work));
+            return handle;
+        }
+    }
+
+    /// <summary>Starts a task that fails when it throws.</summary>
+    /// <param name="work">The task, from a call to an async function that declares <c>throws(E)</c>.</param>
+    /// <returns>What gives its value, <c>Empty</c> when it threw. The error itself is not kept: return a <c>result</c> for that.</returns>
+    sync public TaskHandle<T> start_throwing<T, E>(task<T, E> work) {
+        unsafe {
+            TaskHandle<T> handle = this.handle_of<T>();
+            this.launch(TaskGroup.follow_throwing<T, E>(this.state.clone(), handle.cell.clone(), work));
+            return handle;
+        }
+    }
+
+    /// <summary>Sets how many tasks <see cref="slot"/> lets run at the same time.</summary>
+    /// <param name="most">The number, or 0 for no limit.</param>
+    public void limit(i32 most) {
+        unsafe {
+            mut TaskGroupState* state = this.state.get();
+            state.limit = most;
+            state.notify();
+        }
+    }
+
+    /// <summary>Waits until fewer tasks than the limit run.</summary>
+    /// <remarks>Await it before each <see cref="start"/>, which itself never waits.</remarks>
+    public unsafe async task<void> slot() {
+        shared<TaskGroupState> state = this.state.clone();
+        while (state.get().limit > 0 && state.get().running >= state.get().limit) {
+            await TaskGroup.changed(state.clone(), state.get().changes, -1);
+        }
+    }
+
+    /// <summary>Waits for every task.</summary>
+    /// <returns><see langword="true"/> when none failed.</returns>
+    public unsafe async task<bool> wait_all() {
+        shared<TaskGroupState> state = this.state.clone();
+        while (state.get().running > 0) {
+            await TaskGroup.changed(state.clone(), state.get().changes, -1);
+        }
+        return state.get().failed == 0;
+    }
+
+    /// <summary>Waits for every task, for a limited time.</summary>
+    /// <param name="limit">How long. What still runs then goes on: see <see cref="cancel"/>.</param>
+    /// <returns><see langword="true"/> when all ended in time and none failed.</returns>
+    public unsafe async task<bool> wait_all(Duration limit) {
+        shared<TaskGroupState> state = this.state.clone();
+        Instant deadline = Instant.now().plus(limit);
+        while (state.get().running > 0) {
+            Instant now = Instant.now();
+            if (!now.is_before(deadline)) {
+                return false;
+            }
+            await TaskGroup.changed(state.clone(), state.get().changes, deadline.since(now).whole_millis());
+        }
+        return state.get().failed == 0;
+    }
+
+    /// <summary>Asks every task of the group to stop, also the ones started later. It does not wait for them.</summary>
+    public void cancel() {
+        unsafe { __djinn_scope_cancel(this.state.get().scope); }
+    }
+
+    /// <summary>Determines whether the group was cancelled, by <see cref="cancel"/>, by a failure or with the task that made it.</summary>
+    public bool cancelled() {
+        unsafe { return __djinn_scope_cancelled(this.state.get().scope) != 0; }
+    }
+
+    /// <summary>Gets the number of tasks that run.</summary>
+    public i32 running() {
+        unsafe { return this.state.get().running; }
+    }
+
+    /// <summary>Gets the number of tasks started so far.</summary>
+    public i32 started() {
+        unsafe { return this.state.get().started; }
+    }
+
+    /// <summary>Gets the number of tasks that failed.</summary>
+    public i32 failed() {
+        unsafe { return this.state.get().failed; }
+    }
+
+    /// <summary>Cancels what still runs.</summary>
+    public void disposable() {
+        if (this.running() > 0) {
+            this.cancel();
+        }
+    }
+
+    unsafe void launch(task<void> follower) {
+        mut TaskGroupState* state = this.state.get();
+        state.running = state.running + 1;
+        state.started = state.started + 1;
+        __djinn_scope_spawn(*(void**)&follower, state.scope);
+    }
+
+    unsafe TaskHandle<T> handle_of<T>() {
+        TaskCell<T> empty = { .value = null, .done = false };
+        return { .group = this.state.clone(), .cell = shared<TaskCell<T>>(empty) };
+    }
+
+    static unsafe async task<void> follow(shared<TaskGroupState> state, task<void> work) {
+        await work;
+        state.get().ended(true);
+    }
+
+    static unsafe async task<void> follow_value<T>(shared<TaskGroupState> state, shared<TaskCell<T>> cell, task<T> work) {
+        cell.get().put(await work);
+        cell.get().done = true;
+        state.get().ended(true);
+    }
+
+    static unsafe async task<void> follow_result<T, E>(shared<TaskGroupState> state, shared<TaskCell<result<T, E>>> cell, task<result<T, E>> work) {
+        result<T, E> got = await work;
+        bool worked = got is Ok _;
+        cell.get().put(got);
+        cell.get().done = true;
+        state.get().ended(worked);
+    }
+
+    static unsafe async task<void> follow_throwing<T, E>(shared<TaskGroupState> state, shared<TaskCell<T>> cell, task<T, E> work) {
+        bool worked = try await TaskGroup.keep<T, E>(cell.clone(), work) ?: false;
+        cell.get().done = true;
+        state.get().ended(worked);
+    }
+
+    static unsafe async task<bool> keep<T, E>(shared<TaskCell<T>> cell, task<T, E> work) throws(E) {
+        cell.get().put(try await work);
+        return true;
+    }
+
+    /// <summary>Waits until something changes in a group, or for some milliseconds (without end when negative).</summary>
+    public static unsafe async task<void> changed(shared<TaskGroupState> state, i64 seen, i64 milliseconds) {
+        if (state.get().changes == seen) {
+            __djinn_scope_wait(state.get().scope, milliseconds, std::builtin::coro.handle());
+            std::builtin::coro.suspend();
+        }
+    }
+}

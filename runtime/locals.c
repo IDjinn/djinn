@@ -15,10 +15,19 @@ typedef struct
     int32_t size;
 } djinn_local_t;
 
+/* A task group as the runtime sees it. Its tasks keep it alive through their context. */
+struct djinn_scope
+{
+    int32_t references;
+    int32_t cancelled;
+    djinn_scope_t* parent;
+};
+
 struct djinn_context
 {
     int32_t references;
     int32_t count;
+    djinn_scope_t* scope;
     djinn_local_t values[];
 };
 
@@ -80,7 +89,25 @@ void djinn_context_release(djinn_context_t* context)
 {
     if (!context || __atomic_sub_fetch(&context->references, 1, __ATOMIC_ACQ_REL) != 0) return;
     for (int32_t i = 0; i < context->count; i++) free(context->values[i].data);
+    __djinn_scope_release(context->scope);
     free(context);
+}
+
+static djinn_scope_t* retain_scope(djinn_scope_t* scope)
+{
+    if (scope) __atomic_add_fetch(&scope->references, 1, __ATOMIC_RELAXED);
+    return scope;
+}
+
+void __djinn_scope_release(void* released)
+{
+    djinn_scope_t* scope = (djinn_scope_t*)released;
+    while (scope && __atomic_sub_fetch(&scope->references, 1, __ATOMIC_ACQ_REL) == 0)
+    {
+        djinn_scope_t* parent = scope->parent;
+        free(scope);
+        scope = parent;
+    }
 }
 
 /* The context of the running task, retained; NULL without one. */
@@ -145,11 +172,12 @@ static djinn_context_t* with_local(const djinn_context_t* context, int64_t key, 
 {
     const int32_t kept = context ? context->count - (find_local(context, key) != NULL) : 0;
     const int32_t count = kept + (value != NULL);
-    if (count == 0) return NULL;
+    if (count == 0 && !(context && context->scope)) return NULL;
     djinn_context_t* made = (djinn_context_t*)malloc(sizeof(djinn_context_t) + sizeof(djinn_local_t) * (size_t)count);
     DJINN_ASSERT(made, "Out of memory");
     made->references = 1;
     made->count = 0;
+    made->scope = context ? retain_scope(context->scope) : NULL;
     for (int32_t i = 0; i <= (context ? context->count : 0); i++)
     {
         djinn_local_t source;
@@ -171,6 +199,57 @@ static djinn_context_t* with_local(const djinn_context_t* context, int64_t key, 
         memcpy(target->data, source.data, (size_t)source.size);
     }
     return made;
+}
+
+djinn_scope_t* djinn_context_scope(const djinn_context_t* context)
+{
+    return context ? context->scope : NULL;
+}
+
+/* A new table with the values of context for a task of a group. */
+djinn_context_t* djinn_context_with_scope(const djinn_context_t* context, djinn_scope_t* scope)
+{
+    const djinn_context_t none = { .references = 1, .count = 0, .scope = scope };
+    __atomic_store_n(&contexts_used, 1, __ATOMIC_RELEASE);
+    djinn_context_t* made = with_local(context ? context : &none, 0, NULL, 0);
+    if (!made) made = with_local(&none, 0, NULL, 0);
+    retain_scope(scope);
+    if (made->scope) __djinn_scope_release(made->scope);
+    made->scope = scope;
+    return made;
+}
+
+static djinn_scope_t* current_scope(void)
+{
+    if (!djinn_contexts_used()) return NULL;
+    const djinn_locals_t* locals = thread_locals(0);
+    return locals ? djinn_context_scope(locals->task) : NULL;
+}
+
+/* A scope inside the one of the running task: cancelling that one cancels it too. */
+void* __djinn_scope_create(void)
+{
+    djinn_scope_t* scope = (djinn_scope_t*)malloc(sizeof(djinn_scope_t));
+    DJINN_ASSERT(scope, "Out of memory");
+    scope->references = 1;
+    scope->cancelled = 0;
+    scope->parent = retain_scope(current_scope());
+    return scope;
+}
+
+/* Whether a scope, or the one of the running task when NULL, was cancelled. */
+int32_t __djinn_scope_cancelled(void* asked)
+{
+    for (const djinn_scope_t* scope = asked ? (djinn_scope_t*)asked : current_scope(); scope; scope = scope->parent)
+    {
+        if (__atomic_load_n(&scope->cancelled, __ATOMIC_ACQUIRE)) return 1;
+    }
+    return 0;
+}
+
+int djinn_task_cancelled(void)
+{
+    return __djinn_scope_cancelled(NULL);
 }
 
 static int32_t read_local(const djinn_context_t* context, int64_t key, void* value, int32_t size)
@@ -228,4 +307,12 @@ void __djinn_async_local_set(int64_t key, const void* value, int32_t size)
     djinn_context_t* previous = locals->task;
     locals->task = with_local(previous, key, value, size);
     djinn_context_release(previous);
+}
+
+/* The tasks of the scope stop waiting for timers and sockets, and do not start to wait for them again. */
+void __djinn_scope_cancel(void* cancelled)
+{
+    __atomic_store_n(&((djinn_scope_t*)cancelled)->cancelled, 1, __ATOMIC_RELEASE);
+    djinn_cancel_timers();
+    djinn_cancel_sockets();
 }
