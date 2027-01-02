@@ -54,6 +54,9 @@ struct ConstEval {
     Node*? failure_node;
     i64 evaluations;
     i64 total_steps;
+    ReflectionTables*? tables;
+    // the expression being evaluated may give a pointer to a reflection table
+    bool yields_address;
     u32 str_type;
     u32 string_type;
 
@@ -324,9 +327,16 @@ struct ConstEval {
         i32 own = this.shape_of(own_type);
         i32 target = this.shape_of(target_type);
         mut bool ok = false;
+        bool addressed = this.yields_address && own_type == target_type && Types.is_pointer(own_type);
+        this.yields_address = false;
         bool whole = allow_struct && own_type == target_type && this.is_struct_value(target_type);
         if (whole) {
             ok = this.eval(expression);
+        } else if (addressed && (own & ConstEval.TEXT) == 0) {
+            ok = this.eval(expression);
+            if (ok && !this.is_reflection_address(this.ri)) {
+                ok = this.fail(expression, "a pointer into compile-time memory cannot be the result of a constant expression");
+            }
         } else if ((own & ConstEval.SCALAR) == 0 || (target & ConstEval.SCALAR) == 0 || ((own | target) & (ConstEval.STRUCT | ConstEval.POINTER)) != 0) {
             ok = this.fail(expression, "only integers, floats, booleans, enums and string literals are supported");
         } else {
@@ -374,7 +384,11 @@ struct ConstEval {
         i64 high = this.rh;
         f64 real = this.rf;
         node!.flags = (u16)0;
-        if ((shape & ConstEval.TEXT) != 0) {
+        if ((shape & (ConstEval.POINTER | ConstEval.STRUCT)) != 0) {
+            node!.set_kind(NodeKind::REFLECTION_CONST);
+            node!.set_int_value(whole);
+            unsafe { node!.set_symbol(SymbolKind::NONE, (ptr)0); }
+        } else if ((shape & ConstEval.TEXT) != 0) {
             node!.set_kind(NodeKind::INT_LITERAL);
             node!.set_int_value(whole);
         } else if ((shape & ConstEval.FLOAT) != 0) {
@@ -407,6 +421,7 @@ struct ConstEval {
                 this.rf = (f64)this.ri;
                 return true;
             case NodeKind::IDENTIFIER: return this.eval_identifier(node);
+            case NodeKind::IS_EXPR: return this.eval_type_pattern(node);
             case NodeKind::WIDE_CONST:
                 unsafe {
                     ptr<i64> words = (ptr<i64>)node.int_value();
@@ -427,6 +442,9 @@ struct ConstEval {
             case NodeKind::BINARY: return this.eval_binary(node);
             case NodeKind::CALL: return this.eval_call(node);
             case NodeKind::UNARY: return this.eval_unary(node);
+            case NodeKind::REFLECTION_CONST:
+                this.set_integer(node.int_value());
+                return true;
             case NodeKind::NULL_LITERAL:
                 this.ri = 0;
                 this.rf = 0.0;
@@ -451,6 +469,12 @@ struct ConstEval {
         }
         if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::FLOAT_BITS) {
             return this.eval_float_bits(node);
+        }
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::TYPEOF) {
+            return this.eval_typeof(node);
+        }
+        if (kind == NodeKind::INTRINSIC && Intrinsic.is_member_query(node.intrinsic())) {
+            return this.eval_member_query(node);
         }
         if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::SIZEOF) {
             return this.eval_sizeof(node);
@@ -520,25 +544,22 @@ struct ConstEval {
 
     bool eval_sizeof(Node* node) {
         u32 measured = (u32)(u64)node.symbol();
-        if (Types.is_integer(measured)) {
-            this.ri = (i64)((Types.bits(measured) + 7) / 8);
-        } else if (Types.is_float(measured)) {
-            this.ri = (i64)(Types.bits(measured) / 8);
-        } else if (Types.is_struct(measured)) {
-            return this.fail(node, "sizeof of a struct is only known when the code is generated");
-        } else {
-            this.ri = 8;
+        SymbolTable* symbols = this.checker.symbols;
+        if (!TypeLayout.is_sized(symbols, measured)) {
+            return this.fail(node, "this type has no size");
         }
-        this.rf = (f64)this.ri;
+        this.set_integer((i64)TypeLayout.size_of(symbols, measured));
         return true;
     }
 
-    // The alignment of a scalar is its size.
     bool eval_alignof(Node* node) {
-        if (Types.is_struct((u32)(u64)node.symbol())) {
-            return this.fail(node, "alignof of a struct is only known when the code is generated");
+        u32 measured = (u32)(u64)node.symbol();
+        SymbolTable* symbols = this.checker.symbols;
+        if (!TypeLayout.is_sized(symbols, measured)) {
+            return this.fail(node, "this type has no alignment");
         }
-        return this.eval_sizeof(node);
+        this.set_integer((i64)TypeLayout.alignment_of(symbols, measured));
+        return true;
     }
 
     bool eval_condition(Node* node) {
@@ -604,6 +625,9 @@ struct ConstEval {
             }
             return this.eval_text_length(node);
         }
+        if (node.symbol_kind() == SymbolKind::PROPERTY_GET) {
+            return this.eval_getter(node, (FunctionInfo*)node.symbol());
+        }
         if (node.symbol_kind() != SymbolKind::CONSTANT) {
             return this.fail(node, "field access cannot be evaluated at compile time");
         }
@@ -627,6 +651,9 @@ struct ConstEval {
             }
             if ((to & ConstEval.INTEGER) != 0 && (to & 255) < 64) {
                 this.ri = ConstEval.wrap(this.ri, to);
+            }
+            if (Types.is_pointer(node.value_type())) {
+                this.cast_type_info(Types.element(node.value_type()));
             }
             this.rf = 0.0;
             return true;
@@ -695,6 +722,9 @@ struct ConstEval {
         if ((base_shape & ConstEval.POINTER) != 0 || ((base_shape & ConstEval.TEXT) != 0 && (base_shape & ConstEval.STRING) == 0 && operand.value_type() != Types.byte_pointer())) {
             return this.eval_pointer_load(node, operand, node.second());
         }
+        if ((base_shape & ConstEval.STRUCT) != 0 && Types.is_pointer(operand.value_type())) {
+            return this.eval_table_step(node, operand, node.second(), false, true);
+        }
         if ((base_shape & ConstEval.TEXT) == 0) {
             return this.fail(node, "only strings and pointers can be indexed at compile time");
         }
@@ -753,6 +783,7 @@ struct ConstEval {
                 this.ri = 1 - this.ri;
                 return true;
             case TokenKind::PLUS_PLUS: case TokenKind::MINUS_MINUS: return this.eval_count(node);
+            case TokenKind::AMPERSAND: return this.eval_address(node);
         }
         if (op != TokenKind::MINUS && op != TokenKind::TILDE) {
             return this.fail(node, "operator cannot be evaluated at compile time");
@@ -828,6 +859,10 @@ struct ConstEval {
         i32 addressing = ConstEval.TEXT | ConstEval.POINTER | ConstEval.STRUCT;
         if ((left_shape & ConstEval.POINTER) != 0 && (right_shape & ConstEval.INTEGER) != 0 && (op == TokenKind::PLUS || op == TokenKind::MINUS)) {
             return this.eval_pointer_offset(node, op, left, right);
+        }
+        bool steps = (left_shape & ConstEval.STRUCT) != 0 && Types.is_pointer(left.value_type()) && (right_shape & ConstEval.INTEGER) != 0;
+        if (steps && (op == TokenKind::PLUS || op == TokenKind::MINUS)) {
+            return this.eval_table_step(node, left, right, op == TokenKind::MINUS, false);
         }
         if ((left_shape & ConstEval.POINTER) != 0 && (right_shape & ConstEval.POINTER) != 0 && op == TokenKind::MINUS) {
             return this.eval_pointer_difference(node);
@@ -1227,11 +1262,14 @@ struct ConstEval {
                     variable.eval_slot = info.eval_slots;
                 }
             case NodeKind::IF:
+                this.number_patterns(node.first()!, info);
                 this.number_locals(node.second()!, info);
                 if (node.third() != null) {
                     this.number_locals(node.third()!, info);
                 }
-            case NodeKind::WHILE: case NodeKind::DO_WHILE: this.number_locals(node.second()!, info);
+            case NodeKind::WHILE: case NodeKind::DO_WHILE:
+                this.number_patterns(node.first()!, info);
+                this.number_locals(node.second()!, info);
             case NodeKind::FOR:
                 if (node.first() != null) {
                     this.number_locals(node.first()!, info);
@@ -1243,6 +1281,22 @@ struct ConstEval {
                     for (mut i32 j = 0; j < arm.count(); j = j + 1) {
                         this.number_locals(arm.child(j)!, info);
                     }
+                }
+        }
+    }
+
+    // The variables of 'info is Struct s', which a condition declares.
+    unsafe void number_patterns(Node* condition, FunctionInfo* info) {
+        switch (condition.kind()) {
+            case NodeKind::BINARY:
+                this.number_patterns(condition.first()!, info);
+                this.number_patterns(condition.second()!, info);
+            case NodeKind::UNARY: this.number_patterns(condition.first()!, info);
+            case NodeKind::IS_EXPR:
+                if (condition.symbol_kind() == SymbolKind::LOCAL) {
+                    LocalVariable* variable = (LocalVariable*)condition.symbol();
+                    info.eval_slots = info.eval_slots + 1;
+                    variable.eval_slot = info.eval_slots;
                 }
         }
     }

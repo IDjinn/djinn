@@ -1,0 +1,711 @@
+namespace djinnc;
+
+// Builds the constant tables behind 'typeof' and 'T#fields'. The checker has one, which the evaluator reads, and code
+// generation has another, which it emits: a type says the same when it is compiled and when the program runs.
+struct ReflectionTables {
+    SymbolTable* symbols;
+    ConstEval* evaluator;
+    PointerList* tables;
+    // The table of each type: as a TypeInfo and as a TypeInfoExt.
+    U32Map* type_tables;
+    U32Map* extended_tables;
+    // The lists that the queries gave, in the cells of the evaluator, and where the one of each type and query is.
+    PointerList* lists;
+    U32Map* known_lists;
+    // Whether every type with members counts as reflected, as it does while compiling.
+    bool describes_all;
+
+    public static unsafe ReflectionTables* create(SymbolTable* symbols, ConstEval* evaluator, bool describes_all) {
+        ReflectionTables* created = (ReflectionTables*)Memory.zalloc(sizeof(ReflectionTables));
+        created.symbols = symbols;
+        created.evaluator = evaluator;
+        created.describes_all = describes_all;
+        created.tables = PointerList.create();
+        created.type_tables = U32Map.create(Memory.arena(), 64);
+        created.extended_tables = U32Map.create(Memory.arena(), 64);
+        created.lists = PointerList.create();
+        created.known_lists = U32Map.create(Memory.arena(), 64);
+        return created;
+    }
+
+    public static unsafe u64 name_hash(ptr<i8> text) {
+        mut u64 hash = 2166136261;
+        for (mut i32 i = 0; text[i] != 0; i = i + 1) {
+            hash = ((hash ^ (u64)(u8)text[i]) * 16777619) & 4294967295;
+        }
+        return hash;
+    }
+
+    // The 'id' of a type: a hash of its name, so that it is the same in every library.
+    public static u64 type_hash(SymbolTable* symbols, u32 type) {
+        ByteBuffer* name = ByteBuffer.create();
+        symbols.describe_type(type, name);
+        return ReflectionTables.name_hash(name.cstr());
+    }
+
+    // The struct, enum or union behind 'type', or null.
+    public static unsafe StructInfo*? described(SymbolTable* symbols, u32 type) {
+        StructInfo*? named = symbols.enum_of_type(type);
+        if (named != null) {
+            return named;
+        }
+        if (!Types.is_struct(type)) {
+            return null;
+        }
+        return symbols.struct_at(Types.struct_index(type));
+    }
+
+    // Whether 'type' has members to list, whatever its attributes say.
+    public static bool has_members(SymbolTable* symbols, u32 type) {
+        StructInfo* info = ReflectionTables.described(symbols, type) ?: return false;
+        return !info.is_template && !info.is_primitive && info.node != null;
+    }
+
+    public static Node*'a? declaration_of<'a>(StructInfo*'a info) {
+        if (info.origin != null) {
+            StructInfo*? origin = info.origin;
+            return origin!.node;
+        }
+        return info.node;
+    }
+
+    u32 core_type(ptr<i8> name) {
+        StructInfo* info = this.symbols.find_core_struct(Ast.intern_base_name(name, (i32)strlen(name))) ?: return 0;
+        return info.is_template ? 0 : info.type_id;
+    }
+
+    public static ReflectionKind kind_of(SymbolTable* symbols, u32 type) {
+        StructInfo*? enumeration = symbols.enum_of_type(type);
+        if (enumeration != null) {
+            return enumeration.has_payload ? ReflectionKind::UNION : ReflectionKind::ENUM;
+        }
+        if (Types.is_pointer(type)) {
+            return ReflectionKind::POINTER;
+        }
+        if (Types.is_float(type)) {
+            return ReflectionKind::FLOAT;
+        }
+        if (Types.is_void(type)) {
+            return ReflectionKind::VOID;
+        }
+        if (Types.is_integer(type)) {
+            return Types.is_signed(type) ? ReflectionKind::SIGNED : ReflectionKind::UNSIGNED;
+        }
+        StructInfo*? view = symbols.find_core_struct(Ast.intern_base_name("str", 3));
+        StructInfo*? owned = symbols.find_core_struct(Ast.intern_base_name("string", 6));
+        if (view != null && type == view.type_id) {
+            return ReflectionKind::STR;
+        }
+        return owned != null && type == owned.type_id ? ReflectionKind::STRING : ReflectionKind::STRUCT;
+    }
+
+    unsafe ReflectTable* new_table(u32 element, i32 count, ptr<i8> name) {
+        ReflectTable* table = (ReflectTable*)Memory.zalloc(sizeof(ReflectTable));
+        StructInfo*? shape = Types.is_struct(element) ? this.evaluator.evaluable_struct(element) : null;
+        table.element = element;
+        table.count = count;
+        table.name = name;
+        table.stride = shape != null ? ((i64)shape.fields!.length + 1) * 8 : (Types.is_pointer(element) ? 8 : (i64)TypeLayout.size_of(this.symbols, element));
+        table.base = (i64)Memory.zalloc((u64)table.stride * (u64)(count + 1));
+        this.tables.push((ptr)table);
+        return table;
+    }
+
+    unsafe ReflectTable* new_rows(ptr<i8> core_name, i32 count, str prefix, str suffix) {
+        return this.new_table(this.core_type(core_name), count, ReflectionTables.join(prefix, suffix, ""));
+    }
+
+    static ptr<i8> join(str first, str second, str third) {
+        ByteBuffer* name = ByteBuffer.create();
+        name.append(first);
+        name.append(second);
+        name.append(third);
+        return name.cstr();
+    }
+
+    unsafe i64 new_symbol(ReflectSymbolKind kind, ptr subject, u32 type, i32 index) {
+        ReflectSymbol* created = (ReflectSymbol*)Memory.zalloc(sizeof(ReflectSymbol));
+        created.kind = kind;
+        created.subject = subject;
+        created.type = type;
+        created.index = index;
+        return (i64)created + 1;
+    }
+
+    public unsafe ReflectTable*? table_at(i64 address) {
+        if (address == 0) {
+            return null;
+        }
+        for (mut i32 i = this.tables.length - 1; i >= 0; i = i - 1) {
+            ReflectTable* table = (ReflectTable*)this.tables.get(i);
+            if (table.holds(address)) {
+                return table;
+            }
+        }
+        return null;
+    }
+
+    // The address of a symbol is odd, which no table and no struct has.
+    public static bool is_symbol(i64 address) {
+        return (address & 1) != 0;
+    }
+
+    public static unsafe ReflectSymbol*? symbol_at(i64 address) {
+        if (!ReflectionTables.is_symbol(address)) {
+            return null;
+        }
+        return (ReflectSymbol*)(address - 1);
+    }
+
+    static ptr<i8> attribute_text(AttributeUse* use) {
+        if (use.text_arg != null) {
+            return use.text_arg;
+        }
+        if (use.int_arg == 0) {
+            return "";
+        }
+        ByteBuffer* digits = ByteBuffer.create();
+        digits.append_int(use.int_arg);
+        return digits.cstr();
+    }
+
+    public unsafe i64 attributes(Node*? target, str prefix) {
+        PointerList* uses = Attributes.of(target);
+        if (uses.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_rows("AttributeInfo", uses.length, prefix, ".attrs");
+        for (mut i32 i = 0; i < uses.length; i = i + 1) {
+            AttributeUse* use = (AttributeUse*)uses.get(i);
+            ptr<i64> row = table.row(i);
+            row[0] = (i64)use.name;
+            row[1] = (i64)ReflectionTables.attribute_text(use);
+            row[2] = use.payload == null || use.payload_type == 0 ? 0 : this.new_symbol(ReflectSymbolKind::PAYLOAD, (ptr)use, use.payload_type, 0);
+        }
+        return table.base;
+    }
+
+    i64 id_of(u32 type) {
+        return (i64)(i32w)ReflectionTables.type_hash(this.symbols, type);
+    }
+
+    // The TypeInfo of a type named by a table, or 0 for one that is not known.
+    i64 info_of(u32 type) {
+        return type == 0 ? 0 : this.type_table(type).base;
+    }
+
+    static unsafe Node*? field_declaration(StructInfo* info, FieldInfo* field) {
+        Node* declaration = ReflectionTables.declaration_of(info) ?: return null;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i)!;
+            if (member.kind() == NodeKind::FIELD_DECL && member.first() == null && member.name() == field.name_atom) {
+                return member;
+            }
+        }
+        return null;
+    }
+
+    public unsafe i64 fields(StructInfo* info, str prefix) {
+        PointerList* fields = info.fields!;
+        if (info.is_enum || fields.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_rows("FieldInfo", fields.length, prefix, ".fields");
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            Node*? declaration = ReflectionTables.field_declaration(info, field);
+            mut i32 flags = 0;
+            if (declaration != null && declaration.flag()) {
+                flags = ReflectionFlags.FIELD_MUTABLE;
+            }
+            if (declaration != null && declaration.second() != null && info.origin == null) {
+                flags = flags | ReflectionFlags.FIELD_DEFAULT;
+            }
+            ptr<i64> row = table.row(i);
+            row[0] = (i64)field.name;
+            row[1] = this.id_of(field.type);
+            row[2] = (i64)TypeLayout.offset_of(this.symbols, info, i);
+            row[3] = (i64)flags;
+            row[6] = this.info_of(field.type);
+            if (declaration != null) {
+                row[4] = (i64)Attributes.of(declaration).length;
+                row[5] = this.attributes(declaration, (str)ReflectionTables.join(prefix, ".", (str)field.name));
+            }
+        }
+        return table.base;
+    }
+
+    unsafe i64 parameters(Node* declaration, IdList*? types, i32 offset, str prefix) {
+        i32 count = declaration.count();
+        if (count == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_rows("ParamInfo", count, prefix, ".params");
+        for (mut i32 p = 0; p < count; p = p + 1) {
+            Node* parameter = declaration.child(p)!;
+            ptr<i64> row = table.row(p);
+            row[0] = (i64)parameter.text();
+            u32 type = types != null ? types.get(p + offset) : parameter.value_type();
+            row[1] = this.id_of(type);
+            row[2] = parameter.is_pack() ? (i64)ReflectionFlags.PARAM_PACK : 0;
+            row[3] = (i64)Attributes.of(parameter).length;
+            row[4] = this.attributes(parameter, (str)ReflectionTables.join(prefix, ".param.", (str)parameter.text()));
+            row[5] = this.info_of(type);
+        }
+        return table.base;
+    }
+
+    unsafe void fill_method(ptr<i64> row, FunctionInfo* function, str prefix) {
+        mut i32 flags = function.is_instance ? 0 : ReflectionFlags.METHOD_STATIC;
+        if (function.is_async) {
+            flags = flags | ReflectionFlags.METHOD_ASYNC;
+        }
+        if (function.is_variadic) {
+            flags = flags | ReflectionFlags.METHOD_VARIADIC;
+        }
+        if (function.is_extern) {
+            flags = flags | ReflectionFlags.METHOD_EXTERN;
+        }
+        row[1] = this.new_symbol(ReflectSymbolKind::FUNCTION, (ptr)function, 0, 0);
+        this.fill_signature(row, function.name, function.return_type, function.node!, function.param_types, function.is_instance ? 1 : 0, flags, prefix);
+    }
+
+    unsafe void fill_signature(ptr<i64> row, ptr<i8> name, u32 return_type, Node* declaration, IdList*? types, i32 offset, i32 flags, str prefix) {
+        row[0] = (i64)name;
+        row[2] = this.id_of(return_type);
+        row[3] = (i64)declaration.count();
+        row[4] = (i64)flags;
+        row[5] = (i64)Attributes.of(declaration).length;
+        row[6] = this.attributes(declaration, prefix);
+        row[7] = this.parameters(declaration, types, offset, prefix);
+        row[8] = this.info_of(return_type);
+    }
+
+    // The MethodInfo of one function: what 'typeof(function)' gives.
+    public unsafe i64 function(FunctionInfo* function, str prefix) {
+        ReflectTable* table = this.new_rows("MethodInfo", 1, prefix, (str)function.name);
+        this.fill_method(table.row(0), function, (str)table.name);
+        return table.base;
+    }
+
+    static unsafe bool is_method_of(FunctionInfo* method, StructInfo* info, MemberKinds want) {
+        if (method.owner != info || method.is_template || method.is_lambda || method.node == null) {
+            return false;
+        }
+        Node* declaration = method.node!;
+        if (declaration.first() == null || (char)method.name[0] == '.') {
+            return false;
+        }
+        return want == MemberKinds::ANY || MemberKinds.classify((str)declaration.text()) == want;
+    }
+
+    public unsafe PointerList* methods_of(StructInfo* info, MemberKinds want) {
+        PointerList* found = PointerList.create();
+        PointerList* functions = this.symbols.functions;
+        for (FunctionInfo* method in functions.items<FunctionInfo>()) {
+            if (ReflectionTables.is_method_of(method, info, want)) {
+                found.push((ptr)method);
+            }
+        }
+        return found;
+    }
+
+    public unsafe i64 methods(PointerList* found, str prefix) {
+        if (found.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_rows("MethodInfo", found.length, prefix, ".methods");
+        for (mut i32 i = 0; i < found.length; i = i + 1) {
+            FunctionInfo* method = (FunctionInfo*)found.get(i);
+            this.fill_method(table.row(i), method, (str)ReflectionTables.join(prefix, ".", (str)method.name));
+        }
+        return table.base;
+    }
+
+    unsafe FunctionInfo*? setter_of(StructInfo* info, ptr<i8> property) {
+        PointerList* setters = this.methods_of(info, MemberKinds::SETTER);
+        for (FunctionInfo* setter in setters.items<FunctionInfo>()) {
+            if ((str)MemberKinds.property_name(setter.node!.text()) == (str)property) {
+                return setter;
+            }
+        }
+        return null;
+    }
+
+    public unsafe i64 properties(StructInfo* info, PointerList* getters, str prefix) {
+        if (getters.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_rows("PropertyInfo", getters.length, prefix, ".properties");
+        for (mut i32 i = 0; i < getters.length; i = i + 1) {
+            FunctionInfo* getter = (FunctionInfo*)getters.get(i);
+            ptr<i8> property = MemberKinds.property_name(getter.node!.text());
+            FunctionInfo*? setter = this.setter_of(info, property);
+            ptr<i64> row = table.row(i);
+            row[0] = (i64)property;
+            row[1] = this.id_of(getter.return_type);
+            row[2] = this.function(getter, prefix);
+            row[3] = setter != null ? this.function(setter, prefix) : 0;
+            row[4] = this.info_of(getter.return_type);
+        }
+        return table.base;
+    }
+
+    public unsafe i64 interfaces(StructInfo* info, str prefix) {
+        PointerList* contracts = info.contracts ?: return 0;
+        if (contracts.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_table(Types.byte_pointer(), contracts.length, ReflectionTables.join(prefix, ".interfaces", ""));
+        for (mut i32 i = 0; i < contracts.length; i = i + 1) {
+            InterfaceInfo* contract = (InterfaceInfo*)contracts.get(i);
+            ptr<i64> row = table.row(i);
+            row[0] = (i64)contract.name;
+        }
+        return table.base;
+    }
+
+    static unsafe PointerList* variants_of(StructInfo* info) {
+        PointerList* found = PointerList.create();
+        Node* declaration = info.node!;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i)!;
+            if (member.kind() == NodeKind::FIELD_DECL && member.first() != null) {
+                found.push((ptr)member);
+            }
+        }
+        return found;
+    }
+
+    unsafe void fill_variant(ptr<i64> row, Node* variant, str prefix) {
+        i32 count = variant.payload_count();
+        row[0] = (i64)variant.text();
+        row[1] = variant.first()!.int_value();
+        row[2] = (i64)count;
+        if (count == 0) {
+            return;
+        }
+        str name = (str)ReflectionTables.join(prefix, ".", (str)variant.text());
+        ReflectTable* ids = this.new_table(Types.i32_type(), count, ReflectionTables.join(name, ".types", ""));
+        ReflectTable* offsets = this.new_table(Types.integer(16, false), count, ReflectionTables.join(name, ".offsets", ""));
+        ReflectTable* types = this.new_table(Types.pointer_to(this.core_type("TypeInfo")), count, ReflectionTables.join(name, ".infos", ""));
+        for (mut i32 p = 0; p < count; p = p + 1) {
+            u32 type = variant.child(p)!.value_type();
+            ptr<i32> id = (ptr<i32>)ids.row(p);
+            ptr<u16> offset = (ptr<u16>)offsets.row(p);
+            id[0] = (i32w)this.id_of(type);
+            types.row(p)[0] = this.info_of(type);
+            offset[0] = (u16)TypeLayout.payload_offset(this.symbols, variant, p);
+        }
+        row[5] = ids.base;
+        row[6] = offsets.base;
+        row[7] = types.base;
+    }
+
+    unsafe i64 headers(StructInfo* info, i64 rows, str prefix) {
+        if (info.header_count == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_rows("HeaderInfo", info.header_count, prefix, ".headers");
+        for (mut i32 k = 0; k < info.header_count; k = k + 1) {
+            Node* header = info.node!.child(k)!;
+            mut u32 type = header.value_type();
+            if (type == 0) {
+                type = this.symbols.resolve_type(header.type(), info.namespace_id);
+            }
+            ptr<i64> row = table.row(k);
+            row[0] = (i64)header.text();
+            row[1] = this.id_of(type);
+            row[2] = (i64)TypeLayout.size_of(this.symbols, type);
+            row[3] = rows;
+            row[4] = k > 0 ? this.new_symbol(ReflectSymbolKind::COLUMN, (ptr)info, type, k) : 0;
+            row[5] = this.info_of(type);
+        }
+        return table.base;
+    }
+
+    unsafe i64 enumeration(StructInfo* info, str prefix) {
+        PointerList* variants = ReflectionTables.variants_of(info);
+        ReflectTable* table = this.new_rows("EnumInfo", 1, prefix, ".enum");
+        ReflectTable* listed = this.new_rows("VariantInfo", variants.length, prefix, ".variants");
+        mut i64 highest = 0;
+        for (mut i32 i = 0; i < variants.length; i = i + 1) {
+            Node* variant = (Node*)variants.get(i);
+            this.fill_variant(listed.row(i), variant, prefix);
+            i64 tag = variant.first()!.int_value();
+            highest = tag > highest ? tag : highest;
+        }
+        ptr<i64> row = table.row(0);
+        row[0] = (i64)variants.length;
+        row[1] = (i64)info.header_count;
+        row[2] = highest + 1;
+        row[3] = variants.length > 0 ? listed.base : 0;
+        row[4] = this.headers(info, highest + 1, prefix);
+        return table.base;
+    }
+
+    static unsafe bool declares_defaults(StructInfo* info) {
+        PointerList*? fields = info.fields;
+        if (info.is_enum || info.origin != null || fields == null) {
+            return false;
+        }
+        for (FieldInfo* field in fields.items<FieldInfo>()) {
+            if (field.node != null && field.node!.second() != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // What 'object' calls to compare two boxed values of a struct or a union.
+    public FunctionInfo*? equality_of(u32 type) {
+        mut FunctionInfo*? walk = this.value_method(type, "operator==");
+        while (walk != null) {
+            IdList* params = walk.param_types!;
+            if (ReflectionTables.can_call_boxed(walk) && !walk.is_instance && walk.return_type == Types.bool_type()
+                && params.length == 2 && params.get(0) == type && params.get(1) == type) {
+                return walk;
+            }
+            walk = walk.overload;
+        }
+        return null;
+    }
+
+    public FunctionInfo*? hash_of(u32 type) {
+        mut FunctionInfo*? walk = this.value_method(type, "hash");
+        while (walk != null) {
+            if (ReflectionTables.can_call_boxed(walk) && walk.is_instance && walk.return_type == Types.integer(64, false) && walk.param_types!.length == 1) {
+                return walk;
+            }
+            walk = walk.overload;
+        }
+        return null;
+    }
+
+    FunctionInfo*? value_method(u32 type, str name) {
+        ReflectionKind kind = ReflectionTables.kind_of(this.symbols, type);
+        StructInfo*? owner = ReflectionTables.described(this.symbols, type);
+        if (owner == null || (kind != ReflectionKind::STRUCT && kind != ReflectionKind::UNION)) {
+            return null;
+        }
+        return this.symbols.find_method(owner, Ast.intern_base_name(name.data, (i32)name.length));
+    }
+
+    static bool can_call_boxed(FunctionInfo* function) {
+        return !function.is_disabled && !function.is_template && !function.is_async && !function.has_throws;
+    }
+
+    unsafe void fill_type(ptr<i64> row, u32 type, bool reflected) {
+        ByteBuffer* name = ByteBuffer.create();
+        this.symbols.describe_type(type, name);
+        FunctionInfo*? equals = this.equality_of(type);
+        FunctionInfo*? hasher = this.hash_of(type);
+        row[0] = (i64)(i32w)ReflectionTables.name_hash(name.cstr());
+        row[1] = TypeLayout.is_sized(this.symbols, type) ? (i64)TypeLayout.size_of(this.symbols, type) : 0;
+        row[2] = (i64)name.cstr();
+        row[3] = (i64)ReflectionTables.kind_of(this.symbols, type).getValue();
+        row[4] = reflected ? (i64)ReflectionFlags.TYPE_REFLECTED : 0;
+        row[5] = equals != null ? this.new_symbol(ReflectSymbolKind::EQUALS, (ptr)equals, type, 0) : 0;
+        row[6] = hasher != null ? this.new_symbol(ReflectSymbolKind::HASHER, (ptr)hasher, type, 0) : 0;
+    }
+
+    // The TypeInfo of 'type'.
+    public unsafe ReflectTable* type_table(u32 type) {
+        i32 known = (i32)this.type_tables.get_or(type, 0);
+        if (known != 0) {
+            return (ReflectTable*)this.tables.get(known - 1);
+        }
+        ReflectTable* table = this.new_rows("TypeInfo", 1, "typeinfo", "");
+        this.type_tables.put(type, (u32)this.tables.length);
+        table.described = type;
+        this.fill_type(table.row(0), type, this.describes_all && ReflectionTables.has_members(this.symbols, type));
+        return table;
+    }
+
+    // The TypeInfoExt of 'type', which has members.
+    public unsafe ReflectTable* extended_table(u32 type) {
+        i32 known = (i32)this.extended_tables.get_or(type, 0);
+        if (known != 0) {
+            return (ReflectTable*)this.tables.get(known - 1);
+        }
+        StructInfo* info = ReflectionTables.described(this.symbols, type)!;
+        str prefix = (str)ReflectionTables.join("__typeinfo_", (str)info.name, "");
+        ReflectTable* table = this.new_rows("TypeInfoExt", 1, prefix, "");
+        this.extended_tables.put(type, (u32)this.tables.length);
+        table.described = type;
+        PointerList* methods = this.methods_of(info, MemberKinds::ANY);
+        Node*? declaration = ReflectionTables.declaration_of(info);
+        ptr<i64> row = table.row(0);
+        row[0] = (i64)this.new_base();
+        this.fill_type((ptr<i64>)row[0], type, true);
+        row[1] = (i64)info.fields!.length;
+        row[2] = (i64)methods.length;
+        row[3] = (i64)Attributes.of(declaration).length;
+        row[4] = this.fields(info, prefix);
+        row[5] = this.methods(methods, prefix);
+        row[6] = this.attributes(declaration, prefix);
+        row[7] = info.is_enum ? this.enumeration(info, prefix) : 0;
+        row[8] = this.interfaces(info, prefix);
+        row[9] = info.contracts != null ? (i64)info.contracts!.length : 0;
+        row[10] = ReflectionTables.declares_defaults(info) ? this.new_symbol(ReflectSymbolKind::DEFAULTS, (ptr)info, type, 0) : 0;
+        row[11] = this.namespace_of(info.namespace_id);
+        PointerList* arguments = ReflectionTables.type_arguments(info);
+        row[12] = this.type_list(arguments, prefix);
+        row[13] = (i64)arguments.length;
+        row[14] = (i64)TypeLayout.alignment_of(this.symbols, type);
+        return table;
+    }
+
+    unsafe i64 namespace_of(u32 id) {
+        ptr<i8> name = this.symbols.namespace_prefix(id);
+        return name == null ? (i64)"" : (i64)name;
+    }
+
+    // The types given to a generic type. A constant given to it is not one.
+    static unsafe PointerList* type_arguments(StructInfo* info) {
+        PointerList* types = PointerList.create();
+        IdList* arguments = info.type_args ?: return types;
+        for (mut i32 i = 0; i < arguments.length; i = i + 1) {
+            u32 argument = arguments.get(i);
+            if (Types.kind(argument) != TypeKind::VALUE) {
+                types.push((ptr)(u64)argument);
+            }
+        }
+        return types;
+    }
+
+    unsafe i64 type_list(PointerList* types, str prefix) {
+        if (types.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_table(Types.pointer_to(this.core_type("TypeInfo")), types.length, ReflectionTables.join(prefix, ".arguments", ""));
+        for (mut i32 i = 0; i < types.length; i = i + 1) {
+            table.row(i)[0] = this.info_of((u32)(u64)types.get(i));
+        }
+        return table.base;
+    }
+
+    unsafe ptr<i64> new_base() {
+        return this.evaluator.new_struct(this.symbols.struct_at(Types.struct_index(this.core_type("TypeInfo"))));
+    }
+
+    // The TypeInfoExt of an interface: the members it asks for.
+    public unsafe ReflectTable* interface_table(InterfaceInfo* contract) {
+        for (ReflectTable* known in this.tables.items<ReflectTable>()) {
+            if (known.contract == contract && known.element == this.core_type("TypeInfoExt")) {
+                return known;
+            }
+        }
+        str prefix = (str)ReflectionTables.join("__typeinfo_", (str)contract.name, "");
+        Node* declaration = contract.node!;
+        ReflectTable* table = this.new_rows("TypeInfoExt", 1, prefix, "");
+        table.contract = contract;
+        i32 field_count = ReflectionTables.count_members(declaration, NodeKind::FIELD_DECL);
+        i32 method_count = ReflectionTables.count_members(declaration, NodeKind::FUNCTION);
+        ReflectTable* fields = this.new_rows("FieldInfo", field_count, prefix, ".fields");
+        ReflectTable* methods = this.new_rows("MethodInfo", method_count, prefix, ".methods");
+        mut i32 next_field = 0;
+        mut i32 next_method = 0;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            Node* member = declaration.child(i)!;
+            str name = (str)ReflectionTables.join(prefix, ".", (str)member.text());
+            if (member.kind() == NodeKind::FIELD_DECL) {
+                ptr<i64> field = fields.row(next_field);
+                field[0] = (i64)member.text();
+                field[1] = this.id_of(member.value_type());
+                field[4] = (i64)Attributes.of(member).length;
+                field[5] = this.attributes(member, name);
+                field[6] = this.info_of(member.value_type());
+                next_field = next_field + 1;
+            } else if (member.kind() == NodeKind::FUNCTION) {
+                i32 flags = member.flag() ? ReflectionFlags.METHOD_STATIC : 0;
+                this.fill_signature(methods.row(next_method), member.text(), member.value_type(), member, null, 0, flags, name);
+                next_method = next_method + 1;
+            }
+        }
+        ptr<i64> row = table.row(0);
+        ReflectTable* plain = this.new_rows("TypeInfo", 1, prefix, "");
+        plain.contract = contract;
+        ptr<i64> base = plain.row(0);
+        base[0] = (i64)(i32w)ReflectionTables.name_hash(contract.name);
+        base[2] = (i64)contract.name;
+        base[3] = (i64)ReflectionKind::INTERFACE.getValue();
+        base[4] = (i64)ReflectionFlags.TYPE_REFLECTED;
+        row[0] = (i64)base;
+        row[1] = (i64)field_count;
+        row[2] = (i64)method_count;
+        row[3] = (i64)Attributes.of(declaration).length;
+        row[4] = field_count > 0 ? fields.base : 0;
+        row[5] = method_count > 0 ? methods.base : 0;
+        row[6] = this.attributes(declaration, prefix);
+        row[11] = this.namespace_of(contract.namespace_id);
+        return table;
+    }
+
+    // The TypeInfo and the TypeInfoExt of a type are two tables, so the cast between them changes the address.
+    public unsafe ReflectTable* cast_table(ReflectTable* table, u32 wanted) {
+        if (table.element == wanted || (table.described == 0 && table.contract == null)) {
+            return table;
+        }
+        if (table.contract != null) {
+            ReflectTable* extended = this.interface_table(table.contract!);
+            return wanted == extended.element ? extended : this.table_at(extended.row(0)[0])!;
+        }
+        if (wanted == this.core_type("TypeInfo")) {
+            return this.type_table(table.described);
+        }
+        bool members = wanted == this.core_type("TypeInfoExt") && ReflectionTables.has_members(this.symbols, table.described);
+        return members ? this.extended_table(table.described) : table;
+    }
+
+    static i32 count_members(Node* declaration, NodeKind kind) {
+        mut i32 total = 0;
+        for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
+            if (declaration.child(i)!.kind() == kind) {
+                total = total + 1;
+            }
+        }
+        return total;
+    }
+
+    // The same as a value of 'list', a FieldList or another list of the core.
+    public unsafe i64 query_list(Intrinsic id, u32 type, StructInfo* list) {
+        u32 key = type * 8 + (u32)(id.getValue() - Intrinsic::FIELDS.getValue());
+        i32 known = (i32)this.known_lists.get_or(key, 0);
+        if (known != 0) {
+            return (i64)this.lists.get(known - 1);
+        }
+        mut i32 count = 0;
+        ptr<i64> cells = this.evaluator.new_struct(list);
+        cells[0] = this.query(id, type, (ptr<i32>)&count);
+        cells[1] = (i64)count;
+        this.lists.push((ptr)cells);
+        this.known_lists.put(key, (u32)this.lists.length);
+        return (i64)cells;
+    }
+
+    // What 'T#fields' and the other queries list: the address of the first item, with how many in 'count'.
+    public unsafe i64 query(Intrinsic id, u32 type, ptr<i32> count) {
+        StructInfo* info = ReflectionTables.described(this.symbols, type)!;
+        str prefix = (str)ReflectionTables.join("__members_", (str)info.name, "");
+        switch (id) {
+            case Intrinsic::FIELDS:
+                count[0] = info.is_enum ? 0 : info.fields!.length;
+                return this.fields(info, prefix);
+            case Intrinsic::METHODS: case Intrinsic::CONSTRUCTORS:
+                PointerList* methods = this.methods_of(info, id == Intrinsic::METHODS ? MemberKinds::METHOD : MemberKinds::CONSTRUCTOR);
+                count[0] = methods.length;
+                return this.methods(methods, prefix);
+            case Intrinsic::PROPERTIES:
+                PointerList* getters = this.methods_of(info, MemberKinds::GETTER);
+                count[0] = getters.length;
+                return this.properties(info, getters, prefix);
+            case Intrinsic::ATTRIBUTES:
+                Node*? declaration = ReflectionTables.declaration_of(info);
+                count[0] = Attributes.of(declaration).length;
+                return this.attributes(declaration, prefix);
+        }
+        count[0] = info.contracts != null ? info.contracts!.length : 0;
+        return this.interfaces(info, prefix);
+    }
+}

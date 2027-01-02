@@ -6,6 +6,29 @@
 
 - `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
   to the kinds of a `TypeInfo` that already had a name.
+- `sizeof` and `alignof` of a struct or a union are constants: `constexpr i32 BYTES = (i32)sizeof(Point);`.
+- Reflection runs at compile time: `typeof(T)`, `T#fields` and the other queries, and the methods of `Reflection`, work in
+  `constexpr` and `consteval` code, and `constexpr Type t = typeof(Point);` is valid. What only exists at run time (a
+  function pointer, the value of an attribute, the defaults) can be passed on but not read.
+- A type written in the program needs no `[Reflect]`: `Reflection.enumeration(typeof(Color)).variants` is a constant, and
+  only the tables that are used go into the program. `[Reflect]` is still needed when the type is only known at run time,
+  such as the one of an `object`.
+- `for (var variant in info.variants)` goes through any table of a `TypeInfoExt`, `EnumInfo`, `MethodInfo` or another
+  reflection struct, and through `T#fields` and the other lists, with no `unsafe`; `info.variants.length` is its length.
+- The compiler answers what it knows even with `--reflect-none`, which only drops what the running program would look up.
+- `typeof(T).isStruct`, `isEnum`, `isUnion`, `isInterface`, `isPointer`, `isInteger`, `isFloat`, `isText` and `isVoid`.
+- `typeof(T) is Struct`, `Enum`, `Union` or `Interface` is a constant expression, and `typeof(T) is Struct s` also gives the
+  members: `if (typeof(T) is Struct s) { for (var field in s.fields) ... }`. It works in `if constexpr` and, for a type
+  that is only known at run time, when the type is marked `[Reflect]`.
+- The tables of a type say more: `type` in `FieldInfo`, `ParamInfo`, `PropertyInfo` and `HeaderInfo`, `returnType` in
+  `MethodInfo`, `payloadTypes` in `VariantInfo`, and `namespaceName`, `typeArguments` and `alignment` in `TypeInfoExt`.
+  `Reflection.size_of(field)` is the size of a field.
+- djinn-lsp knows reflection: hover, completion and go to definition for `typeof(T)`, `T#fields` and the other queries, and
+  `typeof(T) is Struct s`. `var` and `auto` show the type they infer on hover, and as an inlay hint in `for (var x in list)`
+  too.
+- A property can be `constexpr`: `constexpr bool isEmpty => this.length == 0;` can be read in constant expressions.
+- `Reflection.ext`, `enumeration`, `field`, `method`, `implements`, `variant`, `variant_named`, `variant_index` and `header`
+  can be called from safe code.
 
 ## [0.15.13] - 2027-01-01
 

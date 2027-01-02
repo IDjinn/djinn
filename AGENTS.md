@@ -144,6 +144,13 @@ generated for types that are not boxed, `typeof`'d or reflected, so it is zero-c
 compile-time queries. The test runner finds `[Test]` methods through reflection. `TypeInfo`/`FieldInfo`/`MethodInfo`/... are
 declared in the core and overridden by `std`; keep both layouts in sync.
 
+`ReflectionTables` (`semantic/reflection/`) builds these tables once, as cells of the evaluator. The evaluator reads them
+(`const_eval_reflection.djinn`), code generation emits them (`reflection_row`), so a query gives the same answer in
+`constexpr` and at run time; a new field of a reflection struct is a new cell there. The checker folds what reads the
+type of a name written in the program (`type_checker_reflection.djinn`), so such a type needs no `[Reflect]` and only the
+tables that are used are emitted. `typeof(T) is Struct s` is a call to `__djinn_members_as`/`__djinn_variants_as`.
+Type sizes and offsets come from `TypeLayout`, which `check_layout` compares with LLVM.
+
 ### JIT and tiering
 
 `djinnc prog.djinn --run --runtime-lib <lib>` executes `main` in process through ORC LLJIT (`driver/jit.djinn`); dead code

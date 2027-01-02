@@ -61,117 +61,9 @@ impl CodeGenerator {
         return Value.create(null, Types.void_type());
     }
 
-    unsafe u64 name_hash(ptr<i8> text) {
-        mut u64 hash = 2166136261;
-        for (mut i32 i = 0; text[i] != 0; i = i + 1) {
-            hash = ((hash ^ (u64)(u8)text[i]) * 16777619) & 4294967295;
-        }
-        return hash;
-    }
-
-    u64 type_hash(u32 type) {
-        SymbolTable* symbols = this.symbols;
-        ByteBuffer* name = ByteBuffer.create();
-        symbols.describe_type(type, name);
-        return this.name_hash(name.cstr());
-    }
-
-    ReflectionKind type_kind(u32 type) {
-        SymbolTable* kinds = this.symbols;
-        StructInfo*? enumeration = kinds.enum_of_type(type);
-        if (enumeration != null) {
-            if (enumeration.has_payload) {
-                return ReflectionKind::UNION;
-            }
-            return ReflectionKind::ENUM;
-        }
-        if (Types.is_pointer(type)) {
-            return ReflectionKind::POINTER;
-        }
-        if (Types.is_float(type)) {
-            return ReflectionKind::FLOAT;
-        }
-        if (Types.is_integer(type)) {
-            if (Types.is_signed(type)) {
-                return ReflectionKind::SIGNED;
-            }
-            return ReflectionKind::UNSIGNED;
-        }
-        if (Types.is_struct(type)) {
-            SymbolTable* symbols = this.symbols;
-            StructInfo* info = symbols.struct_at(Types.struct_index(type));
-            if (type == this.symbols_core_type("str")) {
-                return ReflectionKind::STR;
-            }
-            if (type == this.symbols_core_type("string")) {
-                return ReflectionKind::STRING;
-            }
-        }
-        return ReflectionKind::STRUCT;
-    }
-
-    unsafe ptr base_type_info(u32 type, ptr<i8> name, bool reflected) {
-        u32 info_type = this.symbols_core_type("TypeInfo");
-        ptr info_llvm = this.llvm_type(info_type);
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        mut u64 flags = 0;
-        if (reflected) {
-            flags = (u64)ReflectionFlags.TYPE_REFLECTED;
-        }
-        arr<ptr> values = [
-            LLVMConstInt(i32_type, this.type_hash(type), 0),
-            LLVMConstInt(i32_type, LLVMABISizeOfType(this.layout_data, this.llvm_type(type)), 0),
-            LLVMBuildGlobalStringPtr(this.builder, name, "typeinfo.name"),
-            LLVMConstInt(LLVMIntTypeInContext(this.context, 8), (u64)this.type_kind(type).getValue(), 0),
-            LLVMConstInt(LLVMIntTypeInContext(this.context, 8), flags, 0),
-            this.value_thunk(type, this.equality_of(type), "$equals"),
-            this.value_thunk(type, this.hash_of(type), "$hash")
-        ];
-        return LLVMConstNamedStruct(info_llvm, values.data, 7);
-    }
-
-    // What 'object' calls to compare two boxed values of a struct or a union.
-    FunctionInfo*? equality_of(u32 type) {
-        mut FunctionInfo*? walk = this.value_method(type, "operator==");
-        while (walk != null) {
-            IdList* params = walk.param_types!;
-            if (this.can_call_boxed(walk) && !walk.is_instance && walk.return_type == Types.bool_type()
-                && params.length == 2 && params.get(0) == type && params.get(1) == type) {
-                return walk;
-            }
-            walk = walk.overload;
-        }
-        return null;
-    }
-
-    FunctionInfo*? hash_of(u32 type) {
-        mut FunctionInfo*? walk = this.value_method(type, "hash");
-        while (walk != null) {
-            if (this.can_call_boxed(walk) && walk.is_instance && walk.return_type == Types.integer(64, false) && walk.param_types!.length == 1) {
-                return walk;
-            }
-            walk = walk.overload;
-        }
-        return null;
-    }
-
-    FunctionInfo*? value_method(u32 type, str name) {
-        ReflectionKind kind = this.type_kind(type);
-        StructInfo*? owner = this.reflectable_info(type);
-        if (owner == null || (kind != ReflectionKind::STRUCT && kind != ReflectionKind::UNION)) {
-            return null;
-        }
-        SymbolTable* symbols = this.symbols;
-        return symbols.find_method(owner, Ast.intern_base_name(name.data, (i32)name.length));
-    }
-
-    bool can_call_boxed(FunctionInfo* function) {
-        return function.function != null && !function.is_disabled && !function.is_template && !function.is_async && !function.has_throws;
-    }
-
     // A function '__djinn_invoke_call' can call: the value, the other operand or null, and where the result goes.
     unsafe ptr value_thunk(u32 type, FunctionInfo*? function, str suffix) {
-        if (function == null) {
+        if (function == null || function.function == null) {
             return this.null_pointer();
         }
         ptr pointer_llvm = LLVMPointerTypeInContext(this.context, 0);
@@ -205,7 +97,7 @@ impl CodeGenerator {
 
     ptr type_info_of(u32 type) {
         SymbolTable* symbols = this.symbols;
-        StructInfo*? declared = this.reflectable_info(type);
+        StructInfo*? declared = ReflectionTables.described(this.symbols, type);
         if (declared != null && declared.type_info != null) {
             return declared.type_info;
         }
@@ -222,17 +114,15 @@ impl CodeGenerator {
             return existing;
         }
         bool reflected = this.is_reflected(type);
-        mut ptr initializer = this.base_type_info(type, name.cstr(), reflected);
-        if (reflected) {
-            initializer = this.extended_type_info(type, initializer);
-        }
-        ptr global = LLVMAddGlobal(this.module, LLVMTypeOf(initializer), global_name.cstr());
-        LLVMSetInitializer(global, initializer);
-        LLVMSetGlobalConstant(global, 1);
-        this.make_linkonce(global, global_name.cstr());
+        ReflectTable* table = reflected ? this.reflection.extended_table(type) : this.reflection.type_table(type);
+        // Declared before its value is built: a field or a parameter of the type may be the type itself.
+        ptr global = LLVMAddGlobal(this.module, this.llvm_type(table.element), global_name.cstr());
         if (declared != null) {
             declared.type_info = global;
         }
+        LLVMSetInitializer(global, this.reflection_row(table.element, table.row(0)));
+        LLVMSetGlobalConstant(global, 1);
+        this.make_linkonce(global, global_name.cstr());
         return global;
     }
 
@@ -435,12 +325,20 @@ impl CodeGenerator {
         }
         LocalVariable* variable = (LocalVariable*)node.symbol();
         Value* operand = this.gen_expression(node.first()!);
+        if (Types.is_pointer(node.first()!.value_type())) {
+            if (node.flag()) {
+                variable.slot = this.create_slot(variable.type, variable.name);
+                LLVMBuildStore(this.builder, operand.ref, variable.slot);
+                this.declare_variable(variable.slot, variable.name, variable.type, node, 0);
+            }
+            return Value.create(LLVMBuildICmp(this.builder, LlvmConst.INT_NE, operand.ref, this.null_pointer(), "is.match"), Types.bool_type());
+        }
         u32 info_type = this.symbols_core_type("TypeInfo");
         ptr info_pointer = LLVMBuildExtractValue(this.builder, operand.ref, 0, "is.info");
         ptr i32_type = LLVMIntTypeInContext(this.context, 32);
         ptr id_address = LLVMBuildStructGEP2(this.builder, this.llvm_type(info_type), info_pointer, 0, "is.id.ptr");
         ptr id = LLVMBuildLoad2(this.builder, i32_type, id_address, "is.id");
-        ptr expected = LLVMConstInt(i32_type, this.type_hash(variable.type), 0);
+        ptr expected = LLVMConstInt(i32_type, ReflectionTables.type_hash(this.symbols, variable.type), 0);
         ptr matches = LLVMBuildICmp(this.builder, LlvmConst.INT_EQ, id, expected, "is.match");
         if (node.flag()) {
             variable.slot = this.create_slot(variable.type, variable.name);

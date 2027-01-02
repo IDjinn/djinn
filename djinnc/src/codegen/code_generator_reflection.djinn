@@ -1,38 +1,18 @@
 namespace djinnc;
 
 impl CodeGenerator {
-    unsafe StructInfo*? reflectable_info(u32 type) {
-        SymbolTable* symbols = this.symbols;
-        StructInfo*? named = symbols.enum_of_type(type);
-        if (named != null) {
-            return named;
-        }
-        if (!Types.is_struct(type)) {
-            return null;
-        }
-        return symbols.struct_at(Types.struct_index(type));
-    }
-
-    Node*'a? reflection_node<'a>(StructInfo*'a info) {
-        if (info.origin != null) {
-            StructInfo*? origin = info.origin;
-            return origin!.node;
-        }
-        return info.node;
-    }
-
     bool is_reflected(u32 type) {
         if (this.reflect_mode == ReflectionMode::NONE) {
             return false;
         }
-        StructInfo*? info = this.reflectable_info(type);
-        if (info == null || info.is_template || info.is_primitive || info.node == null) {
+        if (!ReflectionTables.has_members(this.symbols, type)) {
             return false;
         }
         if (this.reflect_mode == ReflectionMode::ALL) {
             return true;
         }
-        if (Attributes.has(this.reflection_node(info), "Reflect")) {
+        StructInfo* info = ReflectionTables.described(this.symbols, type) ?: return false;
+        if (Attributes.has(ReflectionTables.declaration_of(info), "Reflect")) {
             return true;
         }
         U32Map*? deep = this.deep_reflection();
@@ -77,7 +57,7 @@ impl CodeGenerator {
         while (reached != 0 && Types.is_pointer(reached)) {
             reached = Types.element(reached);
         }
-        StructInfo*? info = this.reflectable_info(reached);
+        StructInfo*? info = ReflectionTables.described(this.symbols, reached);
         if (info == null || info.is_template || info.is_primitive || info.node == null || deep.contains(reached)) {
             return;
         }
@@ -274,26 +254,6 @@ impl CodeGenerator {
         return global;
     }
 
-    ptr<i8> table_name(str prefix, ptr<i8> middle, str suffix) {
-        ByteBuffer* name = ByteBuffer.create();
-        name.append(prefix);
-        name.append(middle);
-        name.append(suffix);
-        return name.cstr();
-    }
-
-    ptr<i8> attribute_text(AttributeUse* use) {
-        if (use.text_arg != null) {
-            return use.text_arg;
-        }
-        if (use.int_arg != 0) {
-            ByteBuffer* digits = ByteBuffer.create();
-            digits.append_int(use.int_arg);
-            return digits.cstr();
-        }
-        return "";
-    }
-
     unsafe ptr attribute_payload(AttributeUse* use, ptr<i8> name) {
         if (use.payload == null || use.payload_type == 0) {
             return this.null_pointer();
@@ -329,393 +289,9 @@ impl CodeGenerator {
         return global;
     }
 
-    unsafe ptr attribute_table(Node*? target, ptr<i8> owner_name) {
-        PointerList* uses = Attributes.of(target);
-        if (uses.length == 0) {
-            return this.null_pointer();
-        }
-        u32 info_type = this.symbols_core_type("AttributeInfo");
-        ptr info_llvm = this.llvm_type(info_type);
-        ptr<ptr> entries = CodeGenerator.array_of(uses.length);
-        for (mut i32 i = 0; i < uses.length; i = i + 1) {
-            AttributeUse* use = (AttributeUse*)uses.get(i);
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, use.name, "attr.name"),
-                LLVMBuildGlobalStringPtr(this.builder, this.attribute_text(use), "attr.value"),
-                this.attribute_payload(use, this.table_name(owner_name, ".payload", ""))
-            ];
-            entries[i] = LLVMConstNamedStruct(info_llvm, values.data, 3);
-        }
-        return this.constant_array(info_llvm, entries, uses.length, owner_name);
-    }
-
-    unsafe Node*? field_declaration(StructInfo* info, FieldInfo* field) {
-        Node*? declaration = this.reflection_node(info);
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? member = declaration!.child(i);
-            if (member!.kind() == NodeKind::FIELD_DECL && member!.first() == null && member!.name() == field.name_atom) {
-                return member;
-            }
-        }
-        return null;
-    }
-
-    unsafe ptr field_table(StructInfo* info, u32 type, str prefix) {
-        PointerList*? fields = info.fields;
-        if (fields!.length == 0) {
-            return this.null_pointer();
-        }
-        u32 field_info_type = this.symbols_core_type("FieldInfo");
-        ptr field_llvm = this.llvm_type(field_info_type);
-        ptr owner_llvm = this.llvm_type(type);
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i16_type = LLVMIntTypeInContext(this.context, 16);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        ptr<ptr> entries = CodeGenerator.array_of(fields!.length);
-        for (mut i32 i = 0; i < fields!.length; i = i + 1) {
-            FieldInfo*? field = (FieldInfo*)fields!.get(i);
-            Node*? declaration = this.field_declaration(info, field);
-            mut u64 flags = 0;
-            mut i32 attribute_count = 0;
-            mut ptr attributes = this.null_pointer();
-            if (declaration != null) {
-                if (declaration.flag()) {
-                    flags = (u64)ReflectionFlags.FIELD_MUTABLE;
-                }
-                if (declaration.second() != null && info.origin == null) {
-                    flags = flags | (u64)ReflectionFlags.FIELD_DEFAULT;
-                }
-                PointerList* uses = Attributes.of(declaration);
-                attribute_count = uses.length;
-                attributes = this.attribute_table(declaration, this.table_name(prefix, field.name, ".attrs"));
-            }
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, field.name, "field.name"),
-                LLVMConstInt(i32_type, this.type_hash(field.type), 0),
-                LLVMConstInt(i16_type, LLVMOffsetOfElement(this.layout_data, owner_llvm, (u32)field.index), 0),
-                LLVMConstInt(i8_type, flags, 0),
-                LLVMConstInt(i8_type, (u64)attribute_count, 0),
-                attributes
-            ];
-            entries[i] = LLVMConstNamedStruct(field_llvm, values.data, 6);
-        }
-        return this.constant_array(field_llvm, entries, fields!.length, this.table_name(prefix, "", ".fields"));
-    }
-
-    unsafe ptr param_table(Node* declaration, IdList*? types, i32 offset, str prefix) {
-        i32 count = declaration.count();
-        if (count == 0) {
-            return this.null_pointer();
-        }
-        ptr param_llvm = this.llvm_type(this.symbols_core_type("ParamInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        ptr<ptr> entries = CodeGenerator.array_of(count);
-        for (mut i32 p = 0; p < count; p = p + 1) {
-            Node* parameter = declaration.child(p)!;
-            mut u32 type = parameter.value_type();
-            if (types != null) {
-                type = types.get(p + offset);
-            }
-            mut u64 flags = 0;
-            if (parameter.is_pack()) {
-                flags = (u64)ReflectionFlags.PARAM_PACK;
-            }
-            PointerList* uses = Attributes.of(parameter);
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, parameter.text(), "param.name"),
-                LLVMConstInt(i32_type, this.type_hash(type), 0),
-                LLVMConstInt(i8_type, flags, 0),
-                LLVMConstInt(i8_type, (u64)uses.length, 0),
-                this.attribute_table(parameter, this.table_name(prefix, ".param.", parameter.text()))
-            ];
-            entries[p] = LLVMConstNamedStruct(param_llvm, values.data, 5);
-        }
-        return this.constant_array(param_llvm, entries, count, this.table_name(prefix, "", ".params"));
-    }
-
-    unsafe ptr method_entry(ptr<i8> name, ptr pointer, u32 return_type, Node*? declaration, IdList*? types, i32 offset, u64 flags, str prefix) {
-        ptr method_llvm = this.llvm_type(this.symbols_core_type("MethodInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        PointerList* uses = Attributes.of(declaration);
-        arr<ptr> values = [
-            LLVMBuildGlobalStringPtr(this.builder, name, "method.name"),
-            pointer,
-            LLVMConstInt(i32_type, this.type_hash(return_type), 0),
-            LLVMConstInt(i8_type, (u64)declaration!.count(), 0),
-            LLVMConstInt(i8_type, flags, 0),
-            LLVMConstInt(i8_type, (u64)uses.length, 0),
-            this.attribute_table(declaration, this.table_name(prefix, "", ".attrs")),
-            this.param_table(declaration, types, offset, prefix)
-        ];
-        return LLVMConstNamedStruct(method_llvm, values.data, 8);
-    }
-
-    ptr function_entry(FunctionInfo* function, str prefix) {
-        if (this.can_invoke(function)) {
-            this.add_invoke_thunk(function);
-        }
-        IdList*? types = function.param_types;
-        mut i32 offset = 0;
-        mut u64 flags = 0;
-        if (function.is_instance) {
-            offset = 1;
-        } else {
-            flags = flags | (u64)ReflectionFlags.METHOD_STATIC;
-        }
-        if (function.is_async) {
-            flags = flags | (u64)ReflectionFlags.METHOD_ASYNC;
-        }
-        if (function.is_variadic) {
-            flags = flags | (u64)ReflectionFlags.METHOD_VARIADIC;
-        }
-        if (function.is_extern) {
-            flags = flags | (u64)ReflectionFlags.METHOD_EXTERN;
-        }
-        mut ptr pointer = this.null_pointer();
-        if (function.function != null) {
-            pointer = function.address();
-        }
-        return this.method_entry(function.name, pointer, function.return_type, function.node, types, offset, flags, prefix);
-    }
-
-    unsafe bool is_reflected_method(FunctionInfo* method, StructInfo*? info) {
-        if (method.owner != info || method.is_template || method.is_lambda || method.node == null) {
-            return false;
-        }
-        Node*? declaration = method.node;
-        if (declaration!.first() == null) {
-            return false;
-        }
-        return (char)method.name[0] != '.';
-    }
-
-    unsafe MemberKinds member_kind(FunctionInfo* method) {
-        Node*? declaration = method.node;
-        return MemberKinds.classify(declaration!.text());
-    }
-
-    unsafe ptr method_table(StructInfo*? info, str prefix, ptr<i32> count, MemberKinds want) {
-        SymbolTable* symbols = this.symbols;
-        PointerList* functions = symbols.functions;
-        mut i32 total = 0;
-        for (mut i32 i = 0; i < functions.length; i = i + 1) {
-            FunctionInfo* method = (FunctionInfo*)functions.get(i);
-            if (this.is_reflected_method(method, info) && (want == MemberKinds::ANY || this.member_kind(method) == want)) {
-                total = total + 1;
-            }
-        }
-        count[0] = total;
-        if (total == 0) {
-            return this.null_pointer();
-        }
-        ptr method_llvm = this.llvm_type(this.symbols_core_type("MethodInfo"));
-        ptr<ptr> entries = CodeGenerator.array_of(total);
-        mut i32 next = 0;
-        for (mut i32 i = 0; i < functions.length; i = i + 1) {
-            FunctionInfo* method = (FunctionInfo*)functions.get(i);
-            if (!this.is_reflected_method(method, info) || (want != MemberKinds::ANY && this.member_kind(method) != want)) {
-                continue;
-            }
-            entries[next] = this.function_entry(method, this.table_name(prefix, ".", method.name));
-            next = next + 1;
-        }
-        return this.constant_array(method_llvm, entries, total, this.table_name(prefix, "", ".methods"));
-    }
-
-    unsafe ptr interface_table(StructInfo*? info, str prefix, ptr<i32> count) {
-        count[0] = 0;
-        if (info!.contracts == null) {
-            return this.null_pointer();
-        }
-        PointerList*? contracts = info.contracts;
-        count[0] = contracts!.length;
-        ptr pointer_llvm = LLVMPointerTypeInContext(this.context, 0);
-        ptr<ptr> entries = CodeGenerator.array_of(contracts!.length);
-        for (mut i32 i = 0; i < contracts!.length; i = i + 1) {
-            InterfaceInfo*? contract = (InterfaceInfo*)contracts!.get(i);
-            entries[i] = LLVMBuildGlobalStringPtr(this.builder, contract.name, "interface.name");
-        }
-        return this.constant_array(pointer_llvm, entries, contracts!.length, this.table_name(prefix, "", ".interfaces"));
-    }
-
-    unsafe ptr variant_table(StructInfo*? info, str prefix, ptr<i32> variant_count) {
-        Node*? declaration = info!.node;
-        mut i32 total = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? member = declaration!.child(i)!;
-            if (member.kind() == NodeKind::FIELD_DECL && member.first() != null) {
-                total = total + 1;
-            }
-        }
-        variant_count[0] = total;
-        if (total == 0) {
-            return this.null_pointer();
-        }
-        ptr variant_llvm = this.llvm_type(this.symbols_core_type("VariantInfo"));
-        ptr i64_type = LLVMIntTypeInContext(this.context, 64);
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i16_type = LLVMIntTypeInContext(this.context, 16);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        ptr<ptr> entries = CodeGenerator.array_of(total);
-        mut i32 next = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? variant = declaration!.child(i)!;
-            if (variant.kind() != NodeKind::FIELD_DECL || variant.first() == null) {
-                continue;
-            }
-            Node* tag = variant.first()!;
-            i32 payload_count = variant.payload_count();
-            ByteBuffer* variant_prefix = ByteBuffer.create();
-            variant_prefix.append(prefix);
-            variant_prefix.append(".");
-            variant_prefix.append(variant.text());
-            mut ptr type_ids = this.null_pointer();
-            mut ptr offsets = this.null_pointer();
-            if (payload_count > 0) {
-                ptr<ptr> id_values = CodeGenerator.array_of(payload_count);
-                ptr<ptr> offset_values = CodeGenerator.array_of(payload_count);
-                for (mut i32 p = 0; p < payload_count; p = p + 1) {
-                    Node* payload = variant.child(p)!;
-                    id_values[p] = LLVMConstInt(i32_type, this.type_hash(payload.value_type()), 0);
-                    offset_values[p] = LLVMConstInt(i16_type, this.payload_offset(variant, p), 0);
-                }
-                type_ids = this.constant_array(i32_type, id_values, payload_count, this.table_name(variant_prefix.view(), "", ".types"));
-                offsets = this.constant_array(i16_type, offset_values, payload_count, this.table_name(variant_prefix.view(), "", ".offsets"));
-            }
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, variant.text(), "variant.name"),
-                LLVMConstInt(i64_type, (u64)tag.int_value(), 1),
-                LLVMConstInt(i16_type, (u64)payload_count, 0),
-                LLVMConstInt(i8_type, 0, 0),
-                this.null_pointer(),
-                type_ids,
-                offsets
-            ];
-            entries[next] = LLVMConstNamedStruct(variant_llvm, values.data, 7);
-            next = next + 1;
-        }
-        return this.constant_array(variant_llvm, entries, total, this.table_name(prefix, "", ".variants"));
-    }
-
-    i32 enum_row_count(StructInfo*? info) {
-        if (info == null) {
-            return 0;
-        }
-        Node*? declaration = info.node;
-        mut i64 highest = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? variant = declaration!.child(i)!;
-            if (variant.kind() == NodeKind::FIELD_DECL && variant.first() != null) {
-                Node* tag = variant.first()!;
-                if (tag.int_value() > highest) {
-                    highest = tag.int_value();
-                }
-            }
-        }
-        return (i32)highest + 1;
-    }
-
-    unsafe ptr header_table(StructInfo* info, str prefix, i32 rows) {
-        if (info.header_count == 0) {
-            return this.null_pointer();
-        }
-        Node*? declaration = info.node;
-        ptr header_llvm = this.llvm_type(this.symbols_core_type("HeaderInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr<ptr> entries = CodeGenerator.array_of(info.header_count);
-        for (mut i32 k = 0; k < info.header_count; k = k + 1) {
-            Node*? header = declaration!.child(k)!;
-            u32 header_type = header.value_type();
-            mut ptr table = this.null_pointer();
-            mut u64 row_total = (u64)rows;
-            if (k > 0) {
-                table = this.enum_field_table(info, k, header_type);
-                ptr<ptr> known = (ptr<ptr>)info.field_rows;
-                row_total = (u64)known[k];
-            }
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, header.text(), "header.name"),
-                LLVMConstInt(i32_type, this.type_hash(header_type), 0),
-                LLVMConstInt(i32_type, LLVMABISizeOfType(this.layout_data, this.llvm_type(header_type)), 0),
-                LLVMConstInt(i32_type, row_total, 0),
-                table
-            ];
-            entries[k] = LLVMConstNamedStruct(header_llvm, values.data, 5);
-        }
-        return this.constant_array(header_llvm, entries, info.header_count, this.table_name(prefix, "", ".headers"));
-    }
-
-    unsafe ptr enum_detail(StructInfo*? info, str prefix) {
-        ptr enum_llvm = this.llvm_type(this.symbols_core_type("EnumInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i16_type = LLVMIntTypeInContext(this.context, 16);
-        ptr<i32> variant_count = (ptr<i32>)Memory.zalloc(8);
-        i32 rows = this.enum_row_count(info);
-        ptr variants = this.variant_table(info, prefix, variant_count);
-        ptr headers = this.header_table(info!, prefix, rows);
-        arr<ptr> values = [
-            LLVMConstInt(i16_type, (u64)variant_count[0], 0),
-            LLVMConstInt(i16_type, (u64)info!.header_count, 0),
-            LLVMConstInt(i32_type, (u64)rows, 0),
-            variants,
-            headers
-        ];
-        ptr constant = LLVMConstNamedStruct(enum_llvm, values.data, 5);
-        ptr global = LLVMAddGlobal(this.module, LLVMTypeOf(constant), this.table_name(prefix, "", ".enum"));
-        LLVMSetInitializer(global, constant);
-        LLVMSetGlobalConstant(global, 1);
-        LLVMSetLinkage(global, LlvmConst.LINKAGE_INTERNAL);
-        return global;
-    }
-
-    unsafe ptr extended_type_info(u32 type, ptr base) {
-        StructInfo*? info = this.reflectable_info(type);
-        ByteBuffer* prefix = ByteBuffer.create();
-        prefix.append("__typeinfo_");
-        prefix.append(info!.name);
-        ptr ext_llvm = this.llvm_type(this.symbols_core_type("TypeInfoExt"));
-        ptr i16_type = LLVMIntTypeInContext(this.context, 16);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        PointerList*? fields = info.fields;
-        ptr<i32> method_count = (ptr<i32>)Memory.zalloc(8);
-        ptr<i32> interface_count = (ptr<i32>)Memory.zalloc(8);
-        mut ptr field_pointer = this.null_pointer();
-        mut ptr detail = this.null_pointer();
-        if (info!.is_enum) {
-            detail = this.enum_detail(info, prefix.view());
-        } else {
-            field_pointer = this.field_table(info, type, prefix.view());
-        }
-        ptr method_pointer = this.method_table(info, prefix.view(), method_count, MemberKinds::ANY);
-        ptr interface_pointer = this.interface_table(info, prefix.view(), interface_count);
-        Node*? declaration = this.reflection_node(info);
-        PointerList* uses = Attributes.of(declaration);
-        ptr attribute_pointer = this.attribute_table(declaration, this.table_name(prefix.view(), "", ".attrs"));
-        mut ptr defaults = this.null_pointer();
-        if (!info!.is_enum) {
-            defaults = this.default_instance(info, type, prefix.view());
-        }
-        arr<ptr> values = [
-            base,
-            LLVMConstInt(i16_type, (u64)fields!.length, 0),
-            LLVMConstInt(i16_type, (u64)method_count[0], 0),
-            LLVMConstInt(i8_type, (u64)uses.length, 0),
-            field_pointer,
-            method_pointer,
-            attribute_pointer,
-            detail,
-            interface_pointer,
-            LLVMConstInt(i16_type, (u64)interface_count[0], 0),
-            defaults
-        ];
-        return LLVMConstNamedStruct(ext_llvm, values.data, 11);
-    }
-
     // A constant instance holding the default value of every field that declares one ('T name = value;'), so code
     // that builds a reflected type at run time starts from the same values an initializer would.
-    unsafe ptr default_instance(StructInfo* info, u32 type, str prefix) {
+    unsafe ptr default_instance(StructInfo* info, u32 type) {
         PointerList*? fields = info.fields;
         if (info.origin != null || fields == null || fields.length == 0) {
             return this.null_pointer();
@@ -736,249 +312,119 @@ impl CodeGenerator {
             return this.null_pointer();
         }
         ptr struct_type = this.llvm_type(type);
-        ptr global = LLVMAddGlobal(this.module, struct_type, this.table_name(prefix, "", ".defaults"));
+        ptr global = LLVMAddGlobal(this.module, struct_type, "reflection.defaults");
         LLVMSetInitializer(global, LLVMConstNamedStruct(struct_type, values, (u32)fields.length));
         LLVMSetGlobalConstant(global, 1);
         LLVMSetLinkage(global, LlvmConst.LINKAGE_INTERNAL);
         return global;
     }
 
-    unsafe ptr contract_field_table(Node*? declaration, str prefix, ptr<i32> count) {
-        mut i32 total = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? member = declaration!.child(i)!;
-            if (member.kind() == NodeKind::FIELD_DECL) {
-                total = total + 1;
-            }
+    // A cell of a ReflectTable as a constant of 'type'.
+    unsafe ptr reflection_cell(u32 type, i64 cell) {
+        if (Types.is_struct(type)) {
+            return this.reflection_row(type, (ptr<i64>)cell);
         }
-        count[0] = total;
-        if (total == 0) {
+        if (Types.is_integer(type)) {
+            u64 mask = Types.bits(type) >= 64 ? ~0u : ((u64)1 << (u64)Types.bits(type)) - 1;
+            return LLVMConstInt(this.llvm_type(type), (u64)cell & mask, 0);
+        }
+        if (cell == 0) {
             return this.null_pointer();
         }
-        ptr field_llvm = this.llvm_type(this.symbols_core_type("FieldInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i16_type = LLVMIntTypeInContext(this.context, 16);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        ptr<ptr> entries = CodeGenerator.array_of(total);
-        mut i32 next = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? member = declaration!.child(i)!;
-            if (member.kind() != NodeKind::FIELD_DECL) {
-                continue;
-            }
-            PointerList* uses = Attributes.of(member);
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, member.text(), "field.name"),
-                LLVMConstInt(i32_type, this.type_hash(member.value_type()), 0),
-                LLVMConstInt(i16_type, 0, 0),
-                LLVMConstInt(i8_type, 0, 0),
-                LLVMConstInt(i8_type, (u64)uses.length, 0),
-                this.attribute_table(member, this.table_name(prefix, ".", member.text()))
-            ];
-            entries[next] = LLVMConstNamedStruct(field_llvm, values.data, 6);
-            next = next + 1;
-        }
-        return this.constant_array(field_llvm, entries, total, this.table_name(prefix, "", ".fields"));
+        return type == Types.byte_pointer() ? this.string_constant((ptr<i8>)cell) : this.reflection_address(cell);
     }
 
-    unsafe ptr contract_method_table(Node*? declaration, str prefix, ptr<i32> count) {
-        mut i32 total = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? member = declaration!.child(i)!;
-            if (member.kind() == NodeKind::FUNCTION) {
-                total = total + 1;
-            }
+    unsafe ptr reflection_row(u32 type, ptr<i64> cells) {
+        PointerList* fields = this.struct_of(type).fields!;
+        ptr<ptr> values = CodeGenerator.array_of(fields.length);
+        for (mut i32 i = 0; i < fields.length; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            values[i] = this.reflection_cell(field.type, cells[i]);
         }
-        count[0] = total;
-        if (total == 0) {
+        return LLVMConstNamedStruct(this.llvm_type(type), values, (u32)fields.length);
+    }
+
+    // What an address of the evaluator points to in the program: null, a table, an element of one or a symbol.
+    public unsafe ptr reflection_address(i64 address) {
+        if (address == 0) {
             return this.null_pointer();
         }
-        ptr method_llvm = this.llvm_type(this.symbols_core_type("MethodInfo"));
-        ptr<ptr> entries = CodeGenerator.array_of(total);
-        mut i32 next = 0;
-        for (mut i32 i = 0; i < declaration!.count(); i = i + 1) {
-            Node*? signature = declaration!.child(i)!;
-            if (signature.kind() != NodeKind::FUNCTION) {
-                continue;
-            }
-            mut u64 flags = 0;
-            if (signature.flag()) {
-                flags = (u64)ReflectionFlags.METHOD_STATIC;
-            }
-            entries[next] = this.method_entry(signature.text(), this.null_pointer(), signature.value_type(), signature, null, 0, flags, this.table_name(prefix, ".", signature.text()));
-            next = next + 1;
+        ReflectSymbol*? symbol = ReflectionTables.symbol_at(address);
+        if (symbol != null) {
+            return this.reflection_symbol(symbol);
         }
-        return this.constant_array(method_llvm, entries, total, this.table_name(prefix, "", ".methods"));
+        ReflectTable* table = this.reflection.table_at(address) ?: this.const_eval.reflection().table_at(address)!;
+        if (table.contract != null) {
+            return this.interface_info_of(table.contract!);
+        }
+        if (table.described != 0 && (table.element == this.symbols_core_type("TypeInfo") || this.is_reflected(table.described))) {
+            return this.type_info_of(table.described);
+        }
+        ptr global = this.reflection_table(table);
+        i32 index = table.index_of(address);
+        if (index == 0) {
+            return global;
+        }
+        arr<ptr> indices = [LLVMConstInt(LLVMIntTypeInContext(this.context, 64), (u64)index, 0)];
+        return LLVMConstInBoundsGEP2(this.llvm_type(table.element), global, indices.data, 1);
+    }
+
+    unsafe ptr reflection_table(ReflectTable* table) {
+        if (table.global != null) {
+            return table.global;
+        }
+        bool rows = Types.is_struct(table.element);
+        ptr<ptr> entries = CodeGenerator.array_of(table.count);
+        for (mut i32 i = 0; i < table.count; i = i + 1) {
+            mut i64 cell = (i64)table.row(i);
+            if (!rows) {
+                cell = 0;
+                memcpy((ptr)&cell, (ptr)table.row(i), (u64)table.stride);
+            }
+            entries[i] = this.reflection_cell(table.element, cell);
+        }
+        table.global = this.constant_array(this.llvm_type(table.element), entries, table.count, table.name);
+        return table.global;
+    }
+
+    unsafe ptr reflection_symbol(ReflectSymbol* symbol) {
+        switch (symbol.kind) {
+            case ReflectSymbolKind::FUNCTION:
+                FunctionInfo* function = (FunctionInfo*)symbol.subject;
+                if (this.can_invoke(function)) {
+                    this.add_invoke_thunk(function);
+                }
+                return function.function != null ? function.address() : this.null_pointer();
+            case ReflectSymbolKind::EQUALS: return this.value_thunk(symbol.type, (FunctionInfo*)symbol.subject, "$equals");
+            case ReflectSymbolKind::HASHER: return this.value_thunk(symbol.type, (FunctionInfo*)symbol.subject, "$hash");
+            case ReflectSymbolKind::PAYLOAD: return this.attribute_payload((AttributeUse*)symbol.subject, "attribute.payload");
+            case ReflectSymbolKind::COLUMN: return this.enum_field_table((StructInfo*)symbol.subject, symbol.index, symbol.type);
+        }
+        return this.default_instance((StructInfo*)symbol.subject, symbol.type);
     }
 
     unsafe ptr interface_info_of(InterfaceInfo* contract) {
         if (contract.type_info != null) {
             return contract.type_info;
         }
-        ByteBuffer* global_name = ByteBuffer.create();
-        global_name.append("__typeinfo_");
-        global_name.append(contract.name);
-        Node*? declaration = contract.node;
-        ptr ext_llvm = this.llvm_type(this.symbols_core_type("TypeInfoExt"));
-        ptr info_llvm = this.llvm_type(this.symbols_core_type("TypeInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr i16_type = LLVMIntTypeInContext(this.context, 16);
-        ptr i8_type = LLVMIntTypeInContext(this.context, 8);
-        ptr<i32> method_count = (ptr<i32>)Memory.zalloc(8);
-        ptr<i32> field_count = (ptr<i32>)Memory.zalloc(8);
-        ptr field_pointer = this.contract_field_table(declaration, global_name.view(), field_count);
-        ptr method_pointer = this.contract_method_table(declaration, global_name.view(), method_count);
-        PointerList* uses = Attributes.of(declaration);
-        ptr attribute_pointer = this.attribute_table(declaration, this.table_name(global_name.view(), "", ".attrs"));
-        arr<ptr> base_values = [
-            LLVMConstInt(i32_type, this.name_hash(contract.name), 0),
-            LLVMConstInt(i32_type, 0, 0),
-            LLVMBuildGlobalStringPtr(this.builder, contract.name, "typeinfo.name"),
-            LLVMConstInt(i8_type, (u64)ReflectionKind::INTERFACE.getValue(), 0),
-            LLVMConstInt(i8_type, (u64)ReflectionFlags.TYPE_REFLECTED, 0)
-        ];
-        arr<ptr> values = [
-            LLVMConstNamedStruct(info_llvm, base_values.data, 5),
-            LLVMConstInt(i16_type, (u64)field_count[0], 0),
-            LLVMConstInt(i16_type, (u64)method_count[0], 0),
-            LLVMConstInt(i8_type, (u64)uses.length, 0),
-            field_pointer,
-            method_pointer,
-            attribute_pointer,
-            this.null_pointer(),
-            this.null_pointer(),
-            LLVMConstInt(i16_type, 0, 0),
-            this.null_pointer()
-        ];
-        ptr initializer = LLVMConstNamedStruct(ext_llvm, values.data, 11);
-        ptr global = LLVMAddGlobal(this.module, LLVMTypeOf(initializer), global_name.cstr());
-        LLVMSetInitializer(global, initializer);
-        LLVMSetGlobalConstant(global, 1);
-        this.make_linkonce(global, global_name.cstr());
+        ReflectTable* table = this.reflection.interface_table(contract);
+        ptr global = LLVMAddGlobal(this.module, this.llvm_type(table.element), table.name);
         contract.type_info = global;
+        LLVMSetInitializer(global, this.reflection_row(table.element, table.row(0)));
+        LLVMSetGlobalConstant(global, 1);
+        this.make_linkonce(global, table.name);
         return global;
     }
 
     ptr function_info_of(FunctionInfo* function) {
-        if (function.reflection != null) {
-            return function.reflection;
+        if (function.reflection == null) {
+            function.reflection = this.reflection_address(this.reflection.function(function, "__fninfo_"));
         }
-        ByteBuffer* global_name = ByteBuffer.create();
-        global_name.append("__fninfo_");
-        global_name.append(function.name);
-        ptr initializer = this.function_entry(function, global_name.view());
-        ptr global = LLVMAddGlobal(this.module, LLVMTypeOf(initializer), global_name.cstr());
-        LLVMSetInitializer(global, initializer);
-        LLVMSetGlobalConstant(global, 1);
-        LLVMSetLinkage(global, LlvmConst.LINKAGE_INTERNAL);
-        function.reflection = global;
-        return global;
-    }
-
-    unsafe ptr member_list(ptr<i8> core_name, ptr items, i32 count) {
-        ptr list_llvm = this.llvm_type(this.symbols_core_type(core_name));
-        arr<ptr> values = [items, LLVMConstInt(LLVMIntTypeInContext(this.context, 32), (u64)count, 0)];
-        return LLVMConstNamedStruct(list_llvm, values.data, 2);
-    }
-
-    ptr accessor_entry(FunctionInfo*? accessor, str prefix) {
-        if (accessor == null) {
-            return this.null_pointer();
-        }
-        ptr initializer = this.function_entry(accessor, prefix);
-        ptr global = LLVMAddGlobal(this.module, LLVMTypeOf(initializer), prefix);
-        LLVMSetInitializer(global, initializer);
-        LLVMSetGlobalConstant(global, 1);
-        LLVMSetLinkage(global, LlvmConst.LINKAGE_INTERNAL);
-        return global;
-    }
-
-    unsafe FunctionInfo*? paired_accessor(StructInfo*? info, FunctionInfo* getter) {
-        SymbolTable* symbols = this.symbols;
-        PointerList* functions = symbols.functions;
-        Node*? getter_node = getter.node;
-        ptr<i8> property = MemberKinds.property_name(getter_node!.text());
-        for (mut i32 i = 0; i < functions.length; i = i + 1) {
-            FunctionInfo* candidate = (FunctionInfo*)functions.get(i);
-            if (this.is_reflected_method(candidate, info) && this.member_kind(candidate) == MemberKinds::SETTER) {
-                Node*? candidate_node = candidate.node;
-                if ((str)MemberKinds.property_name(candidate_node!.text()) == (str)property) {
-                    return candidate;
-                }
-            }
-        }
-        return null;
-    }
-
-    unsafe ptr property_list(StructInfo*? info, str prefix) {
-        SymbolTable* symbols = this.symbols;
-        PointerList* functions = symbols.functions;
-        mut i32 total = 0;
-        for (mut i32 i = 0; i < functions.length; i = i + 1) {
-            FunctionInfo* method = (FunctionInfo*)functions.get(i);
-            if (this.is_reflected_method(method, info) && this.member_kind(method) == MemberKinds::GETTER) {
-                total = total + 1;
-            }
-        }
-        if (total == 0) {
-            return this.member_list("PropertyList", this.null_pointer(), 0);
-        }
-        ptr property_llvm = this.llvm_type(this.symbols_core_type("PropertyInfo"));
-        ptr i32_type = LLVMIntTypeInContext(this.context, 32);
-        ptr<ptr> entries = CodeGenerator.array_of(total);
-        mut i32 next = 0;
-        for (mut i32 i = 0; i < functions.length; i = i + 1) {
-            FunctionInfo* getter = (FunctionInfo*)functions.get(i);
-            if (!this.is_reflected_method(getter, info) || this.member_kind(getter) != MemberKinds::GETTER) {
-                continue;
-            }
-            Node*? getter_node = getter.node;
-            ptr<i8> property = MemberKinds.property_name(getter_node!.text());
-            arr<ptr> values = [
-                LLVMBuildGlobalStringPtr(this.builder, property, "property.name"),
-                LLVMConstInt(i32_type, this.type_hash(getter.return_type), 0),
-                this.accessor_entry(getter, this.table_name(prefix, ".get.", property)),
-                this.accessor_entry(this.paired_accessor(info, getter), this.table_name(prefix, ".set.", property))
-            ];
-            entries[next] = LLVMConstNamedStruct(property_llvm, values.data, 4);
-            next = next + 1;
-        }
-        return this.member_list("PropertyList", this.constant_array(property_llvm, entries, total, this.table_name(prefix, "", ".properties")), total);
+        return function.reflection;
     }
 
     unsafe Value* gen_member_query(Intrinsic id, u32 type, u32 result_type) {
-        StructInfo*? info = this.reflectable_info(type);
-        ByteBuffer* prefix = ByteBuffer.create();
-        prefix.append("__members_");
-        prefix.append(info!.name);
-        ptr<i32> count = (ptr<i32>)Memory.zalloc(8);
-        mut ptr produced = (ptr)0;
-        switch (id) {
-            case Intrinsic::FIELDS:
-                mut ptr table = this.null_pointer();
-                PointerList*? fields = info.fields;
-                mut i32 total = 0;
-                if (!info!.is_enum) {
-                    table = this.field_table(info, type, prefix.view());
-                    total = fields!.length;
-                }
-                produced = this.member_list("FieldList", table, total);
-            case Intrinsic::METHODS: case Intrinsic::CONSTRUCTORS:
-                mut MemberKinds want = MemberKinds::METHOD;
-                if (id == Intrinsic::CONSTRUCTORS) {
-                    want = MemberKinds::CONSTRUCTOR;
-                }
-                ptr table = this.method_table(info, prefix.view(), count, want);
-                produced = this.member_list("MethodList", table, count[0]);
-            case Intrinsic::PROPERTIES: produced = this.property_list(info, prefix.view());
-            case Intrinsic::ATTRIBUTES:
-                Node*? declaration = this.reflection_node(info);
-                PointerList* uses = Attributes.of(declaration);
-                produced = this.member_list("AttributeList", this.attribute_table(declaration, this.table_name(prefix.view(), "", ".attrs")), uses.length);
-            default:
-                ptr table = this.interface_table(info, prefix.view(), count);
-                produced = this.member_list("NameList", table, count[0]);
-        }
-        return Value.create(produced, result_type);
+        i64 list = this.reflection.query_list(id, type, this.struct_of(result_type));
+        return Value.create(this.reflection_row(result_type, (ptr<i64>)list), result_type);
     }
 }

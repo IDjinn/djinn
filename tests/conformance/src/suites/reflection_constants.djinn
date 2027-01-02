@@ -1,0 +1,429 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// 'typeof' and the queries of a type written in the program are answered while compiling, with or without [Reflect].
+struct ReflectionConstantsTests {
+    [Test]
+    void the_variants_of_an_enum_without_reflect() {
+        str source = """
+extern "C" { i32 printf(i8* format, ...); }
+enum Test { ONE, TWO, THREE }
+
+i32 main() {
+    for (var value in Reflection.enumeration(typeof(Test)).variants) {
+        printf("%s\n", value.name);
+    }
+    return 0;
+}
+""";
+        Verify.source(source).runs(Expected.exit(0).stdout("ONE\nTWO\nTHREE\n"));
+        Verify.source(source).emits_ir(Expected.ir_contains("constant [3 x %VariantInfo]").and_ir_lacks("__typeinfo_Test =").and_ir_lacks("%EnumInfo {"));
+    }
+
+    [Test]
+    void a_query_gives_the_same_when_compiling_and_when_running() {
+        str source = """
+interface IShape { i32 area(); }
+
+[Reflect] struct Marked : IShape {
+    i32 x;
+    mut f64 y = 2.5;
+    str name;
+    i32 area() { return this.x; }
+    static i32 two(i32 a, i64 b) { return 2; }
+}
+
+consteval i32 fields(TypeInfo* info) {
+    mut i32w total = 0;
+    for (var field in Reflection.ext(info).fields) {
+        total = total * 31 + field.typeId + (i32)field.offset + (i32)field.flags * 7;
+    }
+    return total;
+}
+
+i32 fields_at_run_time(TypeInfo* info) {
+    TypeInfoExt* extended = Reflection.ext(info);
+    mut i32w total = 0;
+    for (var field in extended.fields) {
+        total = total * 31 + field.typeId + (i32)field.offset + (i32)field.flags * 7;
+    }
+    return total;
+}
+
+consteval i32 methods(TypeInfo* info) {
+    mut i32w total = 0;
+    for (var method in Reflection.ext(info).methods) {
+        total = total * 31 + method.returnTypeId + (i32)method.flags;
+        for (var param in method.params) { total = total * 31 + param.typeId; }
+    }
+    return total;
+}
+
+i32 methods_at_run_time(TypeInfo* info) {
+    TypeInfoExt* extended = Reflection.ext(info);
+    mut i32w total = 0;
+    for (var method in extended.methods) {
+        total = total * 31 + method.returnTypeId + (i32)method.flags;
+        for (var param in method.params) { total = total * 31 + param.typeId; }
+    }
+    return total;
+}
+
+i32 main() {
+    TypeInfo* info = typeof(Marked);
+    constexpr i32 size = typeof(Marked).size;
+    if (fields(typeof(Marked)) != fields_at_run_time(info)) { return 1; }
+    if (methods(typeof(Marked)) != methods_at_run_time(info)) { return 2; }
+    if (size != info.size || typeof(Marked).id != info.id || typeof(Marked).kind != info.kind) { return 3; }
+    if (!Reflection.implements(Reflection.ext(typeof(Marked)), "IShape")) { return 4; }
+    if (!Reflection.implements(Reflection.ext(info), "IShape")) { return 5; }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void the_queries_of_a_type_parameter_in_consteval() {
+        str source = """
+struct Small { i32 a; i64 b; }
+struct Pair<T> { T first; T second; }
+
+consteval i32 last_offset<T>() {
+    mut i32 last = 0;
+    for (FieldInfo field in T#fields) { last = (i32)field.offset; }
+    return last;
+}
+consteval bool has<T>(i8* name) { return Reflection.field(Reflection.ext(typeof(T)), name) != null; }
+
+constexpr i32 SMALL = last_offset<Small>();
+
+i32 main() {
+    if (SMALL != 8 || last_offset<Pair<Small>>() != 16 || last_offset<Pair<i8>>() != 1) { return 1; }
+    if (!has<Small>("b") || has<Small>("c")) { return 2; }
+    if (Small#fields.length != 2) { return 3; }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void unions_headers_interfaces_functions_and_defaults() {
+        str source = """
+union Shape { Circle(f64), Box(i32, i64), Nothing() }
+enum Color(i32 flag, i32 rgb) { RED(1, 255), BLUE(4, 7) }
+interface INamed { i32 name(); }
+struct Plain { i32 x; mut f64 y = 2.5; i32 half { get { return this.x / 2; } } }
+i32 one(i32 a) { return a; }
+
+consteval i32 payloads() {
+    mut i32 total = 0;
+    for (var variant in Reflection.enumeration(typeof(Shape)).variants) {
+        total = total * 10 + (i32)variant.payloadCount;
+        for (var offset in variant.payloadOffsets) { total = total * 10 + (i32)offset; }
+    }
+    return total;
+}
+
+i32 main() {
+    if (payloads() != 102080) { return 1; }
+    mut i32 seen = 0;
+    for (var header in Reflection.enumeration(typeof(Color)).headers) { seen = seen + header.rowCount; }
+    if (seen != 10) { return 2; }
+    for (var method in Reflection.ext(typeof(INamed)).methods) { seen = seen + 1; }
+    for (var property in Plain#properties) { seen = seen + 1; }
+    if (seen != 12 || typeof(one).paramCount != 1) { return 3; }
+    unsafe {
+        i32* rgb = (i32*)Reflection.header(Reflection.enumeration(typeof(Color)), "rgb").table;
+        if (rgb[4] != 7) { return 4; }
+        f64* y = (f64*)((i8*)Reflection.ext(typeof(Plain)).defaults + 8);
+        if (*y != 2.5) { return 5; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_constexpr_variable_holds_a_type() {
+        str source = """
+struct Point { i32 x; i32 y; }
+
+i32 main() {
+    constexpr Type point = typeof(Point);
+    constexpr i32 size = point.size;
+    return size + (point == typeof(Point) ? 34 : 0);
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    // The type behind a run-time pointer is only described when it is marked.
+    [Test]
+    void a_type_that_is_only_known_at_run_time_still_needs_reflect() {
+        str source = """
+[Reflect] struct Marked { i32 x; }
+struct Plain { i32 x; }
+
+bool described(TypeInfo* info) { return Reflection.ext(info) != null; }
+
+i32 main() {
+    return described(typeof(Marked)) && !described(typeof(Plain)) && Reflection.ext(typeof(Plain)) != null ? 42 : 1;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void what_is_only_known_at_run_time_cannot_be_read_when_compiling() {
+        str source = """
+attribute Tag(AttributeTarget.All) { i32 level; }
+[Tag(3)] struct Plain { i32 x; i32 get_x() { return this.x; } }
+
+consteval i32 level() {
+    unsafe {
+        Tag* tag = (Tag*)Reflection.ext(typeof(Plain)).attrs[0].payload;
+        return tag.level;
+    }
+}
+
+i32 main() {
+    return level();
+}
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(7, 16));
+    }
+
+    [Test]
+    void a_table_ends_where_it_ends_and_cannot_be_changed() {
+        str source = """
+struct Plain { i32 x; }
+
+consteval i32 past() {
+    unsafe { return (i32)Reflection.ext(typeof(Plain)).fields[1].offset; }
+}
+consteval i32 change() {
+    unsafe { Reflection.ext(typeof(Plain)).fields[0].offset = 4; }
+    return 0;
+}
+
+i32 main() {
+    return past() + change();
+}
+""";
+        Verify.source(source).diagnostics(
+            Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(4, 55)
+                .and_error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(7, 43));
+    }
+
+    // '--reflect-none' drops what the running program would look up; what the compiler knows is still answered.
+    [Test]
+    void a_known_type_when_reflection_is_off() {
+        str source = """
+struct Plain { i32 x; i64 y; i32 get_x() { return this.x; } }
+enum Color { RED, BLUE }
+
+consteval i32 bytes<T>() {
+    mut i32 total = 0;
+    for (var field in T#fields) { total = total + Reflection.size_of(field); }
+    return total;
+}
+
+bool described(TypeInfo* info) { return Reflection.ext(info) != null; }
+
+i32 main() {
+    constexpr bool is_struct = typeof(Plain) is Struct;
+    mut i32 seen = bytes<Plain>();
+    for (var variant in Reflection.enumeration(typeof(Color)).variants) { seen = seen + 10; }
+    for (var method in Plain#methods) { seen = seen + 10; }
+    return is_struct && !described(typeof(Plain)) ? seen : 1;
+}
+""";
+        Verify.source(source).with_flag("--reflect-none").runs(Expected.exit(42));
+    }
+
+    [Test]
+    void the_kind_of_a_type_is_constant() {
+        str source = """
+struct Plain { i32 x; }
+enum Color { RED, BLUE }
+union Shape { Circle(f64), Nothing() }
+interface INamed { i32 name(); }
+void nothing() { }
+
+constexpr bool PLAIN = typeof(Plain).isStruct && typeof(Plain) is Struct;
+constexpr bool COLOR = typeof(Color).isEnum && typeof(Color) is Enum && !(typeof(Color) is Union);
+constexpr bool SHAPE = typeof(Shape).isUnion && typeof(Shape) is Union && !typeof(Shape).isEnum;
+constexpr bool NAMED = typeof(INamed).isInterface && typeof(INamed) is Interface;
+
+i32 main() {
+    constexpr bool numbers = typeof(i32).isInteger && typeof(u8).isInteger && typeof(f64).isFloat && typeof(i32*).isPointer;
+    constexpr bool others = typeof(str).isText && typeof(string).isText && !typeof(str).isStruct && typeof(nothing).returnType.isVoid;
+    TypeInfo* late = typeof(Plain);
+    return PLAIN && COLOR && SHAPE && NAMED && numbers && others && late.isStruct ? 42 : 1;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_type_pattern_gives_the_members() {
+        str source = """
+struct Plain { i32 x; i64 y; }
+enum Color { RED, BLUE, GREEN }
+union Shape { Circle(f64), Nothing() }
+interface INamed { i32 name(); }
+
+i32 listed<T>() {
+    mut i32 seen = 0;
+    if (typeof(T) is Struct s) {
+        for (var field in s.fields) { seen = seen + 1; }
+    } else if (typeof(T) is Enum e) {
+        for (var variant in e.variants) { seen = seen + 10; }
+    }
+    return seen;
+}
+
+i32 chosen<T>() {
+    if constexpr (typeof(T) is Union u) {
+        return (i32)u.variants.length;
+    } else {
+        return 0;
+    }
+}
+
+consteval i32 asked(TypeInfo* info) {
+    if (info is Struct s && s.fields.length > 1) { return (i32)s.fields.length; }
+    if (info is Interface i) { return (i32)i.methodCount; }
+    return 0;
+}
+
+i32 main() {
+    if (listed<Plain>() != 2 || listed<Color>() != 30 || listed<i32>() != 0) { return 1; }
+    if (chosen<Shape>() != 2 || chosen<i32>() != 0) { return 2; }
+    if (asked(typeof(Plain)) != 2 || asked(typeof(INamed)) != 1 || asked(typeof(Color)) != 0) { return 3; }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_type_pattern_at_run_time() {
+        str source = """
+[Reflect] struct Marked { i32 x; i32 y; }
+struct Plain { i32 x; }
+
+i32 fields(TypeInfo* info) {
+    if (info is Struct s) { return (i32)s.fields.length; }
+    return 0;
+}
+
+i32 main() {
+    return fields(typeof(Marked)) * 21 + fields(typeof(Plain)) + fields(typeof(i32));
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_type_is_only_matched_with_a_kind() {
+        str source = """
+struct Plain { i32 x; }
+
+i32 main() {
+    bool same = typeof(Plain) is Plain;
+    return same ? 1 : 0;
+}
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.INVALID_IS_OPERAND).at(4, 17));
+    }
+
+    [Test]
+    void the_types_behind_the_members() {
+        str source = """
+namespace app::inner;
+
+struct Box<T> {
+    T value;
+    Box<T>* next;
+    Box<T> joined(Box<T> other, i32 by) { return other; }
+}
+union Shape { Circle(f64), Rect(i32, Box<i16>) }
+
+constexpr TypeInfoExt* BOX = Reflection.ext(typeof(Box<i16>));
+
+bool text(i8* left, i8* right) { return Reflection.same(left, right); }
+
+i32 main() {
+    if (!text(BOX.namespaceName, "app::inner") || BOX.alignment != 8 || BOX.typeArguments.length != 1) { return 1; }
+    for (var argument in BOX.typeArguments) {
+        if (argument != typeof(i16)) { return 2; }
+    }
+    mut i32 bytes = 0;
+    for (var field in BOX.fields) { bytes = bytes + Reflection.size_of(field); }
+    if (bytes != 10) { return 3; }
+    for (var method in BOX.methods) {
+        if (method.returnType != typeof(Box<i16>)) { return 4; }
+        for (var param in method.params) { bytes = bytes + param.type.size; }
+    }
+    if (bytes != 30) { return 5; }
+    for (var variant in Reflection.enumeration(typeof(Shape)).variants) {
+        for (var payload in variant.payloadTypes) { bytes = bytes + payload.size; }
+    }
+    return bytes - 16;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    // The table of a reflected type leads back to the type.
+    [Test]
+    void a_reflected_type_that_mentions_itself() {
+        str source = """
+[Reflect] struct Vec {
+    i32 x;
+    Vec* next;
+    Vec add(Vec other) { return other; }
+}
+
+i32 main() {
+    TypeInfo* info = typeof(Vec);
+    TypeInfoExt* extended = Reflection.ext(info);
+    for (var method in extended.methods) {
+        if (method.returnType != info) { return 1; }
+        for (var param in method.params) {
+            if (param.type != info) { return 2; }
+        }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    // The std declares the structs again.
+    [Test]
+    void the_kind_and_the_pattern_with_std() {
+        str source = """
+import std::types;
+import std::sys;
+
+struct Vec { i32 x; i64 y; }
+constexpr bool OK = typeof(Vec).isStruct && typeof(Vec) is Struct && typeof(Vec).kind == TypeInfoKind.STRUCT;
+
+i32 main() {
+    if (typeof(Vec) is Struct s) {
+        for (var field in s.fields) { Console.writeLineSync("{} {}", field.type.size, s.alignment); }
+    }
+    return OK ? 0 : 1;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0).stdout("4 8\n8 8\n"));
+    }
+}
