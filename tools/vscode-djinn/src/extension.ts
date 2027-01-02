@@ -8,6 +8,8 @@ import { Issues } from "./issues";
 import { Libraries } from "./library";
 import { buildAs, setOutput } from "./outputcommands";
 import { IrView } from "./ir";
+import { Hints } from "./hints";
+import { registerManifest } from "./proj";
 import { Profiling } from "./profiling";
 import { ServerClient } from "./server";
 import { runSetup } from "./setup";
@@ -19,7 +21,8 @@ let server: ServerClient | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   toolchain.init(context);
   const output = vscode.window.createOutputChannel("Djinn Language Server");
-  const client = new ServerClient(context, output);
+  const hints = new Hints();
+  const client = new ServerClient(context, output, hints);
   server = client;
   const getInfo = (): ReturnType<ServerClient["info"]> => client.info();
   const profiling = new Profiling(getInfo);
@@ -41,6 +44,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     output,
+    hints,
+    ...registerManifest(),
     diagnostics,
     ...profiling.register(),
     ...android.register(),

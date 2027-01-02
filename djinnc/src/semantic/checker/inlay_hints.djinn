@@ -10,6 +10,7 @@ struct InlayHints {
     const i32 TYPE = 1;
     const i32 PARAMETER = 2;
     const i32 STATEMENT = 3;
+    const i32 PLACEHOLDER = 4;
 
     SymbolTable* symbols;
     U32Map* seen;
@@ -127,7 +128,19 @@ struct InlayHints {
         TokenList* tokens = TokenList.get();
         SourceFile* file = Sources.of_token(node.token);
         u32 after = tokens.start(NodeSpan.extent(callee).high);
-        for (mut i32 i = 0; i < node.count() && i < declaration.count(); i = i + 1) {
+        // 'format, ...args': the arguments after the format are one pack, named inside its braces
+        mut i32 named_parameters = 0;
+        for (mut i32 i = 0; i < declaration.count() && declaration.child(i)!.kind() == NodeKind::PARAMETER; i = i + 1) {
+            if (declaration.child(i)!.op() == 2) {
+                ptr<i8> last = i > 0 ? declaration.child(i - 1)!.text() : (ptr<i8>)null;
+                if (last != null && Strings.same(last, "format") && i <= node.count()) {
+                    this.placeholders(file, node, i);
+                }
+                break;
+            }
+            named_parameters = i + 1;
+        }
+        for (mut i32 i = 0; i < node.count() && i < named_parameters; i = i + 1) {
             Node* argument = node.child(i)!;
             Node* parameter = declaration.child(i)!;
             ptr<i8> name = parameter.text();
@@ -148,6 +161,98 @@ struct InlayHints {
             label.append(":");
             this.emit(file, start, InlayHints.PARAMETER, label.cstr(), span.low);
         }
+    }
+
+    // Which argument each '{}' or '{n}' of the format takes, written inside the braces. The arguments of the format start
+    // at 'first'; a placeholder with none shows '?'.
+    unsafe void placeholders(SourceFile* file, Node* node, i32 first) {
+        TokenList* tokens = TokenList.get();
+        NodeSpan span = NodeSpan.extent(node.child(first - 1)!);
+        if (tokens.is_synthetic(span.low) || Sources.of_token(span.low) != file) {
+            return;
+        }
+        u32 from = tokens.start(span.low);
+        u32 end = NodeSpan.end_of(file, span.high);
+        if (file.text[from] != 34) {
+            return;
+        }
+        mut i32 next = 0;
+        mut u32 at = from + 1u;
+        while (at < end) {
+            if (file.text[at] == 92) {
+                at = at + 2u;
+                continue;
+            }
+            if (file.text[at] != 123) {
+                at = at + 1u;
+                continue;
+            }
+            mut u32 close = at + 1u;
+            mut i32 index = 0;
+            while (close < end && file.text[close] >= 48 && file.text[close] <= 57 && index < 1000) {
+                index = index * 10 + ((i32)file.text[close] - 48);
+                close = close + 1u;
+            }
+            if (close >= end || file.text[close] != 125) {
+                at = at + 1u;
+                continue;
+            }
+            bool numbered = close != at + 1u;
+            if (!numbered) {
+                index = next;
+                next = next + 1;
+            }
+            this.placeholder(file, node, first + index, at, close, numbered);
+            at = close + 1u;
+        }
+    }
+
+    unsafe void placeholder(SourceFile* file, Node* node, i32 argument, u32 open, u32 close, bool numbered) {
+        TokenList* tokens = TokenList.get();
+        ByteBuffer* label = ByteBuffer.create();
+        if (numbered) {
+            label.append(":");
+        }
+        mut bool written = false;
+        if (argument < node.count()) {
+            NodeSpan span = NodeSpan.extent(node.child(argument)!);
+            if (!tokens.is_synthetic(span.low) && Sources.of_token(span.low) == file) {
+                u32 from = tokens.start(span.low);
+                i32 length = (i32)(NodeSpan.end_of(file, span.high) - from);
+                mut bool plain = length > 0 && length <= 24;
+                for (mut i32 i = 0; plain && i < length; i = i + 1) {
+                    plain = file.text[from + (u32)i] != 10 && file.text[from + (u32)i] != 34;
+                }
+                if (plain) {
+                    label.append_slice(file.text + from, length);
+                    written = true;
+                }
+            }
+            if (!written) {
+                label.append("#");
+                label.append_int((i64)(argument));
+            }
+        } else {
+            label.append("?");
+        }
+        u32 offset = numbered ? close : open + 1u;
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("{\"severity\":\"inlay\",\"file\":");
+        out.append_json_string(file.path);
+        out.append(",\"line\":");
+        out.append_int((i64)file.line_of(offset));
+        out.append(",\"column\":");
+        out.append_int((i64)file.column_of(offset));
+        out.append(",\"kind\":");
+        out.append_int((i64)InlayHints.PLACEHOLDER);
+        out.append(",\"label\":");
+        out.append_json_string(label.cstr());
+        out.append(",\"before\":");
+        ByteBuffer* around = ByteBuffer.create();
+        around.append_slice(file.text + open, (i32)(offset - open));
+        out.append_json_string(around.cstr());
+        out.append("}\n");
+        printf("%s", out.cstr());
     }
 
     static unsafe bool named(SourceFile* file, mut u32 start) {
