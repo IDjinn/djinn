@@ -1,0 +1,185 @@
+namespace djinnc;
+
+// The size, alignment and offsets of a type on the target, before any code is generated. CodeGenerator.declare_structs
+// compares them with LLVM's, which decides.
+struct TypeLayout {
+    static u64 round_up(u64 size, u64 alignment) {
+        return (size + alignment - 1) / alignment * alignment;
+    }
+
+    // Of a pointer in Target.data_layout().
+    static u64 pointer_size() {
+        return Target.is_wasm32() ? 4 : 8;
+    }
+
+    static u64 scalar_size(u32 bits) {
+        mut u64 bytes = 1;
+        while (bytes * 8 < (u64)bits && bytes < 16) {
+            bytes = bytes * 2;
+        }
+        return TypeLayout.round_up(((u64)bits + 7) / 8, bytes);
+    }
+
+    // False for a type that has no size of its own: void, a template, a struct that holds itself.
+    public static bool is_sized(SymbolTable* symbols, u32 type) {
+        return TypeLayout.is_sized_within(symbols, type, 64);
+    }
+
+    static unsafe bool is_sized_within(SymbolTable* symbols, u32 type, i32 depth) {
+        if (type == 0 || depth == 0 || type == Types.auto_type()) {
+            return false;
+        }
+        if (Types.is_array(type)) {
+            return TypeLayout.is_sized_within(symbols, Types.element(type), depth - 1);
+        }
+        if (!Types.is_struct(type)) {
+            return Types.is_integer(type) || Types.is_float(type) || Types.is_pointer(type);
+        }
+        StructInfo* info = symbols.struct_at(Types.struct_index(type));
+        if (info.is_template) {
+            return false;
+        }
+        if (info.has_payload) {
+            Node* declaration = info.node!;
+            for (mut i32 v = 0; v < declaration.count(); v = v + 1) {
+                Node* variant = declaration.child(v)!;
+                for (mut i32 p = 0; p < variant.count(); p = p + 1) {
+                    if (!TypeLayout.is_sized_within(symbols, variant.child(p)!.value_type(), depth - 1)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        PointerList* fields = info.fields ?: return false;
+        for (FieldInfo* field in fields.items<FieldInfo>()) {
+            if (!TypeLayout.is_sized_within(symbols, field.type, depth - 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static unsafe u64 size_of(SymbolTable* symbols, u32 type) {
+        if (Types.is_void(type)) {
+            return 0;
+        }
+        if (Types.is_array(type)) {
+            return TypeLayout.size_of(symbols, Types.element(type)) * (u64)Types.value_of(type);
+        }
+        if (Types.is_integer(type) || Types.is_float(type)) {
+            return TypeLayout.scalar_size(Types.bits(type));
+        }
+        if (!Types.is_struct(type)) {
+            return TypeLayout.pointer_size();
+        }
+        StructInfo* info = symbols.struct_at(Types.struct_index(type));
+        if (info.has_payload) {
+            return TypeLayout.union_size(symbols, info);
+        }
+        i32 count = info.fields!.length;
+        u64 size = TypeLayout.round_up(TypeLayout.offset_of(symbols, info, count), TypeLayout.natural_alignment(symbols, type));
+        u32 declared = TypeLayout.declared_alignment(info);
+        return declared == 0 || count == 0 ? size : TypeLayout.round_up(size, (u64)declared);
+    }
+
+    // What [Align] asks for, or 0.
+    public static unsafe u32 declared_alignment(StructInfo* info) {
+        for (AttributeUse* use in Attributes.of(info.node).items<AttributeUse>()) {
+            if ((str)use.name == "Align") {
+                i64 requested = use.int_arg;
+                return requested <= 0 || (requested & (requested - 1)) != 0 ? 0u : (u32)requested;
+            }
+        }
+        return 0;
+    }
+
+    public static unsafe u64 alignment_of(SymbolTable* symbols, u32 type) {
+        u64 natural = TypeLayout.natural_alignment(symbols, type);
+        if (!Types.is_struct(type)) {
+            return natural;
+        }
+        StructInfo* info = symbols.struct_at(Types.struct_index(type));
+        u64 declared = info.has_payload || info.fields!.length == 0 ? 0u : (u64)TypeLayout.declared_alignment(info);
+        return declared > natural ? declared : natural;
+    }
+
+    // Without [Align], which pads a struct but does not move it inside another one.
+    static unsafe u64 natural_alignment(SymbolTable* symbols, u32 type) {
+        if (Types.is_void(type)) {
+            return 1;
+        }
+        if (Types.is_array(type)) {
+            return TypeLayout.natural_alignment(symbols, Types.element(type));
+        }
+        if (!Types.is_struct(type)) {
+            return TypeLayout.size_of(symbols, type);
+        }
+        StructInfo* info = symbols.struct_at(Types.struct_index(type));
+        if (info.has_payload) {
+            return TypeLayout.is_niche(info) ? TypeLayout.pointer_size() : 8;
+        }
+        mut u64 largest = 1;
+        PointerList* fields = info.fields!;
+        for (FieldInfo* field in fields.items<FieldInfo>()) {
+            u64 alignment = TypeLayout.natural_alignment(symbols, field.type);
+            largest = alignment > largest ? alignment : largest;
+        }
+        return largest;
+    }
+
+    // Where the field 'index' starts; the number of fields gives the end of the last one.
+    public static unsafe u64 offset_of(SymbolTable* symbols, StructInfo* info, i32 index) {
+        PointerList* fields = info.fields!;
+        mut u64 offset = 0;
+        for (mut i32 i = 0; i < fields.length && i <= index; i = i + 1) {
+            FieldInfo* field = (FieldInfo*)fields.get(i);
+            offset = TypeLayout.round_up(offset, TypeLayout.natural_alignment(symbols, field.type));
+            if (i < index) {
+                offset = offset + TypeLayout.size_of(symbols, field.type);
+            }
+        }
+        return offset;
+    }
+
+    // The same for the payload of a variant, from where the payload starts.
+    public static unsafe u64 payload_offset(SymbolTable* symbols, Node* variant, i32 index) {
+        mut u64 offset = 0;
+        for (mut i32 i = 0; i < variant.count() && i <= index; i = i + 1) {
+            u32 type = variant.child(i)!.value_type();
+            offset = TypeLayout.round_up(offset, TypeLayout.natural_alignment(symbols, type));
+            if (i < index) {
+                offset = offset + TypeLayout.size_of(symbols, type);
+            }
+        }
+        return offset;
+    }
+
+    // A tag of 32 bits and then the largest payload, in words of 64 bits.
+    static unsafe u64 union_size(SymbolTable* symbols, StructInfo* info) {
+        if (TypeLayout.is_niche(info)) {
+            return TypeLayout.pointer_size();
+        }
+        mut u64 largest = 0;
+        Node* declaration = info.node!;
+        for (mut i32 v = 0; v < declaration.count(); v = v + 1) {
+            Node* variant = declaration.child(v)!;
+            u64 size = TypeLayout.payload_offset(symbols, variant, variant.count());
+            largest = size > largest ? size : largest;
+        }
+        return 8 + TypeLayout.round_up(largest, 8);
+    }
+
+    // An empty variant and one that holds a pointer: null is the empty one, so there is no tag.
+    public static unsafe bool is_niche(StructInfo* info) {
+        Node* declaration = info.node!;
+        if (declaration.count() != 2) {
+            return false;
+        }
+        Node* first = declaration.child(0)!;
+        Node* second = declaration.child(1)!;
+        Node* empty = first.count() == 0 ? first : second;
+        Node* holder = first.count() == 0 ? second : first;
+        return empty.count() == 0 && holder.count() == 1 && Types.is_pointer(holder.child(0)!.value_type());
+    }
+}

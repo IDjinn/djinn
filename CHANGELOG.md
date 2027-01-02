@@ -6,6 +6,7 @@
 
 - `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
   to the kinds of a `TypeInfo` that already had a name.
+- `sizeof` and `alignof` of a struct or a union are constants: `constexpr i32 BYTES = (i32)sizeof(Point);`.
 
 ## [0.15.13] - 2027-01-01
 
