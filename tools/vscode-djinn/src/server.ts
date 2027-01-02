@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions, TransportKind } from "vscode-languageclient/node";
+import { Hints } from "./hints";
 import { offerInstall } from "./setup";
 import * as toolchain from "./toolchain";
 import { ServerInfo } from "./types";
@@ -45,7 +46,8 @@ export class ServerClient {
 
   constructor(
     private readonly context: vscode.ExtensionContext,
-    private readonly output: vscode.OutputChannel
+    private readonly output: vscode.OutputChannel,
+    private readonly hints: Hints
   ) {}
 
   get running(): boolean {
@@ -62,6 +64,10 @@ export class ServerClient {
       ],
       initializationOptions: initializationOptions(),
       outputChannel: this.output,
+      middleware: {
+        provideInlayHints: (document, viewPort, token, next) =>
+          this.hints.provide(document, token, (range) => next(document, range, token)),
+      },
       synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher("**/*.{djinn,proj}") },
     };
     this.client = new LanguageClient("djinn", "Djinn Language Server", serverOptions, clientOptions);
@@ -80,6 +86,7 @@ export class ServerClient {
     const current = this.client;
     if (current) {
       this.client = undefined;
+      this.hints.clear();
       await current.stop().catch(() => undefined);
     }
   }

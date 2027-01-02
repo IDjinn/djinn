@@ -9,6 +9,18 @@ struct FixEdit {
     ptr<i8> text;
 }
 
+// The edits of one file.
+struct FixFile {
+    Unit* unit;
+    PointerList* edits;
+}
+
+// A name a rename of this run gives, and the one it replaces.
+struct FixName {
+    ptr<i8> old;
+    ptr<i8> wanted;
+}
+
 struct FixAllScope {
     const i32 FILE = 0;
     const i32 FOLDER = 1;
@@ -18,16 +30,23 @@ struct FixAllScope {
 unsafe static mut i32 fix_all_request = 0;
 
 struct FixAll {
-    // Takes the edits of one fix, all of them or none.
-    static unsafe void take(PointerList* taken, PointerList* edits) {
+    static unsafe bool overlaps(PointerList* taken, PointerList* edits) {
         for (mut i32 i = 0; i < edits.length; i = i + 1) {
             FixEdit* edit = (FixEdit*)edits.get(i);
             for (mut i32 k = 0; k < taken.length; k = k + 1) {
                 FixEdit* other = (FixEdit*)taken.get(k);
                 if (edit.from == other.from || (edit.from < other.to && other.from < edit.to)) {
-                    return;
+                    return true;
                 }
             }
+        }
+        return false;
+    }
+
+    // Takes the edits of one fix, all of them or none.
+    static unsafe void take(PointerList* taken, PointerList* edits) {
+        if (FixAll.overlaps(taken, edits)) {
+            return;
         }
         for (mut i32 i = 0; i < edits.length; i = i + 1) {
             taken.push(edits.get(i));
@@ -40,10 +59,117 @@ struct FixAll {
         edits.push((ptr)edit);
     }
 
+    static unsafe bool fixable(Unit* u) {
+        return u.analyzed && !u.declarations && (!u.library || u.open);
+    }
+
+    // The 'switch' of a comparison chain is written by the server, not sent with the diagnostic.
+    static unsafe void take_switches(PointerList* taken, Unit* u) {
+        for (mut i32 i = 0; u.diags != null && i < u.diags.length; i = i + 1) {
+            CDiag* diag = (CDiag*)u.diags.get(i);
+            if (!Strings.same(diag.code, "E6026")) {
+                continue;
+            }
+            i32 offset = Publisher.offset_of(u, diag.line, diag.column);
+            mut i32 end = 0;
+            ptr<i8> text = SwitchFix.at(u, offset, &end);
+            if (text != null) {
+                PointerList* edits = PointerList.create();
+                FixAll.add(edits, offset, end, text);
+                FixAll.take(taken, edits);
+            }
+        }
+    }
+
+    static unsafe PointerList* edits_for(PointerList* files, Unit* unit) {
+        for (mut i32 i = 0; i < files.length; i = i + 1) {
+            FixFile* file = (FixFile*)files.get(i);
+            if (file.unit == unit) {
+                return file.edits;
+            }
+        }
+        FixFile* file = (FixFile*)Memory.zalloc(sizeof(FixFile));
+        file.unit = unit;
+        file.edits = PointerList.create();
+        files.push((ptr)file);
+        return file.edits;
+    }
+
+    // Whether the rename keeps names apart: nothing in the files it edits is called 'wanted' yet, and no other name of
+    // this run becomes it.
+    static unsafe bool free_name(PointerList* names, PointerList* hits, ptr<i8> old, ptr<i8> wanted) {
+        for (mut i32 i = 0; i < names.length; i = i + 1) {
+            FixName* name = (FixName*)names.get(i);
+            if (Strings.same(name.wanted, wanted) && !Strings.same(name.old, old)) {
+                return false;
+            }
+        }
+        i32 length = strlen(wanted);
+        for (mut i32 h = 0; h < hits.length; h = h + 1) {
+            Unit* unit = ((RefHit*)hits.get(h)).unit;
+            for (mut i32 c = 0; c < unit.code_count; c = c + 1) {
+                i32 token = unit.code[c];
+                i32 from = unit.tstart[token];
+                i32 to = from + length;
+                if (to <= unit.length && Strings.equals(unit.text + from, length, wanted)
+                    && (from == 0 || !Strings.is_ident_part((char)unit.text[from - 1]))
+                    && (to == unit.length || !Strings.is_ident_part((char)unit.text[to]))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // `naming` is fixed by renames, which reach every file that uses the name, one outside the scope included.
+    static unsafe void take_renames(PointerList* files, PointerList* names, Unit* u) {
+        if (!FixAll.fixable(u)) {
+            return;
+        }
+        PointerList* items = LintRules.collect(u);
+        for (mut i32 i = 0; i < items.length; i = i + 1) {
+            LintItem* item = (LintItem*)items.get(i);
+            if (!Strings.same(item.id, "naming")) {
+                continue;
+            }
+            i32 from = 0;
+            i32 to = 0;
+            Sym* sym = Navigation.symbol_at(u, u.tstart[item.token], &from, &to);
+            ptr<i8> wanted = sym == null ? (ptr<i8>)0 : NamingRule.suggested(u, sym);
+            if (wanted == null) {
+                continue;
+            }
+            PointerList* hits = Navigation.rename_hits(u, u.tstart[item.token], wanted);
+            if (hits == null || !FixAll.free_name(names, hits, sym.name, wanted)) {
+                continue;
+            }
+            PointerList* parts = PointerList.create();
+            for (mut i32 h = 0; h < hits.length; h = h + 1) {
+                RefHit* hit = (RefHit*)hits.get(h);
+                FixAll.add(FixAll.edits_for(parts, hit.unit), hit.from, hit.to, wanted);
+            }
+            mut bool clear = true;
+            for (mut i32 p = 0; p < parts.length; p = p + 1) {
+                FixFile* part = (FixFile*)parts.get(p);
+                clear = clear && !FixAll.overlaps(FixAll.edits_for(files, part.unit), part.edits);
+            }
+            if (!clear) {
+                continue;
+            }
+            for (mut i32 p = 0; p < parts.length; p = p + 1) {
+                FixFile* part = (FixFile*)parts.get(p);
+                FixAll.take(FixAll.edits_for(files, part.unit), part.edits);
+            }
+            FixName* name = (FixName*)Memory.zalloc(sizeof(FixName));
+            *name = { .old = sym.name, .wanted = wanted };
+            names.push((ptr)name);
+        }
+    }
+
     // The edits that fix every 'code' of one file: the fixes of the rules and the ones the compiler sent.
     static unsafe PointerList* edits_of(Unit* u, ptr<i8> code) {
         PointerList* taken = PointerList.create();
-        if (!u.analyzed || u.declarations || (u.library && !u.open)) {
+        if (!FixAll.fixable(u)) {
             return taken;
         }
         PointerList* items = LintRules.collect(u);
@@ -71,6 +197,9 @@ struct FixAll {
                 FixAll.add(edits, Publisher.offset_of(u, edit.line, edit.column), Publisher.offset_of(u, edit.end_line, edit.end_column), edit.text);
             }
             FixAll.take(taken, edits);
+        }
+        if (Strings.same(code, "E6026")) {
+            FixAll.take_switches(taken, u);
         }
         return taken;
     }
@@ -107,11 +236,19 @@ struct FixAll {
                 continue;
             }
             seen.push((ptr)code);
-            PointerList* edits = FixAll.edits_of(u, code);
-            if (edits.length == 0) {
+            mut i32 found = 0;
+            if (Strings.same(code, "naming")) {
+                PointerList* files = PointerList.create();
+                PointerList* names = PointerList.create();
+                FixAll.take_renames(files, names, u);
+                found = names.length;
+            } else {
+                found = FixAll.edits_of(u, code).length;
+            }
+            if (found == 0) {
                 continue;
             }
-            if (edits.length > 1) {
+            if (found > 1) {
                 FixAll.append_action(out, count, u, code, "this file", FixAllScope.FILE);
             }
             FixAll.append_action(out, count, u, code, "this folder", FixAllScope.FOLDER);
@@ -162,7 +299,8 @@ struct FixAll {
         label.append(code);
         out.append_json_string(label.cstr());
         out.append(",\"edit\":{\"changes\":{");
-        mut i32 files = 0;
+        PointerList* files = PointerList.create();
+        PointerList* names = PointerList.create();
         for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
             Unit* unit = (Unit*)ws.units.get(i);
             if (scope == FixAllScope.FILE && unit != current) {
@@ -174,23 +312,34 @@ struct FixAll {
                     continue;
                 }
             }
-            PointerList* edits = FixAll.edits_of(unit, code);
-            if (edits.length == 0) {
+            if (Strings.same(code, "naming")) {
+                FixAll.take_renames(files, names, unit);
                 continue;
             }
-            if (files > 0) {
+            PointerList* edits = FixAll.edits_of(unit, code);
+            if (edits.length > 0) {
+                FixAll.take(FixAll.edits_for(files, unit), edits);
+            }
+        }
+        mut i32 written = 0;
+        for (mut i32 i = 0; i < files.length; i = i + 1) {
+            FixFile* file = (FixFile*)files.get(i);
+            if (file.edits.length == 0) {
+                continue;
+            }
+            if (written > 0) {
                 out.append(",");
             }
-            files = files + 1;
-            out.append_json_string(unit.uri);
+            written = written + 1;
+            out.append_json_string(file.unit.uri);
             out.append(":[");
-            for (mut i32 e = 0; e < edits.length; e = e + 1) {
-                FixEdit* edit = (FixEdit*)edits.get(e);
+            for (mut i32 e = 0; e < file.edits.length; e = e + 1) {
+                FixEdit* edit = (FixEdit*)file.edits.get(e);
                 if (e > 0) {
                     out.append(",");
                 }
                 out.append("{\"range\":");
-                Lsp.range(out, unit, edit.from, edit.to);
+                Lsp.range(out, file.unit, edit.from, edit.to);
                 out.append(",\"newText\":");
                 out.append_json_string(edit.text);
                 out.append("}");
@@ -198,7 +347,7 @@ struct FixAll {
             out.append("]");
         }
         out.append("}}}}");
-        if (files > 0) {
+        if (written > 0) {
             Rpc.emit(out);
         }
     }
