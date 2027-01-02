@@ -4,14 +4,27 @@
 
 ### Added
 
+- `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
+  to the kinds of a `TypeInfo` that already had a name.
+
+## [0.15.13] - 2027-01-01
+
+### Added
+
+- `task` without type arguments is `task<void>`.
+- `this` as a return type: `public this append_char(char c) { ... }` gives the receiver back, to chain calls. Every
+  `return` is `return this;` and the last one is not written (`E2017` otherwise).
+- The editor shows, in faded text, the type of an `auto` variable, the names of the parameters of a call and the
+  `return this;` of a method (`djinnc --check --inlay-hints`, `textDocument/inlayHint` in the language server).
+- Hint `E6038`: a mask of a bitwise operator written in decimal, with a fix to hexadecimal or binary. Hint `E6039`:
+  the limit of a number type written as a number, with a fix to `i64.MAX_VALUE` and the like.
+- VS Code: escapes (`\n`, `\t`, ...) in strings and characters are purple.
 - Hint `E6037`: a struct of integer constants numbered `0, 1, 2...` is better an `enum`. The quick fix declares it,
   moves the methods into an `impl` and gives the enum type to the parameters they compare with the constants; other
   uses of the constants as integers then need a cast.
 - An undeclared type or function that another namespace declares (`string_builder` without `import std::text;`) says
   which one, with a quick fix that adds the `import`.
 - The `naming` hint of the language server has a quick fix: it renames to the suggested name in every file that uses it.
-- `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
-  to the kinds of a `TypeInfo` that already had a name.
 - `std::sys` `TaskGroup`: starts tasks that run at the same time, waits for all (`wait_all`, with a time limit too), limits how
   many run (`limit`, `slot`), cancels them (`cancel`, `Task.cancelled()`) and reports failures (#292).
 - `HttpServer.stop(Duration grace)`, `open_connections()` and the option `max_connections` (1024). `run()` now returns only
@@ -41,6 +54,9 @@
 
 ### Changed
 
+- **Breaking:** a line break inside the quotes of a `"..."` or `$"..."` literal is an error (`E1005`) instead of the
+  hint `E6031`. The quick fixes write `\n`, keeping the text, or join the lines. `"""` literals are unchanged. Sources
+  of libraries already built are not checked.
 - `SecureMemory` is written in Djinn with `compiler_barrier` and `value_barrier`; the runtime has no `secure.c` any more (#291).
 
 ### Performance

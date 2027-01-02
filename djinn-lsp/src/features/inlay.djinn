@@ -1,0 +1,125 @@
+namespace djinnc;
+
+// The text an editor writes in faded letters between the words of the code: the compiler says where and what
+// ('--inlay-hints'), and this keeps the last answer for each file.
+struct Inlay {
+    i32 line;
+    i32 column;
+    i32 kind;
+    ptr<i8> label;
+    // the code that ends at the hint, and the one that starts there: a buffer that no longer has it drops the hint
+    ptr<i8> before;
+    ptr<i8> after;
+}
+
+unsafe static mut i32 inlay_refreshes = 0;
+
+struct Inlays {
+    static unsafe ptr<i8> kept(JsonValue* value, ptr<i8> key) {
+        ptr<i8> text = value.field_string(key);
+        return text == null ? (ptr<i8>)null : Strings.duplicate(text, strlen(text));
+    }
+
+    // One '"severity":"inlay"' line of a check, held aside until the whole report was read.
+    static unsafe void receive(Unit* unit, JsonValue* value) {
+        ptr saved = process_arena;
+        if (unit.incoming_arena == null) {
+            unit.incoming_arena = Arena.create(4096);
+        }
+        process_arena = (ptr)unit.incoming_arena;
+        if (unit.incoming == null) {
+            unit.incoming = PointerList.create();
+        }
+        ptr<i8> label = Inlays.kept(value, "label");
+        if (label != null) {
+            Inlay* hint = (Inlay*)Memory.zalloc(sizeof(Inlay));
+            hint.line = (i32)value.field_int("line", 1);
+            hint.column = (i32)value.field_int("column", 1);
+            hint.kind = (i32)value.field_int("kind", 0);
+            hint.label = label;
+            hint.before = Inlays.kept(value, "before");
+            hint.after = Inlays.kept(value, "after");
+            unit.incoming.push((ptr)hint);
+        }
+        process_arena = saved;
+    }
+
+    static unsafe void discard(Arena* arena) {
+        if (arena != null) {
+            arena.destroy();
+            __djinn_free((ptr)arena);
+        }
+    }
+
+    // Puts what the check said about 'unit' in place. A check that failed without saying anything about hints keeps
+    // the old ones: those whose code changed are left out when they are asked for.
+    static unsafe bool commit(Unit* unit) {
+        mut bool failed = false;
+        if (unit.diags != null) {
+            for (mut i32 i = 0; i < unit.diags.length; i = i + 1) {
+                CDiag* diag = (CDiag*)unit.diags.get(i);
+                failed = failed || diag.severity == 1;
+            }
+        }
+        if (unit.incoming == null && (failed || unit.inlays == null)) {
+            return false;
+        }
+        Inlays.discard(unit.inlay_arena);
+        unit.inlays = unit.incoming;
+        unit.inlay_arena = unit.incoming_arena;
+        unit.incoming = (PointerList*)0;
+        unit.incoming_arena = (Arena*)0;
+        return true;
+    }
+
+    static unsafe bool matches(Unit* u, i32 offset, Inlay* hint) {
+        if (hint.before != null) {
+            i32 length = strlen(hint.before);
+            return offset >= length && Strings.starts_with(u.text, offset - length, u.length, hint.before);
+        }
+        return hint.after != null && Strings.starts_with(u.text, offset, u.length, hint.after);
+    }
+
+    static unsafe ByteBuffer* respond(Unit* u, JsonValue* params) {
+        mut i32 first = 0;
+        mut i32 last = 2147483647;
+        JsonValue* range = params.get("range");
+        if (range != null && range.get("start") != null && range.get("end") != null) {
+            first = (i32)range.get("start").field_int("line", 0);
+            last = (i32)range.get("end").field_int("line", 0);
+        }
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("[");
+        mut bool written = false;
+        for (mut i32 i = 0; u.inlays != null && i < u.inlays.length; i = i + 1) {
+            Inlay* hint = (Inlay*)u.inlays.get(i);
+            i32 offset = Publisher.offset_of(u, hint.line, hint.column);
+            i32 line = u.line_of(offset);
+            if (line < first || line > last || !Inlays.matches(u, offset, hint)) {
+                continue;
+            }
+            out.append(written ? ",{\"position\":" : "{\"position\":");
+            written = true;
+            Lsp.position(out, u, offset);
+            out.append(",\"label\":");
+            out.append_json_string(hint.label);
+            if (hint.kind == 1 || hint.kind == 2) {
+                out.append(",\"kind\":");
+                out.append_int((i64)hint.kind);
+            }
+            out.append(hint.kind == 2 ? ",\"paddingRight\":true}" : hint.kind == 3 ? ",\"paddingLeft\":true}" : "}");
+        }
+        out.append("]");
+        return out;
+    }
+
+    // Asks the editor to fetch the hints again; its answer is not read.
+    static unsafe void refresh() {
+        inlay_refreshes = inlay_refreshes + 1;
+        ByteBuffer* body = ByteBuffer.create();
+        body.append("{\"jsonrpc\":\"2.0\",\"id\":\"djinn-inlay-");
+        body.append_int((i64)inlay_refreshes);
+        body.append("\",\"method\":\"workspace/inlayHint/refresh\"}");
+        Rpc.emit(body);
+    }
+}

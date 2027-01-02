@@ -101,8 +101,7 @@ i32 main() {
         sum = sum + big.d - big.a + (try checked(i) ?: 1) + (i64)(widen((i128)i) % 1000);
         sum = sum % 1000000007;
     }
-    printf("%lld
-", sum);
+    printf("%lld\n", sum);
     return 0;
 }
 SOURCE

@@ -10,6 +10,8 @@ struct Lexer {
     AtomTable* atoms;
     ByteBuffer* scratch;
     i32 interpolation_braces;
+    // the line breaks inside quotes reported so far: errors that leave the tokens whole
+    i32 line_breaks;
 
     public static unsafe Lexer* create(SourceFile* file, TokenList* tokens, Diagnostics* diagnostics) {
         Lexer* lexer = (Lexer*)Memory.zalloc(sizeof(Lexer));
@@ -316,6 +318,7 @@ struct Lexer {
         }
         this.advance();
         mut bool interpolated = false;
+        mut IdList*? breaks = null;
         while (this.pos < this.length && !this.at_string_end(is_block)) {
             if (!is_block && this.peek(0) == '\\') {
                 this.read_string_escape(value);
@@ -363,10 +366,18 @@ struct Lexer {
                 this.advance();
                 this.read_interpolated_expression(start);
             } else {
+                if (!is_block && this.peek(0) == '\n') {
+                    IdList* found = breaks ?? IdList.create();
+                    found.push((u32)this.pos);
+                    breaks = found;
+                }
                 value.append_char(this.advance());
             }
         }
 
+        if (breaks != null) {
+            this.line_break_error(start, breaks);
+        }
         if (this.at_string_end(is_block)) {
             this.advance();
             if (is_block) {
@@ -385,6 +396,40 @@ struct Lexer {
         } else {
             this.emit_string(value, start);
         }
+    }
+
+    // Only a '"""' literal goes over several lines. 'breaks' are the offsets of the line feeds between the quotes.
+    unsafe void line_break_error(i32 start, IdList* breaks) {
+        SourceFile* file = this.file;
+        if (file.is_dependency) {
+            return;
+        }
+        i32 count = breaks.length;
+        mut u32 from = breaks.get(0);
+        if (from > 0u && (char)this.source[from - 1u] == '\r') {
+            from = from - 1u;
+        }
+        u32 to = breaks.get(count - 1) + 1u;
+        ByteBuffer* written = ByteBuffer.create();
+        ByteBuffer* joined = ByteBuffer.create();
+        mut i32 next = 0;
+        for (mut u32 i = from; i < to; i = i + 1u) {
+            if (next < count && i == breaks.get(next)) {
+                written.append("\\n");
+                next = next + 1;
+            } else if (!((char)this.source[i] == '\r' && i + 1u < to && (char)this.source[i + 1u] == '\n')) {
+                written.append_slice(this.source + i, 1);
+                joined.append_slice(this.source + i, 1);
+            }
+        }
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        fixes.add("Write the line break as '\\n'", true, file, from, to, written.cstr());
+        fixes.add("Join the lines, without the line break", false, file, from, to, joined.cstr());
+        Diagnostics* diagnostics = this.diagnostics;
+        this.line_breaks = this.line_breaks + 1;
+        diagnostics.offer_fixes(fixes);
+        diagnostics.error(DiagnosticErrors.LINE_BREAK_IN_STRING, (i32)file.line_of((u32)start), (i32)file.column_of((u32)start),
+            "a string cannot have a line break inside its quotes: write '\\n', or use a '\"\"\"' literal");
     }
 
     void read_interpolated_expression(i32 start) {

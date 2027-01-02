@@ -1,0 +1,140 @@
+namespace djinnc;
+
+// Hints about an integer written in decimal that reads better another way.
+// H6038: a mask of bitwise operators, which hexadecimal or binary shows bit by bit.
+// H6039: the largest or smallest value of a number type, which has a name.
+struct LintLiterals {
+    // a smaller mask is read as it is
+    const u64 SMALLEST_MASK = 256;
+    const u64 LARGEST_BINARY_MASK = 0xFFFF;
+
+    static unsafe void integer(LintWarnings* lint, Node* node, Node* parent) {
+        if (node.value_type() == 0 || !LintWarnings.reported(node)) {
+            return;
+        }
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(node.token);
+        u32 start = tokens.start(node.token);
+        u32 end = NodeSpan.end_of(file, node.token);
+        if (start + 1u >= file.length || end <= start || !Strings.is_digit((char)file.text[start])) {
+            return;
+        }
+        // '0x', '0b' and '0o' are not decimal
+        if ((char)file.text[start] == '0' && !Strings.is_digit((char)file.text[start + 1u]) && end > start + 1u
+            && ((char)file.text[start + 1u] == 'x' || (char)file.text[start + 1u] == 'X' || (char)file.text[start + 1u] == 'b' || (char)file.text[start + 1u] == 'B')) {
+            return;
+        }
+        if (LintLiterals.named(lint, node, parent, file, start, end)) {
+            return;
+        }
+        if (LintLiterals.is_bitwise(parent)) {
+            LintLiterals.mask(lint, node, file, start, end);
+        }
+    }
+
+    static bool is_bitwise(Node* parent) {
+        if (parent.kind() == NodeKind::UNARY) {
+            return parent.op_kind() == TokenKind::TILDE;
+        }
+        return parent.kind() == NodeKind::BINARY
+            && (parent.op_kind() == TokenKind::AMPERSAND || parent.op_kind() == TokenKind::PIPE || parent.op_kind() == TokenKind::CARET);
+    }
+
+    static unsafe void mask(LintWarnings* lint, Node* node, SourceFile* file, u32 start, u32 end) {
+        u64 bits = (u64)node.int_value();
+        if (bits < LintLiterals.SMALLEST_MASK) {
+            return;
+        }
+        // the suffix stays: it says the type
+        mut u32 digits = start;
+        while (digits < end && (Strings.is_digit((char)file.text[digits]) || (char)file.text[digits] == '_' || (char)file.text[digits] == '\'')) {
+            digits = digits + 1u;
+        }
+        ByteBuffer* hexadecimal = LintLiterals.written(bits, 4, "0x", file, digits, end);
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        fixes.add("Write the mask in hexadecimal", true, file, start, end, hexadecimal.cstr());
+        if (bits <= LintLiterals.LARGEST_BINARY_MASK) {
+            ByteBuffer* binary = LintLiterals.written(bits, 1, "0b", file, digits, end);
+            fixes.add("Write the mask in binary", false, file, start, end, binary.cstr());
+        }
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("if this is a mask, hexadecimal or binary shows its bits: ");
+        message.append(hexadecimal.cstr());
+        lint.report_fix(node, DiagnosticWarnings.MASK_IN_DECIMAL, message.view(), fixes);
+    }
+
+    static unsafe ByteBuffer* written(u64 bits, u32 width, str prefix, SourceFile* file, u32 suffix, u32 end) {
+        ByteBuffer* text = ByteBuffer.create();
+        text.append(prefix);
+        mut u32 shift = 64u - width;
+        while (shift > 0u && (bits >> (u64)shift) == 0u) {
+            shift = shift - width;
+        }
+        while (true) {
+            u64 digit = (bits >> (u64)shift) & ((1u << width) - 1u);
+            text.append_char((char)("0123456789ABCDEF"[(i32)digit]));
+            if (shift == 0u) {
+                break;
+            }
+            shift = shift - width;
+        }
+        text.append_slice(file.text + suffix, (i32)(end - suffix));
+        return text;
+    }
+
+    // '2147483647' is 'i32.MAX_VALUE', when the program has that constant.
+    static unsafe bool named(LintWarnings* lint, Node* node, Node* parent, SourceFile* file, u32 start, u32 end) {
+        u32 type = node.value_type();
+        u64 bits = (u64)node.int_value();
+        mut str name = "";
+        mut str constant = "MAX_VALUE";
+        mut u32 from = start;
+        bool negated = parent.kind() == NodeKind::UNARY && parent.op_kind() == TokenKind::MINUS;
+        if (type == Types.integer(32, true)) {
+            if (negated && bits == 2147483648u) {
+                constant = "MIN_VALUE";
+                name = "i32";
+            } else if (bits == 2147483647u) {
+                name = "i32";
+            }
+        } else if (type == Types.integer(64, true)) {
+            if (bits == 9223372036854775807u) {
+                name = "i64";
+            } else if (negated && bits == 9223372036854775808u) {
+                constant = "MIN_VALUE";
+                name = "i64";
+            }
+        } else if (type == Types.integer(32, false) && bits == 4294967295u) {
+            name = "u32";
+        } else if (type == Types.integer(64, false) && bits == 18446744073709551615u) {
+            name = "u64";
+        }
+        if (name.length == 0 || !LintLiterals.has_constant(lint, type, constant)) {
+            return false;
+        }
+        if (constant == "MIN_VALUE") {
+            while (from > 0u && (char)file.text[from - 1u] != '-') {
+                from = from - 1u;
+            }
+            from = from - 1u;
+        }
+        ByteBuffer* text = ByteBuffer.create();
+        text.append(name);
+        text.append(".");
+        text.append(constant);
+        DiagnosticFixes* fixes = DiagnosticFixes.create();
+        fixes.add("Use the named constant", true, file, from, end, text.cstr());
+        ByteBuffer* message = ByteBuffer.create();
+        message.append("this is ");
+        message.append(text.cstr());
+        message.append(": the name says what the number is");
+        lint.report_fix(node, DiagnosticWarnings.NAMED_CONSTANT_SUGGESTED, message.view(), fixes);
+        return true;
+    }
+
+    static unsafe bool has_constant(LintWarnings* lint, u32 type, str constant) {
+        SymbolTable* symbols = lint.symbols;
+        StructInfo* info = symbols.primitive_owner(type);
+        return symbols.find_constant(info, Ast.intern_base_name(constant.data, (i32)constant.length)) != null;
+    }
+}
