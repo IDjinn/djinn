@@ -115,7 +115,7 @@ Implemented in `djinnc/src/semantic/` (`symbols/ownership.djinn`, `symbols/borro
   null for the heap), `shared<T>` (atomic refcount), plus `arena`, `pool` and `allocator`, whose `create<T>(value)` gives an
   `owner<T>`. `Alignment` is a `u64` that holds only powers of two. `owner` and `allocator.create` allocate above 16 bytes of
   alignment with `__djinn_malloc_aligned`, which only `__djinn_free_aligned` frees: change both sides together.
-  `delete p` (feature `delete-statement`, `Intrinsic.DELETE`) makes the same choice as `new` (`allocate_aligned`,
+  `delete p` (feature `delete-statement`, `Intrinsic::DELETE`) makes the same choice as `new` (`allocate_aligned`,
   `free_aligned`). `BorrowFlow` reads the bodies of a library's generics for what they lend, so `std.djlib` and the std from
   source get the same errors.
 
@@ -254,6 +254,11 @@ output: list first, explain only the problem you are about to fix (see `djinn-ls
   `namespace djinnc;`, one type per file. Big types (`Parser`, `CodeGenerator`, `TypeChecker`, `SemanticAnalyzer`) are
   split by topic with `impl` blocks: the struct lives in e.g. `codegen/code_generator.djinn` and each method group in its
   own `code_generator_*.djinn` (impl files must be named after the struct file so they sort after it).
+- A closed list of alternatives is an `enum`, never numbers (`SymbolKind`, `Intrinsic`, `ConstState`, `OutputKind`); bit
+  masks, limits and indexes used in arithmetic stay `const`. What `Node.op()` holds depends on the kind of the node: read
+  and write it through the accessors of `ast/node/node_forms.djinn` (`if_form`, `error_arm`, `is_union`, ...). An `enum`
+  still converts to an integer without an error, so type the variable that holds it. Bytes are compared with character
+  literals (`(char)text[i] == ':'`).
 - `driver/` holds options, project (`djinn.proj`), library (`.djlib`), linker, JIT, tiering, watch mode.
 - `runtime/`: C runtime (scheduler, threads, coroutines, io, sockets, filesystem, diagnostics, int128). `--runtime-lib`
   links the prebuilt one instead of compiling the sources each time.
