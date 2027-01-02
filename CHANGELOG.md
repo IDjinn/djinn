@@ -7,6 +7,8 @@
 - The VS Code extension checks, completes, explains and formats `djinn.proj`.
 - The editor writes inside each `{}` of a format which argument it takes (`?` when there is none).
 - "Fix all in this file / folder / project" for the conversion to `switch` and the renames of the naming rule.
+- `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
+  to the kinds of a `TypeInfo` that already had a name.
 
 ### Changed
 
