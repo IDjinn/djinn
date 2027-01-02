@@ -160,6 +160,7 @@ explained in the docs page "Optimization & Build Flags" (`docs/content/docs/adva
 | `--no-async-elision` | Keep every `async` function a coroutine. By default an async function that can never suspend is compiled as a plain function and reported with warning `E6004` (see "Async / Await" in the documentation). |
 | `--emit-ast` | Print the AST (with `<line:col>`) to stdout and stop. |
 | `--version` | Print the compiler version. |
+| `--inlay-hints` | With `--check --diagnostics-format=json`, also print one `"severity":"inlay"` object per line for each hint an editor shows inline: the type of an `auto` variable, the names of the parameters of a call and the `return this;` of a method that returns `this`. |
 | `--diagnostics-format=text\|json` | `text` (default) prints `file:line:column: error[E0000]: message`, then the source line with the reported span underlined (`^~~~`). `json` prints one object per line, with `end_column`, without the source line, and, for a warning that has quick fixes, `fixes` (`title`, `preferred`, `edits` with `line`, `column`, `end_line`, `end_column`, the replaced text `old` and the new `text`). |
 
 `--emit-ir`, `--emit-asm` and `--emit-ast` are view modes: they show only the files given as inputs. The runtime (`runtime/core/`) and the std loaded by `--std` are dependencies, so their functions are not emitted (only declarations when referenced) and their declarations are not dumped; pass a std file as an input to see it. `--keep-ir`, `--no-link` and linked builds keep everything.

@@ -2,8 +2,18 @@
 
 ## [Unreleased]
 
+## [0.15.13] - 2027-01-01
+
 ### Added
 
+- `task` without type arguments is `task<void>`.
+- `this` as a return type: `public this append_char(char c) { ... }` gives the receiver back, to chain calls. Every
+  `return` is `return this;` and the last one is not written (`E2017` otherwise).
+- The editor shows, in faded text, the type of an `auto` variable, the names of the parameters of a call and the
+  `return this;` of a method (`djinnc --check --inlay-hints`, `textDocument/inlayHint` in the language server).
+- Hint `E6038`: a mask of a bitwise operator written in decimal, with a fix to hexadecimal or binary. Hint `E6039`:
+  the limit of a number type written as a number, with a fix to `i64.MAX_VALUE` and the like.
+- VS Code: escapes (`\n`, `\t`, ...) in strings and characters are purple.
 - Hint `E6037`: a struct of integer constants numbered `0, 1, 2...` is better an `enum`. The quick fix declares it,
   moves the methods into an `impl` and gives the enum type to the parameters they compare with the constants; other
   uses of the constants as integers then need a cast.
@@ -39,6 +49,9 @@
 
 ### Changed
 
+- **Breaking:** a line break inside the quotes of a `"..."` or `$"..."` literal is an error (`E1005`) instead of the
+  hint `E6031`. The quick fixes write `\n`, keeping the text, or join the lines. `"""` literals are unchanged. Sources
+  of libraries already built are not checked.
 - `SecureMemory` is written in Djinn with `compiler_barrier` and `value_barrier`; the runtime has no `secure.c` any more (#291).
 
 ### Performance

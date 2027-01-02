@@ -48,6 +48,7 @@ unsafe static mut i32 check_counter = 0;
 // the compiler last asked for its version, and whether it has language versions
 unsafe static mut ptr<i8> versioned_compiler = null;
 unsafe static mut bool compiler_has_language = false;
+unsafe static mut bool compiler_has_inlays = false;
 
 struct Check {
     static unsafe ptr<i8> temp_directory() {
@@ -246,31 +247,37 @@ struct Check {
         return process;
     }
 
-    // Whether the output of --version names djinnc 0.8 or newer, the first with --lang: an older one stops at an
-    // option it does not know.
-    static unsafe bool names_language_compiler(ptr<i8> text, i32 length) {
+    // Whether the output of --version names this version of djinnc or a newer one: an older one stops at an option it
+    // does not know.
+    static unsafe bool is_at_least(ptr<i8> text, i32 length, i32 major, i32 minor, i32 patch) {
         if (length < 10 || !Strings.starts_with(text, 0, length, "djinnc ")) {
             return false;
         }
-        mut i32 major = 0;
         mut i32 at = 7;
-        while (at < length && text[at] >= 48 && text[at] <= 57 && major < 1000) {
-            major = major * 10 + (i32)(text[at] - 48);
+        arr<i32> wanted = [major, minor, patch];
+        for (mut i32 part = 0; part < 3; part = part + 1) {
+            mut i32 number = 0;
+            mut bool digits = false;
+            while (at < length && text[at] >= 48 && text[at] <= 57 && number < 100000) {
+                number = number * 10 + (i32)(text[at] - 48);
+                digits = true;
+                at = at + 1;
+            }
+            if (!digits) {
+                return false;
+            }
+            if (number != wanted[part]) {
+                return number > wanted[part];
+            }
+            if (part < 2 && (at >= length || text[at] != 46)) {
+                return false;
+            }
             at = at + 1;
         }
-        if (at >= length || text[at] != 46) {
-            return false;
-        }
-        at = at + 1;
-        mut i32 minor = 0;
-        while (at < length && text[at] >= 48 && text[at] <= 57 && minor < 1000) {
-            minor = minor * 10 + (i32)(text[at] - 48);
-            at = at + 1;
-        }
-        return major > 0 || minor >= 8;
+        return true;
     }
 
-    // Sets compiler_has_language for the configured compiler, asking each one once. False when it did not answer.
+    // Sets what the configured compiler can be asked for, asking each one once. False when it did not answer.
     static unsafe bool probe_language(ptr<i8> compiler) {
         if (versioned_compiler != null && Strings.same(versioned_compiler, compiler)) {
             return true;
@@ -281,7 +288,10 @@ struct Check {
         mut bool completed = false;
         ptr process = Check.execute(command.cstr(), &completed);
         if (completed) {
-            compiler_has_language = Check.names_language_compiler(__djinn_process_stdout_data(process), __djinn_process_stdout_length(process));
+            ptr<i8> version = __djinn_process_stdout_data(process);
+            i32 length = __djinn_process_stdout_length(process);
+            compiler_has_language = Check.is_at_least(version, length, 0, 8, 0);
+            compiler_has_inlays = Check.is_at_least(version, length, 0, 15, 13);
             // kept for the life of the server, so not in the arena of the request
             ptr saved = Heap.enter_persistent();
             versioned_compiler = Strings.duplicate(compiler, strlen(compiler));
@@ -314,7 +324,7 @@ struct Check {
         if (project != null && !Check.libraries_built(project)) {
             return true;
         }
-        if (project != null && project.declares_language() && !Check.probe_language(ws.compiler)) {
+        if (!Check.probe_language(ws.compiler) && project != null && project.declares_language()) {
             return false;
         }
         mut bool use_std = false;
@@ -341,7 +351,11 @@ struct Check {
             command.append_char((char)(32));
             Check.quote(command, argument);
         }
-        command.append(" --check --diagnostics-format=json --runtime-dir ");
+        command.append(" --check --diagnostics-format=json");
+        if (compiler_has_inlays) {
+            command.append(" --inlay-hints");
+        }
+        command.append(" --runtime-dir ");
         Check.quote(command, ws.runtime_dir);
         if (use_std) {
             command.append(" --std");
@@ -460,6 +474,13 @@ struct Check {
         if (web != null) {
             Check.read_report(web, true, overlays, overlay_units, touched);
         }
+        mut bool hints_changed = false;
+        for (mut i32 i = 0; i < touched.length; i = i + 1) {
+            hints_changed = Inlays.commit((Unit*)touched.get(i)) || hints_changed;
+        }
+        if (hints_changed) {
+            Inlays.refresh();
+        }
         for (mut i32 i = 0; i < ws.units.length; i = i + 1) {
             Unit* unit = (Unit*)ws.units.get(i);
             bool reported = unit.diags != null && unit.diags.length > 0;
@@ -479,8 +500,9 @@ struct Check {
                     if (data[end - 1] == 13) {
                         end = end - 1;
                     }
-                    Check.parse_line(data + start, end - start, web, overlays, overlay_units, touched);
-                    parsed = parsed + 1;
+                    if (Check.parse_line(data + start, end - start, web, overlays, overlay_units, touched)) {
+                        parsed = parsed + 1;
+                    }
                 }
                 start = i + 1;
             }
@@ -488,13 +510,20 @@ struct Check {
         return parsed;
     }
 
-    static unsafe void parse_line(ptr<i8> line, i32 length, bool web, PointerList* overlays, PointerList* overlay_units, PointerList* touched) {
+    // Whether the line was a diagnostic: a check that only printed hints and failed still has to say why.
+    static unsafe bool parse_line(ptr<i8> line, i32 length, bool web, PointerList* overlays, PointerList* overlay_units, PointerList* touched) {
         JsonValue* value = JsonDoc.parse(line, length);
         if (value == null) {
-            return;
+            return false;
         }
-        Check.apply_line(value, web, overlays, overlay_units, touched);
+        ptr<i8> severity = value.field_string("severity");
+        bool hint = severity != null && Strings.same(severity, "inlay");
+        // the web build of the same files would say every hint a second time
+        if (!hint || !web) {
+            Check.apply_line(value, web, overlays, overlay_units, touched);
+        }
         value.release();
+        return !hint;
     }
 
     static unsafe bool already_reported(Unit* unit, JsonValue* value) {
@@ -587,6 +616,11 @@ struct Check {
             Check.reset_diagnostics(unit);
             unit.checked = true;
             touched.push((ptr)unit);
+        }
+        ptr<i8> kind = value.field_string("severity");
+        if (kind != null && Strings.same(kind, "inlay")) {
+            Inlays.receive(unit, value);
+            return;
         }
         if (web && Check.already_reported(unit, value)) {
             return;
