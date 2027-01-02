@@ -172,7 +172,7 @@ struct_body          = "{" { member } "}" ;
 member               = field_decl | property | method | constructor | operator_decl | const_decl | invariant_clause ;
 
 field_decl           = [ attributes ] [ modifiers ] [ "mut" ] type IDENTIFIER [ "=" expression ] ";" ;
-property             = [ modifiers ] type IDENTIFIER ( "{" { getter | setter } "}" | "=>" expression ";" ) ;
+property             = [ modifiers ] [ "constexpr" ] type IDENTIFIER ( "{" { getter | setter } "}" | "=>" expression ";" ) ;
 getter               = "get" ( ";" | "=>" expression ";" | block ) ;
 setter               = "set" ( ";" | "=>" expression ";" | block ) ;
 method               = [ attributes ] [ modifiers ] [ "abstract" ] [ "async" | "sync" ] ( type | "this" ) IDENTIFIER [ generic_params ] "(" [ param_list ] ")"
@@ -500,6 +500,16 @@ inspect_decl         = "$" "inspect" qualified_name "{" { "generate" "{" { membe
 `typeof(type)` gives `TypeInfo*`, `typeof(function)` gives `MethodInfo*`, `typeof(Interface)` a `TypeInfo*` that is also a
 `TypeInfoExt`. `Type#fields` and friends are compile-time lists (`obj#fields` on an `object` under `dynamic-access` is
 read at run time); `$inspect` appends generated members to its target.
+
+For a type written in the program (or a type parameter of an instance) all of them, and the methods of `Reflection`, are
+constant expressions, with or without `[Reflect]` and under `--reflect-none` too. What only exists at run time (a
+`funcPtr`, the `payload` of an attribute, `defaults`) can be passed on but not read at compile time (`E3051`). `[Reflect]`
+is for a type that is only known at run time. A `for` goes through any table of a reflection struct, whose `.length` is
+the count field next to it.
+
+`info is Struct`, `Enum`, `Union` or `Interface`, with `info` a `TypeInfo*`, is a `bool`; the four names are special only
+there, and any other is `E3036`. `info is Struct s` also declares `s`: a `TypeInfoExt*`, or an `EnumInfo*` for `Enum` and
+`Union`. It is false when the members are not described, which only happens at run time.
 
 ### Generics
 

@@ -15,6 +15,15 @@
   such as the one of an `object`.
 - `for (var variant in info.variants)` goes through any table of a `TypeInfoExt`, `EnumInfo`, `MethodInfo` or another
   reflection struct, and through `T#fields` and the other lists, with no `unsafe`; `info.variants.length` is its length.
+- The compiler answers what it knows even with `--reflect-none`, which only drops what the running program would look up.
+- `typeof(T).isStruct`, `isEnum`, `isUnion`, `isInterface`, `isPointer`, `isInteger`, `isFloat`, `isText` and `isVoid`.
+- `typeof(T) is Struct`, `Enum`, `Union` or `Interface` is a constant expression, and `typeof(T) is Struct s` also gives the
+  members: `if (typeof(T) is Struct s) { for (var field in s.fields) ... }`. It works in `if constexpr` and, for a type
+  that is only known at run time, when the type is marked `[Reflect]`.
+- The tables of a type say more: `type` in `FieldInfo`, `ParamInfo`, `PropertyInfo` and `HeaderInfo`, `returnType` in
+  `MethodInfo`, `payloadTypes` in `VariantInfo`, and `namespaceName`, `typeArguments` and `alignment` in `TypeInfoExt`.
+  `Reflection.size_of(field)` is the size of a field.
+- A property can be `constexpr`: `constexpr bool isEmpty => this.length == 0;` can be read in constant expressions.
 - `Reflection.ext`, `enumeration`, `field`, `method`, `implements`, `variant`, `variant_named`, `variant_index` and `header`
   can be called from safe code.
 

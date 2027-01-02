@@ -220,4 +220,210 @@ i32 main() {
             Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(4, 55)
                 .and_error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(7, 43));
     }
+
+    // '--reflect-none' drops what the running program would look up; what the compiler knows is still answered.
+    [Test]
+    void a_known_type_when_reflection_is_off() {
+        str source = """
+struct Plain { i32 x; i64 y; i32 get_x() { return this.x; } }
+enum Color { RED, BLUE }
+
+consteval i32 bytes<T>() {
+    mut i32 total = 0;
+    for (var field in T#fields) { total = total + Reflection.size_of(field); }
+    return total;
+}
+
+bool described(TypeInfo* info) { return Reflection.ext(info) != null; }
+
+i32 main() {
+    constexpr bool is_struct = typeof(Plain) is Struct;
+    mut i32 seen = bytes<Plain>();
+    for (var variant in Reflection.enumeration(typeof(Color)).variants) { seen = seen + 10; }
+    for (var method in Plain#methods) { seen = seen + 10; }
+    return is_struct && !described(typeof(Plain)) ? seen : 1;
+}
+""";
+        Verify.source(source).with_flag("--reflect-none").runs(Expected.exit(42));
+    }
+
+    [Test]
+    void the_kind_of_a_type_is_constant() {
+        str source = """
+struct Plain { i32 x; }
+enum Color { RED, BLUE }
+union Shape { Circle(f64), Nothing() }
+interface INamed { i32 name(); }
+void nothing() { }
+
+constexpr bool PLAIN = typeof(Plain).isStruct && typeof(Plain) is Struct;
+constexpr bool COLOR = typeof(Color).isEnum && typeof(Color) is Enum && !(typeof(Color) is Union);
+constexpr bool SHAPE = typeof(Shape).isUnion && typeof(Shape) is Union && !typeof(Shape).isEnum;
+constexpr bool NAMED = typeof(INamed).isInterface && typeof(INamed) is Interface;
+
+i32 main() {
+    constexpr bool numbers = typeof(i32).isInteger && typeof(u8).isInteger && typeof(f64).isFloat && typeof(i32*).isPointer;
+    constexpr bool others = typeof(str).isText && typeof(string).isText && !typeof(str).isStruct && typeof(nothing).returnType.isVoid;
+    TypeInfo* late = typeof(Plain);
+    return PLAIN && COLOR && SHAPE && NAMED && numbers && others && late.isStruct ? 42 : 1;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_type_pattern_gives_the_members() {
+        str source = """
+struct Plain { i32 x; i64 y; }
+enum Color { RED, BLUE, GREEN }
+union Shape { Circle(f64), Nothing() }
+interface INamed { i32 name(); }
+
+i32 listed<T>() {
+    mut i32 seen = 0;
+    if (typeof(T) is Struct s) {
+        for (var field in s.fields) { seen = seen + 1; }
+    } else if (typeof(T) is Enum e) {
+        for (var variant in e.variants) { seen = seen + 10; }
+    }
+    return seen;
+}
+
+i32 chosen<T>() {
+    if constexpr (typeof(T) is Union u) {
+        return (i32)u.variants.length;
+    } else {
+        return 0;
+    }
+}
+
+consteval i32 asked(TypeInfo* info) {
+    if (info is Struct s && s.fields.length > 1) { return (i32)s.fields.length; }
+    if (info is Interface i) { return (i32)i.methodCount; }
+    return 0;
+}
+
+i32 main() {
+    if (listed<Plain>() != 2 || listed<Color>() != 30 || listed<i32>() != 0) { return 1; }
+    if (chosen<Shape>() != 2 || chosen<i32>() != 0) { return 2; }
+    if (asked(typeof(Plain)) != 2 || asked(typeof(INamed)) != 1 || asked(typeof(Color)) != 0) { return 3; }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_type_pattern_at_run_time() {
+        str source = """
+[Reflect] struct Marked { i32 x; i32 y; }
+struct Plain { i32 x; }
+
+i32 fields(TypeInfo* info) {
+    if (info is Struct s) { return (i32)s.fields.length; }
+    return 0;
+}
+
+i32 main() {
+    return fields(typeof(Marked)) * 21 + fields(typeof(Plain)) + fields(typeof(i32));
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_type_is_only_matched_with_a_kind() {
+        str source = """
+struct Plain { i32 x; }
+
+i32 main() {
+    bool same = typeof(Plain) is Plain;
+    return same ? 1 : 0;
+}
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.INVALID_IS_OPERAND).at(4, 17));
+    }
+
+    [Test]
+    void the_types_behind_the_members() {
+        str source = """
+namespace app::inner;
+
+struct Box<T> {
+    T value;
+    Box<T>* next;
+    Box<T> joined(Box<T> other, i32 by) { return other; }
+}
+union Shape { Circle(f64), Rect(i32, Box<i16>) }
+
+constexpr TypeInfoExt* BOX = Reflection.ext(typeof(Box<i16>));
+
+bool text(i8* left, i8* right) { return Reflection.same(left, right); }
+
+i32 main() {
+    if (!text(BOX.namespaceName, "app::inner") || BOX.alignment != 8 || BOX.typeArguments.length != 1) { return 1; }
+    for (var argument in BOX.typeArguments) {
+        if (argument != typeof(i16)) { return 2; }
+    }
+    mut i32 bytes = 0;
+    for (var field in BOX.fields) { bytes = bytes + Reflection.size_of(field); }
+    if (bytes != 10) { return 3; }
+    for (var method in BOX.methods) {
+        if (method.returnType != typeof(Box<i16>)) { return 4; }
+        for (var param in method.params) { bytes = bytes + param.type.size; }
+    }
+    if (bytes != 30) { return 5; }
+    for (var variant in Reflection.enumeration(typeof(Shape)).variants) {
+        for (var payload in variant.payloadTypes) { bytes = bytes + payload.size; }
+    }
+    return bytes - 16;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    // The table of a reflected type leads back to the type.
+    [Test]
+    void a_reflected_type_that_mentions_itself() {
+        str source = """
+[Reflect] struct Vec {
+    i32 x;
+    Vec* next;
+    Vec add(Vec other) { return other; }
+}
+
+i32 main() {
+    TypeInfo* info = typeof(Vec);
+    TypeInfoExt* extended = Reflection.ext(info);
+    for (var method in extended.methods) {
+        if (method.returnType != info) { return 1; }
+        for (var param in method.params) {
+            if (param.type != info) { return 2; }
+        }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    // The std declares the structs again.
+    [Test]
+    void the_kind_and_the_pattern_with_std() {
+        str source = """
+import std::types;
+import std::sys;
+
+struct Vec { i32 x; i64 y; }
+constexpr bool OK = typeof(Vec).isStruct && typeof(Vec) is Struct && typeof(Vec).kind == TypeInfoKind.STRUCT;
+
+i32 main() {
+    if (typeof(Vec) is Struct s) {
+        for (var field in s.fields) { Console.writeLineSync("{} {}", field.type.size, s.alignment); }
+    }
+    return OK ? 0 : 1;
+}
+""";
+        Verify.source(source).with_std().runs(Expected.exit(0).stdout("4 8\n8 8\n"));
+    }
 }

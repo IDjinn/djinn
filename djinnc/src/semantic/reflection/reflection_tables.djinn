@@ -12,11 +12,14 @@ struct ReflectionTables {
     // The lists that the queries gave, in the cells of the evaluator, and where the one of each type and query is.
     PointerList* lists;
     U32Map* known_lists;
+    // Whether every type with members counts as reflected, as it does while compiling.
+    bool describes_all;
 
-    public static unsafe ReflectionTables* create(SymbolTable* symbols, ConstEval* evaluator) {
+    public static unsafe ReflectionTables* create(SymbolTable* symbols, ConstEval* evaluator, bool describes_all) {
         ReflectionTables* created = (ReflectionTables*)Memory.zalloc(sizeof(ReflectionTables));
         created.symbols = symbols;
         created.evaluator = evaluator;
+        created.describes_all = describes_all;
         created.tables = PointerList.create();
         created.type_tables = U32Map.create(Memory.arena(), 64);
         created.extended_tables = U32Map.create(Memory.arena(), 64);
@@ -81,6 +84,9 @@ struct ReflectionTables {
         }
         if (Types.is_float(type)) {
             return ReflectionKind::FLOAT;
+        }
+        if (Types.is_void(type)) {
+            return ReflectionKind::VOID;
         }
         if (Types.is_integer(type)) {
             return Types.is_signed(type) ? ReflectionKind::SIGNED : ReflectionKind::UNSIGNED;
@@ -183,6 +189,11 @@ struct ReflectionTables {
         return (i64)(i32w)ReflectionTables.type_hash(this.symbols, type);
     }
 
+    // The TypeInfo of a type named by a table, or 0 for one that is not known.
+    i64 info_of(u32 type) {
+        return type == 0 ? 0 : this.type_table(type).base;
+    }
+
     static unsafe Node*? field_declaration(StructInfo* info, FieldInfo* field) {
         Node* declaration = ReflectionTables.declaration_of(info) ?: return null;
         for (mut i32 i = 0; i < declaration.count(); i = i + 1) {
@@ -215,6 +226,7 @@ struct ReflectionTables {
             row[1] = this.id_of(field.type);
             row[2] = (i64)TypeLayout.offset_of(this.symbols, info, i);
             row[3] = (i64)flags;
+            row[6] = this.info_of(field.type);
             if (declaration != null) {
                 row[4] = (i64)Attributes.of(declaration).length;
                 row[5] = this.attributes(declaration, (str)ReflectionTables.join(prefix, ".", (str)field.name));
@@ -233,10 +245,12 @@ struct ReflectionTables {
             Node* parameter = declaration.child(p)!;
             ptr<i64> row = table.row(p);
             row[0] = (i64)parameter.text();
-            row[1] = this.id_of(types != null ? types.get(p + offset) : parameter.value_type());
+            u32 type = types != null ? types.get(p + offset) : parameter.value_type();
+            row[1] = this.id_of(type);
             row[2] = parameter.is_pack() ? (i64)ReflectionFlags.PARAM_PACK : 0;
             row[3] = (i64)Attributes.of(parameter).length;
             row[4] = this.attributes(parameter, (str)ReflectionTables.join(prefix, ".param.", (str)parameter.text()));
+            row[5] = this.info_of(type);
         }
         return table.base;
     }
@@ -264,6 +278,7 @@ struct ReflectionTables {
         row[5] = (i64)Attributes.of(declaration).length;
         row[6] = this.attributes(declaration, prefix);
         row[7] = this.parameters(declaration, types, offset, prefix);
+        row[8] = this.info_of(return_type);
     }
 
     // The MethodInfo of one function: what 'typeof(function)' gives.
@@ -331,6 +346,7 @@ struct ReflectionTables {
             row[1] = this.id_of(getter.return_type);
             row[2] = this.function(getter, prefix);
             row[3] = setter != null ? this.function(setter, prefix) : 0;
+            row[4] = this.info_of(getter.return_type);
         }
         return table.base;
     }
@@ -372,14 +388,18 @@ struct ReflectionTables {
         str name = (str)ReflectionTables.join(prefix, ".", (str)variant.text());
         ReflectTable* ids = this.new_table(Types.i32_type(), count, ReflectionTables.join(name, ".types", ""));
         ReflectTable* offsets = this.new_table(Types.integer(16, false), count, ReflectionTables.join(name, ".offsets", ""));
+        ReflectTable* types = this.new_table(Types.pointer_to(this.core_type("TypeInfo")), count, ReflectionTables.join(name, ".infos", ""));
         for (mut i32 p = 0; p < count; p = p + 1) {
+            u32 type = variant.child(p)!.value_type();
             ptr<i32> id = (ptr<i32>)ids.row(p);
             ptr<u16> offset = (ptr<u16>)offsets.row(p);
-            id[0] = (i32w)this.id_of(variant.child(p)!.value_type());
+            id[0] = (i32w)this.id_of(type);
+            types.row(p)[0] = this.info_of(type);
             offset[0] = (u16)TypeLayout.payload_offset(this.symbols, variant, p);
         }
         row[5] = ids.base;
         row[6] = offsets.base;
+        row[7] = types.base;
     }
 
     unsafe i64 headers(StructInfo* info, i64 rows, str prefix) {
@@ -399,6 +419,7 @@ struct ReflectionTables {
             row[2] = (i64)TypeLayout.size_of(this.symbols, type);
             row[3] = rows;
             row[4] = k > 0 ? this.new_symbol(ReflectSymbolKind::COLUMN, (ptr)info, type, k) : 0;
+            row[5] = this.info_of(type);
         }
         return table.base;
     }
@@ -489,7 +510,7 @@ struct ReflectionTables {
     }
 
     // The TypeInfo of 'type'.
-    public unsafe ReflectTable* type_table(u32 type, bool reflected) {
+    public unsafe ReflectTable* type_table(u32 type) {
         i32 known = (i32)this.type_tables.get_or(type, 0);
         if (known != 0) {
             return (ReflectTable*)this.tables.get(known - 1);
@@ -497,7 +518,7 @@ struct ReflectionTables {
         ReflectTable* table = this.new_rows("TypeInfo", 1, "typeinfo", "");
         this.type_tables.put(type, (u32)this.tables.length);
         table.described = type;
-        this.fill_type(table.row(0), type, reflected);
+        this.fill_type(table.row(0), type, this.describes_all && ReflectionTables.has_members(this.symbols, type));
         return table;
     }
 
@@ -527,7 +548,41 @@ struct ReflectionTables {
         row[8] = this.interfaces(info, prefix);
         row[9] = info.contracts != null ? (i64)info.contracts!.length : 0;
         row[10] = ReflectionTables.declares_defaults(info) ? this.new_symbol(ReflectSymbolKind::DEFAULTS, (ptr)info, type, 0) : 0;
+        row[11] = this.namespace_of(info.namespace_id);
+        PointerList* arguments = ReflectionTables.type_arguments(info);
+        row[12] = this.type_list(arguments, prefix);
+        row[13] = (i64)arguments.length;
+        row[14] = (i64)TypeLayout.alignment_of(this.symbols, type);
         return table;
+    }
+
+    unsafe i64 namespace_of(u32 id) {
+        ptr<i8> name = this.symbols.namespace_prefix(id);
+        return name == null ? (i64)"" : (i64)name;
+    }
+
+    // The types given to a generic type. A constant given to it is not one.
+    static unsafe PointerList* type_arguments(StructInfo* info) {
+        PointerList* types = PointerList.create();
+        IdList* arguments = info.type_args ?: return types;
+        for (mut i32 i = 0; i < arguments.length; i = i + 1) {
+            u32 argument = arguments.get(i);
+            if (Types.kind(argument) != TypeKind::VALUE) {
+                types.push((ptr)(u64)argument);
+            }
+        }
+        return types;
+    }
+
+    unsafe i64 type_list(PointerList* types, str prefix) {
+        if (types.length == 0) {
+            return 0;
+        }
+        ReflectTable* table = this.new_table(Types.pointer_to(this.core_type("TypeInfo")), types.length, ReflectionTables.join(prefix, ".arguments", ""));
+        for (mut i32 i = 0; i < types.length; i = i + 1) {
+            table.row(i)[0] = this.info_of((u32)(u64)types.get(i));
+        }
+        return table.base;
     }
 
     unsafe ptr<i64> new_base() {
@@ -560,6 +615,7 @@ struct ReflectionTables {
                 field[1] = this.id_of(member.value_type());
                 field[4] = (i64)Attributes.of(member).length;
                 field[5] = this.attributes(member, name);
+                field[6] = this.info_of(member.value_type());
                 next_field = next_field + 1;
             } else if (member.kind() == NodeKind::FUNCTION) {
                 i32 flags = member.flag() ? ReflectionFlags.METHOD_STATIC : 0;
@@ -582,6 +638,7 @@ struct ReflectionTables {
         row[4] = field_count > 0 ? fields.base : 0;
         row[5] = method_count > 0 ? methods.base : 0;
         row[6] = this.attributes(declaration, prefix);
+        row[11] = this.namespace_of(contract.namespace_id);
         return table;
     }
 
@@ -595,7 +652,7 @@ struct ReflectionTables {
             return wanted == extended.element ? extended : this.table_at(extended.row(0)[0])!;
         }
         if (wanted == this.core_type("TypeInfo")) {
-            return this.type_table(table.described, true);
+            return this.type_table(table.described);
         }
         bool members = wanted == this.core_type("TypeInfoExt") && ReflectionTables.has_members(this.symbols, table.described);
         return members ? this.extended_table(table.described) : table;
