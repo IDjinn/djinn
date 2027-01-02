@@ -1,0 +1,155 @@
+namespace djinnc;
+
+unsafe static mut i32 infer_depth = 0;
+
+// The type of an 'auto' or 'var' variable: what the last check of the compiler said, or what its initializer shows.
+struct Infer {
+    public static unsafe bool is_inferred(Sym* sym) {
+        return sym.is_local() && (sym.flags & SF.PARAM) == 0 && sym.type_name == null;
+    }
+
+    // The name of the type of 'sym', written or inferred, without pointers and type arguments.
+    public static unsafe ptr<i8> type_name(Sym* sym) {
+        if (!Infer.is_inferred(sym)) {
+            return sym.type_name;
+        }
+        ptr<i8> checked = Infer.checked_type(sym);
+        if (checked != null) {
+            return Infer.base_name(checked);
+        }
+        if (infer_depth > 8) {
+            return null;
+        }
+        infer_depth = infer_depth + 1;
+        ptr<i8> found = Infer.initializer_type(sym.unit, sym.unit.code_of[sym.name_tok] + 1);
+        infer_depth = infer_depth - 1;
+        return found;
+    }
+
+    // The declaration of a variable with the inferred type in place of 'auto' or 'var', or null.
+    public static unsafe ptr<i8> declaration(Sym* sym) {
+        if (!Infer.is_inferred(sym)) {
+            return null;
+        }
+        mut ptr<i8> type = Infer.checked_type(sym);
+        if (type == null) {
+            type = Infer.type_name(sym);
+        }
+        if (type == null) {
+            return null;
+        }
+        ByteBuffer* text = ByteBuffer.create();
+        if (Strings.starts_with(sym.detail, 0, strlen(sym.detail), "mut ")) {
+            text.append("mut ");
+        }
+        text.append(type);
+        text.append(" ");
+        text.append(sym.name);
+        return text.cstr();
+    }
+
+    // The inlay hint after the name of the variable, without its ': '.
+    static unsafe ptr<i8> checked_type(Sym* sym) {
+        Unit* u = sym.unit;
+        for (mut i32 i = 0; u.inlays != null && i < u.inlays.length; i = i + 1) {
+            Inlay* hint = (Inlay*)u.inlays.get(i);
+            bool here = hint.kind == 1 && Publisher.offset_of(u, hint.line, hint.column) == u.tend[sym.name_tok];
+            if (here && hint.before != null && Strings.same(hint.before, sym.name) && strlen(hint.label) > 2) {
+                return hint.label + 2;
+            }
+        }
+        return null;
+    }
+
+    // 'std::types::Box<i32>*' is 'Box'.
+    static unsafe ptr<i8> base_name(ptr<i8> type) {
+        mut i32 start = 0;
+        mut i32 end = 0;
+        while (Strings.is_ident_part((char)type[end]) || type[end] == 58) {
+            if (type[end] == 58) {
+                start = end + 1;
+            }
+            end = end + 1;
+        }
+        return Strings.duplicate(type + start, end - start);
+    }
+
+    // 'after' is the token after the name: '=' or 'in'.
+    static unsafe ptr<i8> initializer_type(Unit* u, i32 after) {
+        bool loop = u.is_word(after, "in");
+        if (!loop && !u.is_punct(after, 61)) {
+            return null;
+        }
+        mut i32 c = after + 1;
+        while (c < u.code_count && !u.is_punct(c, 59) && !u.is_punct(c, 41) && !u.is_punct(c, 44)) {
+            if (u.is_word(c, "is")) {
+                return "bool";
+            }
+            bool opens = u.is_punct(c, 40) || u.is_punct(c, 91);
+            if (opens && u.match[c] > c) {
+                c = u.match[c] + 1;
+                continue;
+            }
+            bool chained = u.is_member_access(c) || u.is_scope(c) || u.is_punct(c, 35) || u.is_punct(c, 33);
+            if (u.kind_at(c) == Tk.PUNCT && !chained) {
+                return null;
+            }
+            c = c + 1;
+        }
+        return loop ? Infer.element_of(u, c - 1) : Resolve.type_of(u, c - 1);
+    }
+
+    // The type of an item of the list that ends at 'c': the lists and the tables of the reflection.
+    public static unsafe ptr<i8> element_of(Unit* u, i32 c) {
+        ptr<i8> type = Resolve.type_of(u, c);
+        if (type == null) {
+            return null;
+        }
+        if (Strings.same(type, "FieldList")) {
+            return "FieldInfo";
+        }
+        if (Strings.same(type, "MethodList")) {
+            return "MethodInfo";
+        }
+        if (Strings.same(type, "PropertyList")) {
+            return "PropertyInfo";
+        }
+        if (Strings.same(type, "AttributeList")) {
+            return "AttributeInfo";
+        }
+        bool table = Strings.same(type, "TypeInfo") || Strings.same(type, "FieldInfo") || Strings.same(type, "MethodInfo") || Strings.same(type, "ParamInfo")
+            || Strings.same(type, "AttributeInfo") || Strings.same(type, "VariantInfo") || Strings.same(type, "HeaderInfo");
+        return table ? type : (ptr<i8>)null;
+    }
+
+    // The list that 'T#fields' and the other queries give, or null for another word.
+    public static unsafe ptr<i8> query_list(ptr<i8> query) {
+        if (Strings.same(query, "fields")) {
+            return "FieldList";
+        }
+        if (Strings.same(query, "methods") || Strings.same(query, "constructors")) {
+            return "MethodList";
+        }
+        if (Strings.same(query, "properties")) {
+            return "PropertyList";
+        }
+        if (Strings.same(query, "attributes")) {
+            return "AttributeList";
+        }
+        if (Strings.same(query, "interfaces")) {
+            return "NameList";
+        }
+        return null;
+    }
+
+    // What 's' is in 'typeof(T) is Struct s', or null when the name is not one of these kinds.
+    public static unsafe ptr<i8> pattern_type(ptr<i8> kind) {
+        if (Strings.same(kind, "Struct") || Strings.same(kind, "Interface")) {
+            return "TypeInfoExt";
+        }
+        if (Strings.same(kind, "Enum") || Strings.same(kind, "Union")) {
+            return "EnumInfo";
+        }
+        return null;
+    }
+}

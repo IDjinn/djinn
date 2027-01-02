@@ -23,6 +23,9 @@
 - The tables of a type say more: `type` in `FieldInfo`, `ParamInfo`, `PropertyInfo` and `HeaderInfo`, `returnType` in
   `MethodInfo`, `payloadTypes` in `VariantInfo`, and `namespaceName`, `typeArguments` and `alignment` in `TypeInfoExt`.
   `Reflection.size_of(field)` is the size of a field.
+- djinn-lsp knows reflection: hover, completion and go to definition for `typeof(T)`, `T#fields` and the other queries, and
+  `typeof(T) is Struct s`. `var` and `auto` show the type they infer on hover, and as an inlay hint in `for (var x in list)`
+  too.
 - A property can be `constexpr`: `constexpr bool isEmpty => this.length == 0;` can be read in constant expressions.
 - `Reflection.ext`, `enumeration`, `field`, `method`, `implements`, `variant`, `variant_named`, `variant_index` and `header`
   can be called from safe code.
