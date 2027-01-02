@@ -1,0 +1,120 @@
+namespace djinnc;
+
+// A question about a type that is written in the program has its answer here: what reads 'typeof(T)', 'T#fields' or a
+// constant pointer to their tables becomes a literal or the address of the table it needs.
+impl TypeChecker {
+    bool reads_reflection(Node* node) {
+        switch (node.kind()) {
+            case NodeKind::REFLECTION_CONST: return true;
+            case NodeKind::INTRINSIC:
+                Intrinsic id = node.intrinsic();
+                SymbolKind subject = node.symbol_kind();
+                return (id == Intrinsic::TYPEOF || Intrinsic.is_member_query(id))
+                    && (subject == SymbolKind::TYPE || subject == SymbolKind::FUNCTION || subject == SymbolKind::INTERFACE_NAME);
+            case NodeKind::INDEX: case NodeKind::FIELD_ACCESS: return this.reads_reflection(node.first()!);
+            case NodeKind::UNARY: return node.op_kind() == TokenKind::AMPERSAND && this.reads_reflection(node.first()!);
+            case NodeKind::IDENTIFIER: return this.names_reflection(node);
+        }
+        return false;
+    }
+
+    unsafe bool names_reflection(Node* node) {
+        if (node.symbol_kind() != SymbolKind::LOCAL && node.symbol_kind() != SymbolKind::GLOBAL) {
+            return false;
+        }
+        LocalVariable* variable = (LocalVariable*)node.symbol();
+        return variable.const_state == ConstState::SCALAR && Types.is_pointer(variable.type);
+    }
+
+    // 'typeof(T).name', 'Reflection.enumeration(typeof(E)).variants', 'T#fields.length'
+    void fold_reflection(Node* node, u32 type) {
+        Node* source = node.first()!;
+        Diagnostics* diagnostics = this.diagnostics;
+        if (diagnostics.errors != 0 || this.assign_target == node || !this.reads_reflection(source)) {
+            return;
+        }
+        ConstEval* evaluator = this.const_eval;
+        bool known = Types.is_pointer(type) ? evaluator.evaluate_address(node, type) : evaluator.evaluate(node, type, type);
+        if (known) {
+            evaluator.fold(node, type);
+        }
+    }
+
+    // An immutable variable that holds such an address is a constant too.
+    unsafe void keep_reflection(LocalVariable* variable, Node* declaration) {
+        Node* value = declaration.first() ?: return;
+        if (value.kind() != NodeKind::REFLECTION_CONST || declaration.flag() || variable.const_state != ConstState::UNCHECKED) {
+            return;
+        }
+        variable.const_int = value.int_value();
+        variable.const_state = ConstState::SCALAR;
+        // Every use of the variable of a 'for (x in ...)' has its address already, so the table it came from is not emitted.
+        ptr<i8> name = variable.name;
+        if (Strings.starts_with((str)name, 0, (i32)strlen(name), "__items")) {
+            value.set_int_value(0);
+        }
+    }
+
+    bool is_reflection_struct(u32 type) {
+        return type == this.core_type("TypeInfoExt") || type == this.core_type("MethodInfo") || type == this.core_type("FieldInfo")
+            || type == this.core_type("ParamInfo") || type == this.core_type("EnumInfo") || type == this.core_type("VariantInfo");
+    }
+
+    // 'info.variants.length': a table is a pointer, and its length is the field next to it. 0 for any other 'length'.
+    unsafe u32 check_table_length(Node* node, Node* base) {
+        if ((str)node.text() != "length" || !Types.is_pointer(base.value_type())) {
+            return 0;
+        }
+        ConstEval* evaluator = this.const_eval;
+        if (this.reads_reflection(base) && evaluator.evaluate_address(base, base.value_type())) {
+            ReflectTable*? table = evaluator.reflection().table_at(evaluator.ri);
+            evaluator.set_integer(table != null ? (i64)(table.count - table.index_of(evaluator.ri)) : 0);
+            evaluator.fold(node, Types.integer(32, false));
+            return Types.integer(32, false);
+        }
+        if (base.kind() != NodeKind::FIELD_ACCESS || base.symbol_kind() != SymbolKind::FIELD) {
+            return 0;
+        }
+        Node* holder = base.first()!;
+        u32 held = holder.value_type();
+        u32 owner = Types.is_pointer(held) ? Types.element(held) : held;
+        if (!this.is_reflection_struct(owner)) {
+            return 0;
+        }
+        SymbolTable* symbols = this.symbols;
+        str name = ReflectionTable.length_field((str)base.text());
+        FieldInfo* count = symbols.find_field(symbols.struct_at(Types.struct_index(owner)), Ast.intern_base_name(name.data, (i32)name.length)) ?: return 0;
+        node.set_first(holder);
+        node.set_text(name.data);
+        node.set_symbol(SymbolKind::FIELD, (ptr)count);
+        return count.type;
+    }
+
+    // The counter of a 'for (x in list)' is a u32, as the length of every collection but these lists.
+    unsafe u32 loop_length(Node* node, u32 type) {
+        if (type != Types.i32_type() || (str)node.text() != "length" || !this.is_member_list(node.first()!.value_type())) {
+            return type;
+        }
+        Node* length = Node.create(NodeKind::FIELD_ACCESS, node.token);
+        length.set_first(node.first());
+        length.set_text("length");
+        length.set_symbol(node.symbol_kind(), node.symbol());
+        length.set_value_type(type);
+        node.flags = (u16)0;
+        node.set_kind(NodeKind::CAST);
+        node.set_first(length);
+        node.set_type(TypeRef.integer(32, false));
+        return Types.integer(32, false);
+    }
+
+    // 'list[i]' of 'T#fields' is 'list.items[i]'.
+    void index_member_list(Node* node, u32 base) {
+        if (!this.is_member_list(base)) {
+            return;
+        }
+        Node* items = Node.create(NodeKind::FIELD_ACCESS, node.token);
+        items.set_first(node.first());
+        items.set_text("items");
+        node.set_first(items);
+    }
+}

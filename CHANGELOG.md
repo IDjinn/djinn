@@ -7,6 +7,16 @@
 - `Reflection.KIND_SIGNED`, `KIND_FLOAT`, `KIND_POINTER`, `KIND_STRUCT`, `KIND_UNSIGNED`, `KIND_STR` and `KIND_STRING`, next
   to the kinds of a `TypeInfo` that already had a name.
 - `sizeof` and `alignof` of a struct or a union are constants: `constexpr i32 BYTES = (i32)sizeof(Point);`.
+- Reflection runs at compile time: `typeof(T)`, `T#fields` and the other queries, and the methods of `Reflection`, work in
+  `constexpr` and `consteval` code, and `constexpr Type t = typeof(Point);` is valid. What only exists at run time (a
+  function pointer, the value of an attribute, the defaults) can be passed on but not read.
+- A type written in the program needs no `[Reflect]`: `Reflection.enumeration(typeof(Color)).variants` is a constant, and
+  only the tables that are used go into the program. `[Reflect]` is still needed when the type is only known at run time,
+  such as the one of an `object`.
+- `for (var variant in info.variants)` goes through any table of a `TypeInfoExt`, `EnumInfo`, `MethodInfo` or another
+  reflection struct, and through `T#fields` and the other lists, with no `unsafe`; `info.variants.length` is its length.
+- `Reflection.ext`, `enumeration`, `field`, `method`, `implements`, `variant`, `variant_named`, `variant_index` and `header`
+  can be called from safe code.
 
 ## [0.15.13] - 2027-01-01
 

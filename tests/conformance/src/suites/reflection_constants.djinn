@@ -1,0 +1,223 @@
+namespace conformance;
+
+import testing;
+import djinnc::testing;
+import djinnc;
+
+// 'typeof' and the queries of a type written in the program are answered while compiling, with or without [Reflect].
+struct ReflectionConstantsTests {
+    [Test]
+    void the_variants_of_an_enum_without_reflect() {
+        str source = """
+extern "C" { i32 printf(i8* format, ...); }
+enum Test { ONE, TWO, THREE }
+
+i32 main() {
+    for (var value in Reflection.enumeration(typeof(Test)).variants) {
+        printf("%s\n", value.name);
+    }
+    return 0;
+}
+""";
+        Verify.source(source).runs(Expected.exit(0).stdout("ONE\nTWO\nTHREE\n"));
+        Verify.source(source).emits_ir(Expected.ir_contains("constant [3 x %VariantInfo]").and_ir_lacks("__typeinfo_Test =").and_ir_lacks("%EnumInfo {"));
+    }
+
+    [Test]
+    void a_query_gives_the_same_when_compiling_and_when_running() {
+        str source = """
+interface IShape { i32 area(); }
+
+[Reflect] struct Marked : IShape {
+    i32 x;
+    mut f64 y = 2.5;
+    str name;
+    i32 area() { return this.x; }
+    static i32 two(i32 a, i64 b) { return 2; }
+}
+
+consteval i32 fields(TypeInfo* info) {
+    mut i32w total = 0;
+    for (var field in Reflection.ext(info).fields) {
+        total = total * 31 + field.typeId + (i32)field.offset + (i32)field.flags * 7;
+    }
+    return total;
+}
+
+i32 fields_at_run_time(TypeInfo* info) {
+    TypeInfoExt* extended = Reflection.ext(info);
+    mut i32w total = 0;
+    for (var field in extended.fields) {
+        total = total * 31 + field.typeId + (i32)field.offset + (i32)field.flags * 7;
+    }
+    return total;
+}
+
+consteval i32 methods(TypeInfo* info) {
+    mut i32w total = 0;
+    for (var method in Reflection.ext(info).methods) {
+        total = total * 31 + method.returnTypeId + (i32)method.flags;
+        for (var param in method.params) { total = total * 31 + param.typeId; }
+    }
+    return total;
+}
+
+i32 methods_at_run_time(TypeInfo* info) {
+    TypeInfoExt* extended = Reflection.ext(info);
+    mut i32w total = 0;
+    for (var method in extended.methods) {
+        total = total * 31 + method.returnTypeId + (i32)method.flags;
+        for (var param in method.params) { total = total * 31 + param.typeId; }
+    }
+    return total;
+}
+
+i32 main() {
+    TypeInfo* info = typeof(Marked);
+    constexpr i32 size = typeof(Marked).size;
+    if (fields(typeof(Marked)) != fields_at_run_time(info)) { return 1; }
+    if (methods(typeof(Marked)) != methods_at_run_time(info)) { return 2; }
+    if (size != info.size || typeof(Marked).id != info.id || typeof(Marked).kind != info.kind) { return 3; }
+    if (!Reflection.implements(Reflection.ext(typeof(Marked)), "IShape")) { return 4; }
+    if (!Reflection.implements(Reflection.ext(info), "IShape")) { return 5; }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void the_queries_of_a_type_parameter_in_consteval() {
+        str source = """
+struct Small { i32 a; i64 b; }
+struct Pair<T> { T first; T second; }
+
+consteval i32 last_offset<T>() {
+    mut i32 last = 0;
+    for (FieldInfo field in T#fields) { last = (i32)field.offset; }
+    return last;
+}
+consteval bool has<T>(i8* name) { return Reflection.field(Reflection.ext(typeof(T)), name) != null; }
+
+constexpr i32 SMALL = last_offset<Small>();
+
+i32 main() {
+    if (SMALL != 8 || last_offset<Pair<Small>>() != 16 || last_offset<Pair<i8>>() != 1) { return 1; }
+    if (!has<Small>("b") || has<Small>("c")) { return 2; }
+    if (Small#fields.length != 2) { return 3; }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void unions_headers_interfaces_functions_and_defaults() {
+        str source = """
+union Shape { Circle(f64), Box(i32, i64), Nothing() }
+enum Color(i32 flag, i32 rgb) { RED(1, 255), BLUE(4, 7) }
+interface INamed { i32 name(); }
+struct Plain { i32 x; mut f64 y = 2.5; i32 half { get { return this.x / 2; } } }
+i32 one(i32 a) { return a; }
+
+consteval i32 payloads() {
+    mut i32 total = 0;
+    for (var variant in Reflection.enumeration(typeof(Shape)).variants) {
+        total = total * 10 + (i32)variant.payloadCount;
+        for (var offset in variant.payloadOffsets) { total = total * 10 + (i32)offset; }
+    }
+    return total;
+}
+
+i32 main() {
+    if (payloads() != 102080) { return 1; }
+    mut i32 seen = 0;
+    for (var header in Reflection.enumeration(typeof(Color)).headers) { seen = seen + header.rowCount; }
+    if (seen != 10) { return 2; }
+    for (var method in Reflection.ext(typeof(INamed)).methods) { seen = seen + 1; }
+    for (var property in Plain#properties) { seen = seen + 1; }
+    if (seen != 12 || typeof(one).paramCount != 1) { return 3; }
+    unsafe {
+        i32* rgb = (i32*)Reflection.header(Reflection.enumeration(typeof(Color)), "rgb").table;
+        if (rgb[4] != 7) { return 4; }
+        f64* y = (f64*)((i8*)Reflection.ext(typeof(Plain)).defaults + 8);
+        if (*y != 2.5) { return 5; }
+    }
+    return 42;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void a_constexpr_variable_holds_a_type() {
+        str source = """
+struct Point { i32 x; i32 y; }
+
+i32 main() {
+    constexpr Type point = typeof(Point);
+    constexpr i32 size = point.size;
+    return size + (point == typeof(Point) ? 34 : 0);
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    // The type behind a run-time pointer is only described when it is marked.
+    [Test]
+    void a_type_that_is_only_known_at_run_time_still_needs_reflect() {
+        str source = """
+[Reflect] struct Marked { i32 x; }
+struct Plain { i32 x; }
+
+bool described(TypeInfo* info) { return Reflection.ext(info) != null; }
+
+i32 main() {
+    return described(typeof(Marked)) && !described(typeof(Plain)) && Reflection.ext(typeof(Plain)) != null ? 42 : 1;
+}
+""";
+        Verify.source(source).runs(Expected.exit(42));
+    }
+
+    [Test]
+    void what_is_only_known_at_run_time_cannot_be_read_when_compiling() {
+        str source = """
+attribute Tag(AttributeTarget.All) { i32 level; }
+[Tag(3)] struct Plain { i32 x; i32 get_x() { return this.x; } }
+
+consteval i32 level() {
+    unsafe {
+        Tag* tag = (Tag*)Reflection.ext(typeof(Plain)).attrs[0].payload;
+        return tag.level;
+    }
+}
+
+i32 main() {
+    return level();
+}
+""";
+        Verify.source(source).diagnostics(Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(7, 16));
+    }
+
+    [Test]
+    void a_table_ends_where_it_ends_and_cannot_be_changed() {
+        str source = """
+struct Plain { i32 x; }
+
+consteval i32 past() {
+    unsafe { return (i32)Reflection.ext(typeof(Plain)).fields[1].offset; }
+}
+consteval i32 change() {
+    unsafe { Reflection.ext(typeof(Plain)).fields[0].offset = 4; }
+    return 0;
+}
+
+i32 main() {
+    return past() + change();
+}
+""";
+        Verify.source(source).diagnostics(
+            Expected.error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(4, 55)
+                .and_error(DiagnosticErrors.INVALID_CONSTANT_EXPRESSION).at(7, 43));
+    }
+}
