@@ -54,6 +54,9 @@ struct ConstEval {
     Node*? failure_node;
     i64 evaluations;
     i64 total_steps;
+    ReflectionTables*? tables;
+    // the expression being evaluated may give a pointer to a reflection table
+    bool yields_address;
     u32 str_type;
     u32 string_type;
 
@@ -324,9 +327,16 @@ struct ConstEval {
         i32 own = this.shape_of(own_type);
         i32 target = this.shape_of(target_type);
         mut bool ok = false;
+        bool addressed = this.yields_address && own_type == target_type && Types.is_pointer(own_type);
+        this.yields_address = false;
         bool whole = allow_struct && own_type == target_type && this.is_struct_value(target_type);
         if (whole) {
             ok = this.eval(expression);
+        } else if (addressed && (own & ConstEval.TEXT) == 0) {
+            ok = this.eval(expression);
+            if (ok && !this.is_reflection_address(this.ri)) {
+                ok = this.fail(expression, "a pointer into compile-time memory cannot be the result of a constant expression");
+            }
         } else if ((own & ConstEval.SCALAR) == 0 || (target & ConstEval.SCALAR) == 0 || ((own | target) & (ConstEval.STRUCT | ConstEval.POINTER)) != 0) {
             ok = this.fail(expression, "only integers, floats, booleans, enums and string literals are supported");
         } else {
@@ -374,7 +384,11 @@ struct ConstEval {
         i64 high = this.rh;
         f64 real = this.rf;
         node!.flags = (u16)0;
-        if ((shape & ConstEval.TEXT) != 0) {
+        if ((shape & (ConstEval.POINTER | ConstEval.STRUCT)) != 0) {
+            node!.set_kind(NodeKind::REFLECTION_CONST);
+            node!.set_int_value(whole);
+            unsafe { node!.set_symbol(SymbolKind::NONE, (ptr)0); }
+        } else if ((shape & ConstEval.TEXT) != 0) {
             node!.set_kind(NodeKind::INT_LITERAL);
             node!.set_int_value(whole);
         } else if ((shape & ConstEval.FLOAT) != 0) {
@@ -427,6 +441,9 @@ struct ConstEval {
             case NodeKind::BINARY: return this.eval_binary(node);
             case NodeKind::CALL: return this.eval_call(node);
             case NodeKind::UNARY: return this.eval_unary(node);
+            case NodeKind::REFLECTION_CONST:
+                this.set_integer(node.int_value());
+                return true;
             case NodeKind::NULL_LITERAL:
                 this.ri = 0;
                 this.rf = 0.0;
@@ -451,6 +468,12 @@ struct ConstEval {
         }
         if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::FLOAT_BITS) {
             return this.eval_float_bits(node);
+        }
+        if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::TYPEOF) {
+            return this.eval_typeof(node);
+        }
+        if (kind == NodeKind::INTRINSIC && Intrinsic.is_member_query(node.intrinsic())) {
+            return this.eval_member_query(node);
         }
         if (kind == NodeKind::INTRINSIC && node.intrinsic() == Intrinsic::SIZEOF) {
             return this.eval_sizeof(node);
@@ -625,6 +648,9 @@ struct ConstEval {
             if ((to & ConstEval.INTEGER) != 0 && (to & 255) < 64) {
                 this.ri = ConstEval.wrap(this.ri, to);
             }
+            if (Types.is_pointer(node.value_type())) {
+                this.cast_type_info(Types.element(node.value_type()));
+            }
             this.rf = 0.0;
             return true;
         }
@@ -692,6 +718,9 @@ struct ConstEval {
         if ((base_shape & ConstEval.POINTER) != 0 || ((base_shape & ConstEval.TEXT) != 0 && (base_shape & ConstEval.STRING) == 0 && operand.value_type() != Types.byte_pointer())) {
             return this.eval_pointer_load(node, operand, node.second());
         }
+        if ((base_shape & ConstEval.STRUCT) != 0 && Types.is_pointer(operand.value_type())) {
+            return this.eval_table_step(node, operand, node.second(), false, true);
+        }
         if ((base_shape & ConstEval.TEXT) == 0) {
             return this.fail(node, "only strings and pointers can be indexed at compile time");
         }
@@ -750,6 +779,7 @@ struct ConstEval {
                 this.ri = 1 - this.ri;
                 return true;
             case TokenKind::PLUS_PLUS: case TokenKind::MINUS_MINUS: return this.eval_count(node);
+            case TokenKind::AMPERSAND: return this.eval_address(node);
         }
         if (op != TokenKind::MINUS && op != TokenKind::TILDE) {
             return this.fail(node, "operator cannot be evaluated at compile time");
@@ -825,6 +855,10 @@ struct ConstEval {
         i32 addressing = ConstEval.TEXT | ConstEval.POINTER | ConstEval.STRUCT;
         if ((left_shape & ConstEval.POINTER) != 0 && (right_shape & ConstEval.INTEGER) != 0 && (op == TokenKind::PLUS || op == TokenKind::MINUS)) {
             return this.eval_pointer_offset(node, op, left, right);
+        }
+        bool steps = (left_shape & ConstEval.STRUCT) != 0 && Types.is_pointer(left.value_type()) && (right_shape & ConstEval.INTEGER) != 0;
+        if (steps && (op == TokenKind::PLUS || op == TokenKind::MINUS)) {
+            return this.eval_table_step(node, left, right, op == TokenKind::MINUS, false);
         }
         if ((left_shape & ConstEval.POINTER) != 0 && (right_shape & ConstEval.POINTER) != 0 && op == TokenKind::MINUS) {
             return this.eval_pointer_difference(node);

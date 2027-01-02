@@ -1,0 +1,105 @@
+namespace djinnc;
+
+// 'typeof', 'T#fields' and the tables behind them. A pointer to a table is an ordinary address of the evaluator, so
+// fields, indexes and comparisons need nothing of their own; only reading what is known at run time is refused.
+impl ConstEval {
+    public ReflectionTables* reflection() {
+        if (this.tables == null) {
+            this.tables = ReflectionTables.create(this.checker.symbols, this);
+        }
+        return this.tables!;
+    }
+
+    unsafe bool eval_typeof(Node* node) {
+        switch (node.symbol_kind()) {
+            case SymbolKind::FUNCTION:
+                FunctionInfo* function = (FunctionInfo*)node.symbol();
+                this.set_integer(this.reflection().function(function, "__fninfo_"));
+                return true;
+            case SymbolKind::INTERFACE_NAME:
+                ReflectTable* asked = this.reflection().interface_table((InterfaceInfo*)node.symbol());
+                this.set_integer(asked.row(0)[0]);
+                return true;
+            case SymbolKind::TYPE:
+                u32 type = (u32)(u64)node.symbol();
+                if (type == 0) {
+                    return this.fail(node, "this type is not known at compile time");
+                }
+                bool members = ReflectionTables.has_members(this.checker.symbols, type);
+                this.set_integer(this.reflection().type_table(type, members).base);
+                return true;
+        }
+        return this.fail(node, "typeof cannot be evaluated here");
+    }
+
+    unsafe bool eval_member_query(Node* node) {
+        StructInfo* list = this.evaluable_struct(node.value_type()) ?: return this.fail(node, "this query cannot be evaluated at compile time");
+        u32 type = (u32)(u64)node.symbol();
+        if (type == 0 || node.symbol_kind() != SymbolKind::TYPE) {
+            return this.fail(node, "the members of this value are only known when the program runs");
+        }
+        this.ri = this.reflection().query_list(node.intrinsic(), type, list);
+        this.rf = 0.0;
+        return true;
+    }
+
+    unsafe void cast_type_info(u32 wanted) {
+        ReflectTable* table = this.reflection().table_at(this.ri) ?: return;
+        ReflectTable* other = this.reflection().cast_table(table, wanted);
+        if (other != table) {
+            this.ri = other.base;
+        }
+    }
+
+    // False for an address a struct cannot be read from, with the reason.
+    bool check_holder(Node* node) {
+        if (this.ri == 0) {
+            return this.fail(node, "null pointer dereference");
+        }
+        if (ReflectionTables.is_symbol(this.ri)) {
+            return this.fail(node, "this is only known when the program runs: a function pointer, the value of an attribute or a default");
+        }
+        return true;
+    }
+
+    // 'table[i]' or 'table + i' over the structs of a reflection table. The address of the element is its value.
+    unsafe bool eval_table_step(Node* node, Node* pointer, Node*? position, bool backwards, bool reads) {
+        if (!this.eval(pointer) || !this.check_holder(node)) {
+            return false;
+        }
+        i64 address = this.ri;
+        ReflectTable* table = this.reflection().table_at(address) ?: return this.fail(node, "pointer arithmetic over structs is not supported at compile time");
+        if (position == null || !this.eval(position)) {
+            return false;
+        }
+        i64 moved = (i64)table.index_of(address) + (backwards ? 0 - this.ri : this.ri);
+        if (moved < 0 || moved > (i64)table.count || (reads && moved == (i64)table.count)) {
+            return this.fail(node, "pointer access is out of bounds");
+        }
+        this.ri = table.base + moved * table.stride;
+        this.rf = 0.0;
+        return true;
+    }
+
+    // '&x': a struct is its address here, so only the address of one can be taken.
+    bool eval_address(Node* node) {
+        Node* operand = node.first()!;
+        u32 type = operand.value_type();
+        if (Types.is_pointer(type) || (this.shape_of(type) & ConstEval.STRUCT) == 0) {
+            return this.fail(node, "only the address of a struct can be taken at compile time");
+        }
+        return this.eval(operand);
+    }
+
+    // A pointer as the result of a constant expression: null, or an element of a reflection table.
+    public unsafe bool evaluate_address(Node* expression, u32 type) {
+        this.yields_address = true;
+        bool done = this.evaluate_value(expression, type, type, false);
+        this.yields_address = false;
+        return done;
+    }
+
+    bool is_reflection_address(i64 address) {
+        return address == 0 || this.reflection().table_at(address) != null;
+    }
+}
