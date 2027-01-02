@@ -1,0 +1,190 @@
+namespace djinnc;
+
+unsafe static mut bool inlay_hints_wanted = false;
+
+// What an editor writes in faded text between the words of the code ('--check --inlay-hints'): the type of an 'auto'
+// variable, the names of the parameters of a call and the 'return this;' of a method that returns 'this'. One JSON
+// object per line on the standard output, beside the diagnostics.
+struct InlayHints {
+    // the kinds of the language server protocol, and one of our own
+    const i32 TYPE = 1;
+    const i32 PARAMETER = 2;
+    const i32 STATEMENT = 3;
+
+    SymbolTable* symbols;
+    U32Map* seen;
+
+    public static unsafe void enable() {
+        inlay_hints_wanted = true;
+    }
+
+    public static unsafe void run(SymbolTable* symbols, Node* program) {
+        if (!inlay_hints_wanted) {
+            return;
+        }
+        InlayHints* hints = (InlayHints*)Memory.zalloc(sizeof(InlayHints));
+        hints.symbols = symbols;
+        hints.seen = U32Map.create(Memory.arena(), 256);
+        hints.returns(program);
+        PointerList* functions = symbols.functions;
+        for (mut i32 i = 0; i < functions.length; i = i + 1) {
+            FunctionInfo* info = (FunctionInfo*)functions.get(i);
+            Node*? declaration = info.node;
+            if (info.is_extern || info.is_template || declaration == null || info.check_state != 2
+                || declaration.kind() != NodeKind::FUNCTION || !LintWarnings.reported(declaration)) {
+                continue;
+            }
+            // in the code of a generic function a type is what one use of it made of 'T'
+            hints.body(declaration.first(), info.bindings == null);
+        }
+    }
+
+    // Over the program as it was written, so generic methods that nothing calls have their hint too.
+    unsafe void returns(Node* program) {
+        PointerList* pending = PointerList.create();
+        pending.push((ptr)program);
+        TokenList* tokens = TokenList.get();
+        while (pending.length > 0) {
+            pending.length = pending.length - 1;
+            Node*? next = (Node*?)pending.get(pending.length);
+            if (next == null) {
+                continue;
+            }
+            Node*? body = next.kind() == NodeKind::FUNCTION ? next.first() : null;
+            if (body != null && body.kind() == NodeKind::BLOCK && body.count() > 0 && LintWarnings.reported(next)) {
+                Node* last = body.child(body.count() - 1)!;
+                if (last.kind() == NodeKind::RETURN && tokens.kind(last.token) == TokenKind::RBRACE) {
+                    // after what is written before the '}'
+                    i32 before = last.token - 1;
+                    SourceFile* file = Sources.of_token(before);
+                    this.emit(file, NodeSpan.end_of(file, before), InlayHints.STATEMENT, "return this;", before);
+                }
+            }
+            PointerList* found = next.children();
+            for (mut i32 i = 0; i < found.length; i = i + 1) {
+                pending.push(found.get(i));
+            }
+        }
+    }
+
+    unsafe void body(Node*? root, bool types) {
+        PointerList* pending = PointerList.create();
+        pending.push((ptr)root);
+        while (pending.length > 0) {
+            pending.length = pending.length - 1;
+            Node*? next = (Node*?)pending.get(pending.length);
+            if (next == null) {
+                continue;
+            }
+            if (next.kind() == NodeKind::VAR_DECL && types) {
+                this.variable(next);
+            } else if (next.kind() == NodeKind::CALL) {
+                this.call(next);
+            }
+            PointerList* found = next.children();
+            for (mut i32 i = 0; i < found.length; i = i + 1) {
+                pending.push(found.get(i));
+            }
+        }
+    }
+
+    unsafe void variable(Node* declaration) {
+        TypeRef*? written = declaration.type();
+        ptr<i8> name = declaration.text();
+        if (written == null || written.kind != TypeKind.AUTO || declaration.value_type() == 0 || name == null
+            || !LintWarnings.reported(declaration)) {
+            return;
+        }
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(declaration.token);
+        for (mut i32 t = declaration.token; t < declaration.token + 8 && t + 1 < tokens.length; t = t + 1) {
+            if (tokens.kind(t) == TokenKind::IDENTIFIER && tokens.kind(t + 1) == TokenKind::EQUAL) {
+                ByteBuffer* label = ByteBuffer.create();
+                label.append(": ");
+                SymbolTable* symbols = this.symbols;
+                symbols.describe_type(declaration.value_type(), label);
+                this.emit(file, NodeSpan.end_of(file, t), InlayHints.TYPE, label.cstr(), t);
+                return;
+            }
+        }
+    }
+
+    unsafe void call(Node* node) {
+        Node*? callee = node.first();
+        if (callee == null || !LintWarnings.reported(node)) {
+            return;
+        }
+        i32 symbol = callee.symbol_kind();
+        if (symbol != SymbolKind.FUNCTION && symbol != SymbolKind.STATIC_METHOD && symbol != SymbolKind.INSTANCE_METHOD
+            && symbol != SymbolKind.CONSTRUCTOR) {
+            return;
+        }
+        FunctionInfo*? info = (FunctionInfo*?)callee.symbol();
+        if (info == null || info.node == null) {
+            return;
+        }
+        Node* declaration = info.node!;
+        TokenList* tokens = TokenList.get();
+        SourceFile* file = Sources.of_token(node.token);
+        u32 after = tokens.start(NodeSpan.extent(callee).high);
+        for (mut i32 i = 0; i < node.count() && i < declaration.count(); i = i + 1) {
+            Node* argument = node.child(i)!;
+            Node* parameter = declaration.child(i)!;
+            ptr<i8> name = parameter.text();
+            if (parameter.kind() != NodeKind::PARAMETER || name == null || Strings.starts_with(name, 0, strlen(name), "__")) {
+                continue;
+            }
+            NodeSpan span = NodeSpan.extent(argument);
+            u32 start = tokens.start(span.low);
+            // a default or a location the compiler added, or an argument that already says its name
+            if (tokens.is_synthetic(span.low) || Sources.of_token(span.low) != file || start <= after
+                || InlayHints.named(file, start)
+                || (argument.kind() == NodeKind::IDENTIFIER || argument.kind() == NodeKind::FIELD_ACCESS)
+                    && argument.name() == parameter.name()) {
+                continue;
+            }
+            ByteBuffer* label = ByteBuffer.create();
+            label.append(name);
+            label.append(":");
+            this.emit(file, start, InlayHints.PARAMETER, label.cstr(), span.low);
+        }
+    }
+
+    static unsafe bool named(SourceFile* file, mut u32 start) {
+        while (start > 0u && (file.text[start - 1u] == 32 || file.text[start - 1u] == 10 || file.text[start - 1u] == 13 || file.text[start - 1u] == 9)) {
+            start = start - 1u;
+        }
+        return start > 0u && file.text[start - 1u] == 58;
+    }
+
+    // 'token' is the one the hint is next to: its text lets the editor drop the hint once the code there changed.
+    unsafe void emit(SourceFile* file, u32 offset, i32 kind, ptr<i8> label, i32 token) {
+        U32Map* seen = this.seen;
+        u32 key = (u32)token * 4u + (u32)kind;
+        if (seen.contains(key)) {
+            return;
+        }
+        seen.put(key, 1u);
+        TokenList* tokens = TokenList.get();
+        u32 anchor = kind == InlayHints.PARAMETER ? offset : tokens.start(token);
+        u32 anchor_end = NodeSpan.end_of(file, token);
+        ByteBuffer* out = ByteBuffer.create();
+        out.append("{\"severity\":\"inlay\",\"file\":");
+        out.append_json_string(file.path);
+        out.append(",\"line\":");
+        out.append_int((i64)file.line_of(offset));
+        out.append(",\"column\":");
+        out.append_int((i64)file.column_of(offset));
+        out.append(",\"kind\":");
+        out.append_int((i64)kind);
+        out.append(",\"label\":");
+        out.append_json_string(label);
+        // 'before' ends at the hint, 'after' starts there
+        out.append(kind == InlayHints.PARAMETER ? ",\"after\":" : ",\"before\":");
+        ByteBuffer* around = ByteBuffer.create();
+        around.append_slice(file.text + anchor, (i32)(anchor_end - anchor));
+        out.append_json_string(around.cstr());
+        out.append("}\n");
+        printf("%s", out.cstr());
+    }
+}

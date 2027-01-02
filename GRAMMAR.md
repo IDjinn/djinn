@@ -21,6 +21,7 @@ operators            = "+" "-" "*" "/" "%" "++" "--" "==" "!=" "<" "<=" ">" ">="
 INTEGER_LITERAL      = DIGIT_SEQ [ EXPONENT ] [ overflow_suffix ] ;     (* 42, 420_000, 800'000'000, 1e9, 123w, 123t, 123c, 123s *)
 FLOAT_LITERAL        = DIGIT_SEQ "." DIGIT_SEQ [ EXPONENT ] ;           (* 3.14, 2.5e-3 *)
 STRING_LITERAL       = '"' { any_char | string_escape } '"' | '"""' { any_char } '"""' ;
+(* A "..." literal, interpolated or not, cannot have a line break between its quotes (E1005): write \n, or use """. *)
 string_escape        = "\\" ( "n" | "t" | "r" | "0" | "\\" | '"' | "'" | "{" | "}" | "u" HEX4 | "U" HEX8 ) ;   (* same escapes as char literals; any other escape is an error; block strings are raw *)
 CHAR_LITERAL         = "'" ( any_char | escape | "\u" HEX4 | "\U" HEX8 ) "'" ;   (* one Unicode scalar value, type char *)
 INTERP_STRING        = { "$" } ( '"' | '"""' ) { text | brace_group } ( '"' | '"""' ) ;
@@ -174,12 +175,16 @@ field_decl           = [ attributes ] [ modifiers ] [ "mut" ] type IDENTIFIER [ 
 property             = [ modifiers ] type IDENTIFIER ( "{" { getter | setter } "}" | "=>" expression ";" ) ;
 getter               = "get" ( ";" | "=>" expression ";" | block ) ;
 setter               = "set" ( ";" | "=>" expression ";" | block ) ;
-method               = [ attributes ] [ modifiers ] [ "abstract" ] [ "async" | "sync" ] type IDENTIFIER [ generic_params ] "(" [ param_list ] ")"
+method               = [ attributes ] [ modifiers ] [ "abstract" ] [ "async" | "sync" ] ( type | "this" ) IDENTIFIER [ generic_params ] "(" [ param_list ] ")"
                        [ where_clause ] [ throws_clause ] { contract_clause } ( ";" | "=>" expression ";" | block ) ;
 constructor          = IDENTIFIER "(" [ param_list ] ")" block ;
 operator_decl        = [ modifiers ] type "operator" operator_symbol "(" [ param_list ] ")" ( "=>" expression ";" | block ) ;
 operator_symbol      = "+" | "-" | "*" | "/" | "%" | "==" | "<" | "~" | "!" | "&&" | "||" | "get[]" | "set[]" ;
 modifiers            = { "public" | "private" | "static" | "unsafe" | "mut" } ;   (* "mut": methods only, see "Mut methods" *)
+
+(* "this" as the return type: the method gives its receiver back, to chain calls. Every "return" is "return this;" and
+   the body ends with one that is not written. Not for static or async methods, free functions, interfaces or an impl
+   of several types (E2017). *)
 
 impl                 = "impl" [ type { "," type } "for" ] type { "," type } ( ";" | "{" { member } "}" ) ;
 number_decl          = "struct" number_type [ ":" type { "," type } ] ( ";" | "{" { member } "}" ) ;   (* struct i32 : IIntegral; *)
@@ -408,12 +413,13 @@ JSON `severity` is `hint`. Each code links to the CodeQL C# query it follows; th
 | `E6028` (hint) | zero cast to a pointer, `(ptr)0`, where `null` is typed by the other side | an `auto` declaration, a call argument |
 | `E6029` (hint) | a variable declared only to be returned by the next statement | a return that converts the value |
 | `E6030` (hint) | three or more elements of an array or pointer written one by one right after it is declared | a value that reads the array; indexes that are not `0, 1, 2, ...` |
-| `E6031` (hint) | a `"..."` literal with a line break inside its quotes | `"""` literals |
 | `E6032` (hint) | three or more fields of a new or zeroed struct assigned one by one | from the first value that reads the variable on |
 | `E6033` | a use of something `[Obsolete]` | a use inside what is marked |
 | `E6034` | a use of something `[Experimental]` | a use inside what is marked |
 | `E6035` | a call statement that drops the result of a `[MustUse]` function, or a `[MustUse]` struct | |
 | `E6036` | an optimization asked for with `[TailCall(warn)]` or `[AsyncElision(warn)]` that is not possible, with the reason | |
+| `E6038` (hint) | an integer of 256 or more written in decimal as an operand of `&`, `\|`, `^` or `~`: hexadecimal or binary shows its bits | other bases |
+| `E6039` (hint) | the largest value of `i32`, `u32`, `i64` or `u64`, or the smallest of `i32`, written in decimal, where the type has the constant | other bases |
 | `E6037` (hint) | three or more integer constants of a struct numbered `0, 1, 2...` in order, a last `COUNT` allowed. `djinn-lsp` declares the `enum`, moves the methods into an `impl` and gives the enum type to the parameters they compare with the constants | fewer than three; flags or other values; a struct with fields or generic parameters |
 
 ### Native errors (`[NativeError]`)
@@ -651,6 +657,7 @@ i32 main() {
 ### Types
 
 ```ebnf
+(* "task" without type arguments is "task<void>". *)
 type                 = [ "mut" ] base_type { "*" [ LIFETIME ] | "?" | "[" [ array_size ] "]" } ;
 array_size           = constant_arg | qualified_name ;    (* T[N]: an inline array; T[] is arr<T> *)
 base_type            = primitive_type | anonymous_struct | qualified_name [ generic_args ] | "void" | "auto" | "var" | "ptr" [ "<" type ">" ] | fn_type ;
